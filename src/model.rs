@@ -1,0 +1,429 @@
+//! Domain model for the OpenIDEA Slack plugin: conversations (channels,
+//! threads, 1:1 & group DMs), messages, code anchors, drafts, settings, and
+//! serializable snapshots pushed to the sidebar and conversation editor tabs.
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Logical kind of a Slack conversation shown as a keyed editor tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConversationKind {
+    Channel,
+    PrivateChannel,
+    Thread,
+    Dm,
+    GroupDm,
+}
+
+impl ConversationKind {
+    /// The `[[contributes.webTabs]]` template `id` backing this conversation kind.
+    pub fn web_tab_id(self) -> &'static str {
+        match self {
+            Self::Channel | Self::PrivateChannel => "channel",
+            Self::Thread => "thread",
+            Self::Dm | Self::GroupDm => "dm",
+        }
+    }
+
+    pub fn is_dm(self) -> bool {
+        matches!(self, Self::Dm | Self::GroupDm)
+    }
+}
+
+/// Canonical tab key identifying a channel, thread, or DM tab uniquely.
+///
+/// Format:
+/// - Channel / PrivateChannel: `ch:<channel_id>`
+/// - Thread: `th:<channel_id>:<thread_ts>`
+/// - DM / GroupDM: `dm:<channel_id>`
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationKey {
+    pub kind: ConversationKind,
+    pub channel_id: String,
+    pub thread_ts: Option<String>,
+}
+
+impl ConversationKey {
+    pub fn channel(channel_id: impl Into<String>, private: bool) -> Self {
+        Self {
+            kind: if private {
+                ConversationKind::PrivateChannel
+            } else {
+                ConversationKind::Channel
+            },
+            channel_id: channel_id.into(),
+            thread_ts: None,
+        }
+    }
+
+    pub fn thread(channel_id: impl Into<String>, thread_ts: impl Into<String>) -> Self {
+        Self {
+            kind: ConversationKind::Thread,
+            channel_id: channel_id.into(),
+            thread_ts: Some(thread_ts.into()),
+        }
+    }
+
+    pub fn dm(channel_id: impl Into<String>, group: bool) -> Self {
+        Self {
+            kind: if group {
+                ConversationKind::GroupDm
+            } else {
+                ConversationKind::Dm
+            },
+            channel_id: channel_id.into(),
+            thread_ts: None,
+        }
+    }
+
+    pub fn tab_id(&self) -> &'static str {
+        self.kind.web_tab_id()
+    }
+
+    pub fn as_key_string(&self) -> String {
+        match (&self.kind, &self.thread_ts) {
+            (ConversationKind::Thread, Some(ts)) => format!("th:{}:{ts}", self.channel_id),
+            (ConversationKind::Dm | ConversationKind::GroupDm, _) => {
+                format!("dm:{}", self.channel_id)
+            }
+            _ => format!("ch:{}", self.channel_id),
+        }
+    }
+
+    /// Parses a tab key (`ch:<id>`, `th:<id>:<ts>`, `dm:<id>`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        if let Some(rest) = raw.strip_prefix("th:") {
+            let (channel_id, thread_ts) = rest.split_once(':')?;
+            if channel_id.is_empty() || thread_ts.is_empty() {
+                return None;
+            }
+            return Some(Self::thread(channel_id, thread_ts));
+        }
+        if let Some(channel_id) = raw.strip_prefix("dm:") {
+            if channel_id.is_empty() {
+                return None;
+            }
+            return Some(Self::dm(channel_id, false));
+        }
+        if let Some(channel_id) = raw.strip_prefix("ch:") {
+            if channel_id.is_empty() {
+                return None;
+            }
+            return Some(Self::channel(channel_id, false));
+        }
+        None
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceInfo {
+    pub team_id: String,
+    pub team_name: String,
+    pub team_url: String,
+    pub user_id: String,
+    pub user_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserProfile {
+    pub id: String,
+    pub username: String,
+    pub display_name: String,
+    pub title: Option<String>,
+    pub online: bool,
+    pub is_bot: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reaction {
+    pub name: String,
+    pub count: u32,
+    pub reacted_by_me: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CodeAnchor {
+    /// Raw matched label shown on the chip (e.g. `OrderService.java:142`).
+    pub label: String,
+    /// Relative or file path extracted from the message.
+    pub path: String,
+    /// 1-based line number (converted to 0-based when calling `host::open_location`).
+    pub line: u32,
+    /// Optional 1-based column.
+    pub column: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiffBlock {
+    pub title: String,
+    pub file_name: Option<String>,
+    pub left: String,
+    pub right: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub ts: String,
+    pub channel_id: String,
+    pub thread_ts: Option<String>,
+    pub user_id: String,
+    pub author_name: String,
+    pub text: String,
+    pub reply_count: u32,
+    pub latest_reply_ts: Option<String>,
+    pub reactions: Vec<Reaction>,
+    pub mentions_me: bool,
+    pub code_anchors: Vec<CodeAnchor>,
+    pub diff_blocks: Vec<DiffBlock>,
+    pub permalink: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Conversation {
+    pub id: String,
+    pub kind: ConversationKind,
+    /// Display name: `#backend-alerts` for channels, `@alex` for 1:1 DMs, etc.
+    pub name: String,
+    pub topic: Option<String>,
+    pub purpose: Option<String>,
+    pub peer_user_id: Option<String>,
+    pub online: bool,
+    pub unread_count: u32,
+    pub mention_count: u32,
+    pub last_read_ts: Option<String>,
+    pub latest_ts: Option<String>,
+    pub latest_preview: Option<String>,
+    pub is_repo_channel: bool,
+    pub is_pinned: bool,
+    pub is_muted: bool,
+    pub member_count: Option<u32>,
+}
+
+impl Conversation {
+    pub fn key(&self) -> ConversationKey {
+        match self.kind {
+            ConversationKind::Dm => ConversationKey::dm(&self.id, false),
+            ConversationKind::GroupDm => ConversationKey::dm(&self.id, true),
+            ConversationKind::PrivateChannel => ConversationKey::channel(&self.id, true),
+            ConversationKind::Channel => ConversationKey::channel(&self.id, false),
+            ConversationKind::Thread => {
+                ConversationKey::thread(&self.id, self.latest_ts.as_deref().unwrap_or("0"))
+            }
+        }
+    }
+
+    pub fn tab_title(&self) -> String {
+        match self.kind {
+            ConversationKind::Channel | ConversationKind::PrivateChannel => {
+                if self.name.starts_with('#') {
+                    self.name.clone()
+                } else {
+                    format!("#{}", self.name)
+                }
+            }
+            ConversationKind::Dm => {
+                if self.name.starts_with('@') {
+                    self.name.clone()
+                } else {
+                    format!("@{}", self.name)
+                }
+            }
+            ConversationKind::GroupDm | ConversationKind::Thread => self.name.clone(),
+        }
+    }
+}
+
+/// Summary of an active thread shown in the sidebar's "Threads" section and openable as a `thread` tab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSummary {
+    pub channel_id: String,
+    pub channel_name: String,
+    pub thread_ts: String,
+    pub root_author: String,
+    pub root_preview: String,
+    pub reply_count: u32,
+    pub latest_reply_ts: String,
+    pub unread_count: u32,
+    pub mention_count: u32,
+    pub is_pinned: bool,
+    pub is_muted: bool,
+}
+
+impl ThreadSummary {
+    pub fn key(&self) -> ConversationKey {
+        ConversationKey::thread(&self.channel_id, &self.thread_ts)
+    }
+
+    pub fn tab_title(&self) -> String {
+        let ch = if self.channel_name.starts_with('#') {
+            self.channel_name.clone()
+        } else {
+            format!("#{}", self.channel_name)
+        };
+        let snippet: String = self.root_preview.chars().take(36).collect();
+        let trimmed = snippet.trim();
+        if trimmed.is_empty() {
+            format!("{ch}: Thread")
+        } else {
+            format!("{ch}: {trimmed}")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SyncMode {
+    #[default]
+    Disconnected,
+    Polling,
+    SocketMode,
+    Demo,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BadgeMode {
+    #[default]
+    Mentions,
+    All,
+    None,
+}
+
+impl BadgeMode {
+    pub fn from_setting(s: &str) -> Self {
+        match s.trim().trim_matches('"') {
+            "all" => Self::All,
+            "none" => Self::None,
+            _ => Self::Mentions,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginSettings {
+    pub repo_channels: Vec<String>,
+    pub active_poll_interval_sec: u32,
+    pub background_poll_interval_sec: u32,
+    pub enable_socket_mode: bool,
+    pub badge_mode: BadgeMode,
+    pub redact_secrets_on_share: bool,
+    pub agent_provider: String,
+    pub oauth_client_id: String,
+    pub oauth_redirect_proxy_url: String,
+}
+
+impl Default for PluginSettings {
+    fn default() -> Self {
+        Self {
+            repo_channels: Vec::new(),
+            active_poll_interval_sec: 5,
+            background_poll_interval_sec: 45,
+            enable_socket_mode: false,
+            badge_mode: BadgeMode::Mentions,
+            redact_secrets_on_share: true,
+            agent_provider: "claude".into(),
+            oauth_client_id: String::new(),
+            oauth_redirect_proxy_url: String::new(),
+        }
+    }
+}
+
+/// Unsent draft saved per conversation tab key (`ch:...`, `th:...`, `dm:...`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DraftEntry {
+    pub text: String,
+    pub from_agent: bool,
+    pub reply_broadcast: bool,
+}
+
+/// Snapshot pushed to the right-hand Slack Sidebar tool window (`web/sidebar.html`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarSnapshot {
+    pub authenticated: bool,
+    pub demo_mode: bool,
+    pub has_app_token: bool,
+    pub sync_mode: SyncMode,
+    pub dnd_enabled: bool,
+    pub rate_limited_until_hint: Option<String>,
+    pub last_error: Option<String>,
+    pub workspace: Option<WorkspaceInfo>,
+    pub total_mentions: u32,
+    pub total_unread: u32,
+    pub active_tab_key: Option<String>,
+    pub open_tab_keys: Vec<String>,
+    pub channels: Vec<Conversation>,
+    pub threads: Vec<ThreadSummary>,
+    pub dms: Vec<Conversation>,
+}
+
+/// Snapshot pushed to an individual Channel, Thread, or DM editor tab (`web/chat.html`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabSnapshot {
+    pub tab_key: String,
+    pub tab_id: String,
+    pub kind: ConversationKind,
+    pub channel_id: String,
+    pub channel_name: String,
+    pub thread_ts: Option<String>,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub online: Option<bool>,
+    pub is_pinned: bool,
+    pub is_muted: bool,
+    pub demo_mode: bool,
+    pub sync_mode: SyncMode,
+    pub dnd_enabled: bool,
+    pub current_user_id: String,
+    pub workspace_url: Option<String>,
+    pub messages: Vec<Message>,
+    pub draft: DraftEntry,
+    pub users: BTreeMap<String, String>,
+    pub last_error: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conversation_key_roundtrips_all_kinds() {
+        let ch = ConversationKey::channel("C123", false);
+        assert_eq!(ch.as_key_string(), "ch:C123");
+        assert_eq!(ch.tab_id(), "channel");
+        assert_eq!(
+            ConversationKey::parse("ch:C123").unwrap().channel_id,
+            "C123"
+        );
+
+        let th = ConversationKey::thread("C123", "1700000000.000100");
+        assert_eq!(th.as_key_string(), "th:C123:1700000000.000100");
+        assert_eq!(th.tab_id(), "thread");
+        let parsed_th = ConversationKey::parse("th:C123:1700000000.000100").unwrap();
+        assert_eq!(parsed_th, th);
+
+        let dm = ConversationKey::dm("D999", false);
+        assert_eq!(dm.as_key_string(), "dm:D999");
+        assert_eq!(dm.tab_id(), "dm");
+        assert_eq!(
+            ConversationKey::parse("dm:D999").unwrap().channel_id,
+            "D999"
+        );
+
+        assert!(ConversationKey::parse("").is_none());
+        assert!(ConversationKey::parse("th:C123:").is_none());
+        assert!(ConversationKey::parse("unknown:1").is_none());
+    }
+}

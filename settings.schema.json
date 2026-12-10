@@ -1,0 +1,60 @@
+{
+  "properties": {
+    "repoChannels": {
+      "type": "string",
+      "title": "Repository Channels",
+      "description": "Comma-separated Slack channel names or IDs pinned to the current repository (e.g. #backend-alerts, #payments).",
+      "default": ""
+    },
+    "activePollIntervalSec": {
+      "type": "integer",
+      "title": "Active Tab Poll Interval (seconds)",
+      "description": "Tier 1 REST polling cadence for the currently visible conversation tab (3–120 seconds).",
+      "default": 5
+    },
+    "backgroundPollIntervalSec": {
+      "type": "integer",
+      "title": "Background Sync Interval (seconds)",
+      "description": "Tier 1 REST polling cadence for pinned/repo channels and unread counts (15–300 seconds).",
+      "default": 45
+    },
+    "enableSocketMode": {
+      "type": "boolean",
+      "title": "Enable Tier 2 Socket Mode (WebSocket)",
+      "description": "Connect to Slack Socket Mode automatically when an App-Level token (xapp-) is configured.",
+      "default": false
+    },
+    "badgeMode": {
+      "type": "string",
+      "title": "Unread Badge Mode",
+      "description": "Which events show a badge on the Slack tool window stripe and open tabs.",
+      "enum": ["mentions", "all", "none"],
+      "default": "mentions"
+    },
+    "redactSecretsOnShare": {
+      "type": "boolean",
+      "title": "Scan & Redact Secrets on Share Selection",
+      "description": "Scan code selections for tokens, API keys, and private keys before sharing to Slack.",
+      "default": true
+    },
+    "agentProvider": {
+      "type": "string",
+      "title": "Default Coding Agent Provider",
+      "description": "Provider selected when clicking Investigate in Agent on a Slack thread.",
+      "enum": ["claude", "codex", "copilot", "cursor", "gemini"],
+      "default": "claude"
+    },
+    "oauthClientId": {
+      "type": "string",
+      "title": "OAuth Client ID (BYO Slack App)",
+      "description": "Optional Slack App Client ID for Sign In with OAuth.",
+      "default": ""
+    },
+    "oauthRedirectProxyUrl": {
+      "type": "string",
+      "title": "OAuth HTTPS Redirect Bounce URL",
+      "description": "HTTPS callback URL forwarding the PKCE code to OpenIDEA's local loopback listener (leave blank for loopback URI).",
+      "default": ""
+    }
+  }
+}

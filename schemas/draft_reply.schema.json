@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "properties": {
+    "channelId": {
+      "type": "string",
+      "description": "Target Slack channel or DM ID."
+    },
+    "threadTs": {
+      "type": "string",
+      "description": "Optional thread timestamp if drafting a thread reply."
+    },
+    "text": {
+      "type": "string",
+      "description": "Draft reply text to populate into the local composer for human review."
+    },
+    "openTab": {
+      "type": "boolean",
+      "description": "Whether to open/focus the target conversation tab so the user can review and send (default: true)."
+    }
+  },
+  "required": ["channelId", "text"]
+}

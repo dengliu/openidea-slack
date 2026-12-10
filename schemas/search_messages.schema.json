@@ -1,0 +1,16 @@
+{
+  "type": "object",
+  "properties": {
+    "query": {
+      "type": "string",
+      "description": "Search query matched against cached messages and Slack search.messages."
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Maximum number of matches to return (default: 25)."
+    }
+  },
+  "required": ["query"]
+}

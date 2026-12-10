@@ -1,0 +1,1550 @@
+//! OpenIDEA Slack plugin (`dengliu.slack`):
+//! Agents-inspired right-hand sidebar managing channels, active threads and 1:1/group DMs,
+//! with each conversation opening as a keyed, splittable editor tab (`[[contributes.webTabs]]`, API 1.23).
+pub mod code_links;
+pub mod mcp;
+pub mod model;
+pub mod protocol;
+pub mod redaction;
+pub mod slack_api;
+pub mod state;
+
+use crate::code_links::{
+    build_agent_investigation_prompt, extract_code_anchors, extract_diff_blocks,
+};
+use crate::model::{ConversationKey, ConversationKind, DraftEntry, Message, SyncMode};
+use crate::protocol::{SidebarCommand, SidebarOutbound, TabCommand, TabOutbound};
+use crate::redaction::scan_and_redact;
+use crate::slack_api::{SECRET_APP_TOKEN, SECRET_USER_TOKEN, SlackApiError};
+use crate::state::SlackState;
+use openidea_plugin::host::{WebSocket, WebSocketRequest};
+use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
+use openidea_plugin::views::{TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch};
+use openidea_plugin::{
+    ContentDiff, Context, Error, Event, EventKind, Invocation, McpProvider, NewTask,
+    NotificationLevel, PickItem, Plugin, StatusItem, StatusMenuEntry, host, register_plugin,
+};
+use serde_json::Value;
+
+const SIDEBAR_VIEW_ID: &str = "slack";
+const STATUS_ITEM_ID: &str = "slack-status";
+const TIMER_ACTIVE_POLL: &str = "slack-poll-active";
+const TIMER_BG_POLL: &str = "slack-poll-bg";
+
+#[derive(Default)]
+pub struct SlackPlugin {
+    pub state: SlackState,
+    socket: Option<WebSocket>,
+}
+
+impl SlackPlugin {
+    /// Opens or focuses a Channel, Thread, or DM as a keyed editor tab (`views.open-web-tab`, API 1.23).
+    pub fn open_conversation_tab(
+        &mut self,
+        key: &ConversationKey,
+        focus: bool,
+        split: bool,
+        _ctx: &Invocation,
+    ) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        let key_str = key.as_key_string();
+
+        // Sync fresh messages on demand when opening a real Slack conversation.
+        if !self.state.persisted.demo_mode
+            && self.state.is_authenticated()
+            && !self.state.persisted.messages.contains_key(&key_str)
+        {
+            let _ = self.sync_conversation(key, 50);
+        }
+
+        let snap = self.state.tab_snapshot(key);
+        let mut tab = WebTab::new(key.tab_id(), &key_str, &snap.title);
+        tab.params = Some(
+            serde_json::json!({
+                "tabKey": key_str,
+                "kind": key.kind,
+                "channelId": key.channel_id,
+                "threadTs": key.thread_ts,
+            })
+            .to_string(),
+        );
+        tab.badge = Some(self.state.tab_badge_for(&key_str));
+        tab.badge_tooltip = self.state.tab_badge_tooltip(&key_str);
+        tab.focus = focus;
+        tab.placement = if split {
+            TabPlacement::SplitRight
+        } else {
+            TabPlacement::Active
+        };
+
+        host::open_web_tab(&tab)?;
+        self.state.open_tabs.insert(key_str.clone());
+        if focus {
+            self.state.active_tab_key = Some(key_str.clone());
+            self.state.visible_tabs.insert(key_str.clone());
+            self.mark_conversation_read(key);
+        }
+        self.push_tab_snapshot(key);
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+        self.schedule_polls();
+        Ok(())
+    }
+
+    pub fn push_sidebar_snapshot(&self) {
+        let out = SidebarOutbound::State {
+            snapshot: Box::new(self.state.sidebar_snapshot()),
+        };
+        if let Ok(json) = serde_json::to_string(&out) {
+            let _ = host::post_view_message(SIDEBAR_VIEW_ID, &json);
+        }
+    }
+
+    pub fn push_tab_snapshot(&self, key: &ConversationKey) {
+        let out = TabOutbound::State {
+            snapshot: Box::new(self.state.tab_snapshot(key)),
+        };
+        if let Ok(json) = serde_json::to_string(&out) {
+            let _ = host::post_tab_message(key.tab_id(), &key.as_key_string(), &json);
+        }
+    }
+
+    pub fn refresh_chrome(&self) {
+        let badge = self.state.sidebar_badge();
+        let _ = host::set_view_badge(SIDEBAR_VIEW_ID, badge.as_deref());
+
+        let (mentions, unread) = self.state.totals();
+        let text = if self.state.persisted.dnd_enabled {
+            "Slack (DND)".to_owned()
+        } else if !self.state.is_authenticated() {
+            "Slack".to_owned()
+        } else if mentions > 0 {
+            format!("Slack ({mentions})")
+        } else if unread > 0 {
+            format!("Slack · {unread}")
+        } else {
+            "Slack".to_owned()
+        };
+        let sync_label = match self.state.sync_mode {
+            SyncMode::SocketMode => "Realtime Socket Mode",
+            SyncMode::Polling => "Adaptive Polling",
+            SyncMode::Demo => "Demo Workspace",
+            SyncMode::Disconnected => "Not connected",
+        };
+        let status = StatusItem {
+            text,
+            tooltip: Some(format!("Slack — {sync_label}")),
+            command: Some("open-sidebar".into()),
+        };
+        let menu = vec![
+            StatusMenuEntry::Header(format!("Slack ({sync_label})")),
+            StatusMenuEntry::action("Open Slack Sidebar", "open-sidebar"),
+            StatusMenuEntry::action("Quick Switch Channel / Thread / DM…", "open-conversation"),
+            StatusMenuEntry::Separator,
+            StatusMenuEntry::action(
+                if self.state.persisted.dnd_enabled {
+                    "Resume Notifications (Exit Focus Mode)"
+                } else {
+                    "Enable Focus Mode (Mute Badges)"
+                },
+                "toggle-dnd",
+            ),
+            StatusMenuEntry::action("Sync Now", "sync-now"),
+            StatusMenuEntry::action("Mark All Read", "mark-all-read"),
+        ];
+        if host::set_status_item_menu(STATUS_ITEM_ID, &status, &menu).is_err() {
+            host::set_status_item(STATUS_ITEM_ID, &status);
+        }
+    }
+
+    fn update_open_tab_badge(&self, key: &ConversationKey) {
+        let key_str = key.as_key_string();
+        if !self.state.open_tabs.contains(&key_str) {
+            return;
+        }
+        let badge = self.state.tab_badge_for(&key_str);
+        let tooltip = self.state.tab_badge_tooltip(&key_str).unwrap_or_default();
+        let _ = host::update_web_tab(
+            key.tab_id(),
+            &key_str,
+            &WebTabPatch {
+                badge: Some(badge),
+                badge_tooltip: Some(tooltip),
+                ..WebTabPatch::default()
+            },
+        );
+    }
+
+    fn mark_conversation_read(&mut self, key: &ConversationKey) {
+        let latest = self.state.mark_key_read(key);
+        self.update_open_tab_badge(key);
+        if !self.state.persisted.demo_mode
+            && self.state.is_authenticated()
+            && let Some(ts) = latest
+        {
+            let _ = slack_api::mark_read(&key.channel_id, &ts);
+        }
+        self.state.save();
+    }
+
+    pub fn sync_workspace(&mut self) -> Result<(), SlackApiError> {
+        if self.state.persisted.demo_mode {
+            return Ok(());
+        }
+        if !host::secret_is_set(SECRET_USER_TOKEN) {
+            self.state.sync_mode = SyncMode::Disconnected;
+            return Ok(());
+        }
+        let ws = slack_api::auth_test()?;
+        self.state.persisted.workspace = Some(ws);
+        if let Ok(users) = slack_api::list_users() {
+            self.state.persisted.users = users;
+        }
+        let convs = slack_api::list_conversations(&self.state.persisted.users)?;
+        self.state.upsert_conversations(convs);
+        self.state.last_error = None;
+        self.state.rate_limited_hint = None;
+        if self.socket.is_none() {
+            self.state.sync_mode = SyncMode::Polling;
+        }
+        self.state.save();
+        Ok(())
+    }
+
+    pub fn sync_conversation(
+        &mut self,
+        key: &ConversationKey,
+        limit: u32,
+    ) -> Result<bool, SlackApiError> {
+        if self.state.persisted.demo_mode || !host::secret_is_set(SECRET_USER_TOKEN) {
+            return Ok(false);
+        }
+        let current_uid = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.clone())
+            .unwrap_or_default();
+        let team_url = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.team_url.clone())
+            .unwrap_or_default();
+
+        let msgs = match (&key.kind, &key.thread_ts) {
+            (ConversationKind::Thread, Some(ts)) => slack_api::fetch_replies(
+                &key.channel_id,
+                ts,
+                limit,
+                &self.state.persisted.users,
+                &current_uid,
+                &team_url,
+            )?,
+            _ => slack_api::fetch_history(
+                &key.channel_id,
+                limit,
+                None,
+                &self.state.persisted.users,
+                &current_uid,
+                &team_url,
+            )?,
+        };
+        let changed = self.state.merge_messages(key, msgs);
+        self.state.last_error = None;
+        self.state.rate_limited_hint = None;
+        self.state.save();
+        Ok(changed)
+    }
+
+    /// Tier 1 adaptive polling scheduler (`events.schedule`):
+    /// - Visible tabs poll at `active_poll_interval_sec` (default 5s)
+    /// - Background/sidebar polls at `background_poll_interval_sec` (default 45s)
+    /// - Pauses active polling automatically when Tier 2 Socket Mode is connected, DND is active, or unauthenticated.
+    pub fn schedule_polls(&self) {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() || self.socket.is_some()
+        {
+            host::cancel_schedule(TIMER_ACTIVE_POLL);
+            host::cancel_schedule(TIMER_BG_POLL);
+            return;
+        }
+        if !self.state.visible_tabs.is_empty() {
+            let ms = self.state.settings.active_poll_interval_sec.clamp(3, 120) * 1000;
+            let _ = host::schedule(TIMER_ACTIVE_POLL, ms);
+        } else {
+            host::cancel_schedule(TIMER_ACTIVE_POLL);
+        }
+        let bg_ms = self
+            .state
+            .settings
+            .background_poll_interval_sec
+            .clamp(15, 300)
+            * 1000;
+        let _ = host::schedule(TIMER_BG_POLL, bg_ms);
+    }
+
+    fn handle_api_error(&mut self, err: SlackApiError) {
+        match err {
+            SlackApiError::RateLimited { retry_after_sec } => {
+                self.state.rate_limited_hint =
+                    Some(format!("Rate limited ({retry_after_sec}s backoff)"));
+                self.state.last_error = Some(format!(
+                    "Rate limited by Slack — retrying in {retry_after_sec}s"
+                ));
+                let backoff_ms = retry_after_sec.clamp(5, 300) * 1000;
+                let _ = host::schedule(TIMER_ACTIVE_POLL, backoff_ms);
+                let _ = host::schedule(TIMER_BG_POLL, backoff_ms.max(30_000));
+            }
+            other => {
+                self.state.last_error = Some(other.message());
+            }
+        }
+    }
+
+    /// Tier 2 Socket Mode (`apps.connections.open` + host-owned `WebSocket::connect`).
+    pub fn connect_socket_mode(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        if !host::secret_is_set(SECRET_APP_TOKEN) {
+            return Err(Error::Invalid(
+                "Configure `slack_app_token` (xapp-...) in Settings › Plugins › Slack first."
+                    .into(),
+            ));
+        }
+        let project = ctx
+            .project()
+            .or_else(|| host::projects().ok().and_then(|mut ps| ps.drain(..).next()))
+            .ok_or_else(|| {
+                Error::Invalid("Open a project window before connecting Socket Mode.".into())
+            })?;
+        let wss_url =
+            slack_api::open_socket_connection().map_err(|e| Error::Failed(e.message()))?;
+        let _ = host::subscribe(EventKind::WebsocketReady);
+        let ws = WebSocket::connect(
+            &project,
+            &WebSocketRequest {
+                url: wss_url,
+                headers: Vec::new(),
+                subprotocol: String::new(),
+            },
+        )?;
+        self.socket = Some(ws);
+        self.state.sync_mode = SyncMode::SocketMode;
+        self.state.last_error = None;
+        self.schedule_polls();
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+        Ok(())
+    }
+
+    pub fn disconnect_socket_mode(&mut self) {
+        if let Some(ws) = self.socket.take() {
+            let _ = ws.close();
+        }
+        self.state.sync_mode = if self.state.persisted.demo_mode {
+            SyncMode::Demo
+        } else if self.state.is_authenticated() {
+            SyncMode::Polling
+        } else {
+            SyncMode::Disconnected
+        };
+        self.schedule_polls();
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+    }
+
+    /// Drains inbound Socket Mode envelopes, sends mandatory ACKs, and routes live events.
+    pub fn drain_socket_events(&mut self) {
+        let Some(ws) = self.socket.as_ref() else {
+            return;
+        };
+        let Ok(batch) = ws.drain(32) else { return };
+        let mut acks: Vec<String> = Vec::new();
+        let mut envelopes: Vec<Value> = Vec::new();
+        for frame in batch.messages {
+            if let Ok(v) = serde_json::from_slice::<Value>(&frame) {
+                if let Some(env_id) = v["envelope_id"].as_str() {
+                    acks.push(env_id.to_owned());
+                }
+                envelopes.push(v);
+            }
+        }
+        for env_id in acks {
+            if let Some(ws) = self.socket.as_ref() {
+                let ack = serde_json::json!({ "envelope_id": env_id }).to_string();
+                let _ = ws.send(ack.as_bytes());
+            }
+        }
+        let mut any_change = false;
+        for env in envelopes {
+            if env["type"].as_str() == Some("disconnect") {
+                self.disconnect_socket_mode();
+                return;
+            }
+            if env["type"].as_str() == Some("events_api") {
+                let ev = &env["payload"]["event"];
+                if self.apply_slack_event(ev) {
+                    any_change = true;
+                }
+            }
+        }
+        if batch.closed {
+            self.disconnect_socket_mode();
+            return;
+        }
+        if any_change {
+            self.state.save();
+            self.push_sidebar_snapshot();
+            self.refresh_chrome();
+        }
+    }
+
+    fn apply_slack_event(&mut self, ev: &Value) -> bool {
+        let kind = ev["type"].as_str().unwrap_or("");
+        match kind {
+            "message" => {
+                // Skip message_deleted / message_changed tombstones without text.
+                if ev["subtype"]
+                    .as_str()
+                    .is_some_and(|s| s != "thread_broadcast")
+                {
+                    return false;
+                }
+                let Some(channel_id) = ev["channel"].as_str() else {
+                    return false;
+                };
+                let current_uid = self
+                    .state
+                    .persisted
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.user_id.clone())
+                    .unwrap_or_default();
+                let team_url = self
+                    .state
+                    .persisted
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.team_url.clone())
+                    .unwrap_or_default();
+                let msg = slack_api::parse_one_message(
+                    channel_id,
+                    ev,
+                    &self.state.persisted.users,
+                    &current_uid,
+                    &team_url,
+                );
+                let key = if let Some(th) = &msg.thread_ts
+                    && th != &msg.ts
+                {
+                    ConversationKey::thread(channel_id, th)
+                } else if let Some(conv) = self.state.persisted.conversations.get(channel_id) {
+                    conv.key()
+                } else if channel_id.starts_with('D') {
+                    ConversationKey::dm(channel_id, false)
+                } else {
+                    ConversationKey::channel(channel_id, channel_id.starts_with('G'))
+                };
+                self.state.record_incoming_message(&key, msg);
+                self.update_open_tab_badge(&key);
+                if self.state.open_tabs.contains(&key.as_key_string()) {
+                    self.push_tab_snapshot(&key);
+                }
+                true
+            }
+            "reaction_added" | "reaction_removed" => {
+                let add = kind == "reaction_added";
+                let Some(name) = ev["reaction"].as_str() else {
+                    return false;
+                };
+                let Some(channel_id) = ev["item"]["channel"].as_str() else {
+                    return false;
+                };
+                let Some(ts) = ev["item"]["ts"].as_str() else {
+                    return false;
+                };
+                let actor = ev["user"].as_str().unwrap_or("");
+                let is_me = self
+                    .state
+                    .persisted
+                    .workspace
+                    .as_ref()
+                    .is_some_and(|w| w.user_id == actor);
+                let mut touched_keys = Vec::new();
+                for (k, list) in &mut self.state.persisted.messages {
+                    for m in list.iter_mut() {
+                        if m.channel_id == channel_id && m.ts == ts {
+                            apply_reaction_locally(m, name, add, is_me);
+                            if let Some(parsed) = ConversationKey::parse(k) {
+                                touched_keys.push(parsed);
+                            }
+                        }
+                    }
+                }
+                for k in &touched_keys {
+                    if self.state.open_tabs.contains(&k.as_key_string()) {
+                        self.push_tab_snapshot(k);
+                    }
+                }
+                !touched_keys.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// Sends a message in a channel, thread, or DM (both live Slack and Demo mode).
+    fn send_message(
+        &mut self,
+        key: &ConversationKey,
+        text: &str,
+        reply_broadcast: bool,
+    ) -> Result<(), Error> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let key_str = key.as_key_string();
+        let current_uid = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.clone())
+            .unwrap_or_else(|| "U_ME".into());
+        let team_url = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.team_url.clone())
+            .unwrap_or_default();
+
+        let posted = if self.state.persisted.demo_mode {
+            self.state.next_demo_seq += 1;
+            let ts = format!("1765393{:03}.000100", self.state.next_demo_seq);
+            let author_name = self
+                .state
+                .persisted
+                .users
+                .get(&current_uid)
+                .map(|u| u.display_name.clone())
+                .unwrap_or_else(|| "You".into());
+            Message {
+                ts: ts.clone(),
+                channel_id: key.channel_id.clone(),
+                thread_ts: key.thread_ts.clone(),
+                user_id: current_uid,
+                author_name,
+                code_anchors: extract_code_anchors(trimmed),
+                diff_blocks: extract_diff_blocks(trimmed),
+                text: trimmed.to_owned(),
+                reply_count: 0,
+                latest_reply_ts: None,
+                reactions: Vec::new(),
+                mentions_me: false,
+                permalink: Some(format!(
+                    "https://acme-eng.slack.com/archives/{}/p{}",
+                    key.channel_id,
+                    ts.replace('.', "")
+                )),
+            }
+        } else {
+            slack_api::post_message(
+                &key.channel_id,
+                trimmed,
+                key.thread_ts.as_deref(),
+                reply_broadcast,
+                &self.state.persisted.users,
+                &current_uid,
+                &team_url,
+            )
+            .map_err(|e| {
+                let msg = e.message();
+                self.handle_api_error(e);
+                Error::Failed(msg)
+            })?
+        };
+
+        self.state.merge_messages(key, vec![posted.clone()]);
+        // Also mirror broadcast replies into the parent channel timeline.
+        if reply_broadcast && matches!(key.kind, ConversationKind::Thread) {
+            let parent_key = self
+                .state
+                .persisted
+                .conversations
+                .get(&key.channel_id)
+                .map(crate::model::Conversation::key)
+                .unwrap_or_else(|| ConversationKey::channel(&key.channel_id, false));
+            self.state.merge_messages(&parent_key, vec![posted]);
+            if self.state.open_tabs.contains(&parent_key.as_key_string()) {
+                self.push_tab_snapshot(&parent_key);
+            }
+        }
+        self.state.persisted.drafts.remove(&key_str);
+        self.state.save();
+        self.push_tab_snapshot(key);
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+        Ok(())
+    }
+
+    /// "Share Selection to Slack" (`editor.context` menu + shortcut) with local secret scanning & redaction.
+    fn share_selection(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        let editor = ctx
+            .editor()
+            .ok_or_else(|| Error::Invalid("Focus an editor with code to share.".into()))?;
+        let doc = editor.document()?;
+        let selections = editor.selections()?;
+        let path = editor.path();
+        let lang = editor.language();
+        let rel_path = ctx
+            .project()
+            .and_then(|p| p.root().ok())
+            .and_then(|root| {
+                path.strip_prefix(&root)
+                    .map(|r| r.trim_start_matches('/').to_owned())
+            })
+            .unwrap_or_else(|| path.clone());
+
+        let (snippet, line_start, line_end) = extract_selection_text(&doc.text, &selections);
+        if snippet.trim().is_empty() {
+            return Err(Error::Invalid(
+                "Select code or place the caret on a non-empty line to share.".into(),
+            ));
+        }
+
+        let final_snippet = if self.state.settings.redact_secrets_on_share {
+            let report = scan_and_redact(&snippet);
+            if report.has_secrets() {
+                let kinds: Vec<&str> = report.findings.iter().map(|f| f.kind).collect();
+                let confirm_body = format!(
+                    "Detected {} potential secret(s) in your selection ({}).\n\nClick OK to share with secrets redacted, or Cancel to abort.",
+                    report.findings.len(),
+                    kinds.join(", ")
+                );
+                if !host::confirm("Potential secrets detected", &confirm_body)? {
+                    return Ok(());
+                }
+                report.redacted_text
+            } else {
+                snippet
+            }
+        } else {
+            snippet
+        };
+
+        let target_key = self.pick_conversation_key("Share selection to Slack")?;
+        let Some(key) = target_key else { return Ok(()) };
+
+        let line_ref = if line_start == line_end {
+            format!("{rel_path}:{line_start}")
+        } else {
+            format!("{rel_path}:{line_start}-{line_end}")
+        };
+        let formatted = format!("`{line_ref}`\n```{lang}\n{final_snippet}\n```");
+
+        // Pre-fill draft & open the target tab so the user can add context and press Enter.
+        let key_str = key.as_key_string();
+        let existing = self
+            .state
+            .persisted
+            .drafts
+            .get(&key_str)
+            .map(|d| d.text.clone())
+            .unwrap_or_default();
+        let combined = if existing.trim().is_empty() {
+            formatted
+        } else {
+            format!("{existing}\n\n{formatted}")
+        };
+        self.state.persisted.drafts.insert(
+            key_str,
+            DraftEntry {
+                text: combined,
+                from_agent: false,
+                reply_broadcast: false,
+            },
+        );
+        self.state.save();
+        self.open_conversation_tab(&key, true, false, ctx)?;
+        Ok(())
+    }
+
+    fn attach_active_selection(&self, key: &ConversationKey, ctx: &Invocation) {
+        let Some(editor) = ctx.editor() else {
+            let _ = host::post_tab_message(
+                key.tab_id(),
+                &key.as_key_string(),
+                &serde_json::to_string(&TabOutbound::Error {
+                    message: "Focus a code editor to attach a @file:line reference.".into(),
+                })
+                .unwrap_or_default(),
+            );
+            return;
+        };
+        let path = editor.path();
+        let rel_path = ctx
+            .project()
+            .and_then(|p| p.root().ok())
+            .and_then(|root| {
+                path.strip_prefix(&root)
+                    .map(|r| r.trim_start_matches('/').to_owned())
+            })
+            .unwrap_or(path);
+        let lang = editor.language();
+        let snippet = match (editor.document(), editor.selections()) {
+            (Ok(doc), Ok(sels)) => {
+                let (body, start, end) = extract_selection_text(&doc.text, &sels);
+                let safe = if self.state.settings.redact_secrets_on_share {
+                    scan_and_redact(&body).redacted_text
+                } else {
+                    body
+                };
+                if safe.trim().is_empty() {
+                    format!("`{rel_path}:{start}`")
+                } else {
+                    let loc = if start == end {
+                        format!("{rel_path}:{start}")
+                    } else {
+                        format!("{rel_path}:{start}-{end}")
+                    };
+                    format!("`{loc}`\n```{lang}\n{safe}\n```")
+                }
+            }
+            _ => format!("`{rel_path}`"),
+        };
+        if let Ok(json) = serde_json::to_string(&TabOutbound::SelectionAttached { snippet }) {
+            let _ = host::post_tab_message(key.tab_id(), &key.as_key_string(), &json);
+        }
+    }
+
+    fn pick_conversation_key(&self, title: &str) -> Result<Option<ConversationKey>, Error> {
+        let snap = self.state.sidebar_snapshot();
+        let mut items = Vec::new();
+        for c in &snap.channels {
+            items.push(PickItem {
+                key: c.key().as_key_string(),
+                label: c.tab_title(),
+                description: c.topic.clone().or_else(|| Some("Channel".into())),
+            });
+        }
+        for th in &snap.threads {
+            items.push(PickItem {
+                key: th.key().as_key_string(),
+                label: th.tab_title(),
+                description: Some(format!("Thread · {} replies", th.reply_count)),
+            });
+        }
+        for dm in &snap.dms {
+            items.push(PickItem {
+                key: dm.key().as_key_string(),
+                label: dm.tab_title(),
+                description: Some(if dm.online {
+                    "DM · Online".into()
+                } else {
+                    "DM".into()
+                }),
+            });
+        }
+        if items.is_empty() {
+            host::notify(
+                NotificationLevel::Info,
+                "Slack",
+                "No conversations loaded yet. Open the Slack sidebar to sign in or load the demo workspace.",
+            );
+            return Ok(None);
+        }
+        let chosen = host::pick(title, &items)?;
+        Ok(chosen.and_then(|k| ConversationKey::parse(&k)))
+    }
+
+    fn sign_in_oauth(&mut self) -> Result<(), Error> {
+        self.state.reload_settings();
+        if self.state.settings.oauth_client_id.is_empty() {
+            host::notify(
+                NotificationLevel::Info,
+                "Slack OAuth Setup",
+                "Set your Slack App Client ID in Settings › Plugins › Slack, or paste a token directly in Settings › Plugins › Slack › Secrets.",
+            );
+            let _ = host::open_settings(None);
+            return Ok(());
+        }
+        let loopback = host::begin_loopback("slack/oauth/callback")?;
+        let loopback_uri = loopback.redirect_uri();
+        let redirect_uri = if self.state.settings.oauth_redirect_proxy_url.is_empty() {
+            loopback_uri.clone()
+        } else {
+            self.state.settings.oauth_redirect_proxy_url.clone()
+        };
+        let state_param = format!("openidea-slack-{}", self.state.next_demo_seq + 1);
+        let scopes = "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write,reactions:read,reactions:write,users:read,search:read";
+        let auth_url = format!(
+            "https://slack.com/oauth/v2/authorize?client_id={}&user_scope={}&redirect_uri={}&state={}",
+            slack_api::url_encode(&self.state.settings.oauth_client_id),
+            slack_api::url_encode(scopes),
+            slack_api::url_encode(&redirect_uri),
+            slack_api::url_encode(&state_param),
+        );
+        host::open_url(&auth_url)?;
+        let Some(query) = loopback.wait(120_000)? else {
+            return Err(Error::Failed("OAuth sign-in timed out.".into()));
+        };
+        let code = parse_query_param(&query, "code").ok_or_else(|| {
+            Error::Failed("OAuth callback did not contain an authorization code.".into())
+        })?;
+        let returned_state = parse_query_param(&query, "state").unwrap_or_default();
+        if returned_state != state_param {
+            return Err(Error::Failed(
+                "OAuth state mismatch; aborted for safety.".into(),
+            ));
+        }
+        let token = slack_api::exchange_oauth_code(
+            &self.state.settings.oauth_client_id,
+            &code,
+            &redirect_uri,
+        )
+        .map_err(|e| Error::Failed(e.message()))?;
+        host::secret_set(SECRET_USER_TOKEN, &token)?;
+        self.state.persisted.demo_mode = false;
+        if let Err(err) = self.sync_workspace() {
+            self.handle_api_error(err);
+        }
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+        self.schedule_polls();
+        Ok(())
+    }
+
+    fn open_code_anchor(
+        &self,
+        raw_path: &str,
+        line_1_based: u32,
+        col_1_based: Option<u32>,
+        ctx: &Invocation,
+    ) {
+        let line0 = line_1_based.saturating_sub(1);
+        let col0 = col_1_based.unwrap_or(1).saturating_sub(1);
+        // Try exact path first, then resolve filename match inside the active project via `find_files`.
+        if host::open_location(raw_path, line0, col0).is_ok() {
+            return;
+        }
+        if let Some(project) = ctx.project() {
+            let file_name = raw_path.rsplit(['/', '\\']).next().unwrap_or(raw_path);
+            let glob = format!("**/{file_name}");
+            if let Ok(matches) = project.find_files(&glob, 10)
+                && let Some(best) = matches
+                    .iter()
+                    .find(|p| p.ends_with(raw_path))
+                    .or_else(|| matches.first())
+            {
+                let _ = host::open_location(best, line0, col0);
+                return;
+            }
+        }
+        host::notify(
+            NotificationLevel::Warning,
+            "Slack",
+            &format!("Could not locate `{raw_path}` in the current project."),
+        );
+    }
+
+    fn investigate_in_agent(&self, key: &ConversationKey) -> Result<(), Error> {
+        let snap = self.state.tab_snapshot(key);
+        let prompt = build_agent_investigation_prompt(
+            &snap.channel_name,
+            key.thread_ts.as_deref(),
+            &snap.messages,
+        );
+        let task = NewTask {
+            provider: self.state.settings.agent_provider.clone(),
+            prompt,
+            fork: None,
+        };
+        let _task_id = host::start_agent_task(&task)?;
+        Ok(())
+    }
+
+    pub fn search_cached_messages(&self, query: &str, limit: usize) -> Vec<Message> {
+        let needle = query.to_ascii_lowercase();
+        let mut out = Vec::new();
+        for msgs in self.state.persisted.messages.values() {
+            for m in msgs.iter().rev() {
+                if m.text.to_ascii_lowercase().contains(&needle)
+                    || m.author_name.to_ascii_lowercase().contains(&needle)
+                {
+                    out.push(m.clone());
+                    if out.len() >= limit {
+                        return out;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn handle_sidebar_command(
+        &mut self,
+        cmd: SidebarCommand,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        match cmd {
+            SidebarCommand::Ready => {
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+                self.schedule_polls();
+            }
+            SidebarCommand::Refresh => {
+                if let Err(err) = self.sync_workspace() {
+                    self.handle_api_error(err);
+                }
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            SidebarCommand::LoadDemo => {
+                self.state.load_demo_workspace();
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            SidebarCommand::ExitDemo => {
+                self.state.persisted.demo_mode = false;
+                self.state.persisted.conversations.clear();
+                self.state.persisted.threads.clear();
+                self.state.persisted.messages.clear();
+                self.state.persisted.workspace = None;
+                self.state.sync_mode = if host::secret_is_set(SECRET_USER_TOKEN) {
+                    SyncMode::Polling
+                } else {
+                    SyncMode::Disconnected
+                };
+                self.state.save();
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            SidebarCommand::OpenSettings => {
+                let _ = host::open_settings(None);
+            }
+            SidebarCommand::OpenPermissions => {
+                let _ = host::open_permissions();
+            }
+            SidebarCommand::StartOAuth => {
+                self.sign_in_oauth()?;
+            }
+            SidebarCommand::ConnectSocket => {
+                if let Err(err) = self.connect_socket_mode(ctx) {
+                    self.state.last_error = Some(format!("{err:?}"));
+                    self.push_sidebar_snapshot();
+                }
+            }
+            SidebarCommand::DisconnectSocket => {
+                self.disconnect_socket_mode();
+            }
+            SidebarCommand::ToggleDnd => {
+                self.state.persisted.dnd_enabled = !self.state.persisted.dnd_enabled;
+                self.state.save();
+                self.refresh_all_open_tab_badges();
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            SidebarCommand::MarkAllRead => {
+                self.state.mark_all_read();
+                self.state.save();
+                self.refresh_all_open_tab_badges();
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            SidebarCommand::OpenConversation { key, focus, split } => {
+                if let Some(parsed) = ConversationKey::parse(&key) {
+                    self.open_conversation_tab(&parsed, focus, split, ctx)?;
+                }
+            }
+            SidebarCommand::TogglePin { key } => {
+                if !self.state.persisted.pinned_keys.remove(&key) {
+                    self.state.persisted.pinned_keys.insert(key.clone());
+                }
+                self.state.apply_repo_channel_flags();
+                self.state.save();
+                if let Some(parsed) = ConversationKey::parse(&key)
+                    && self.state.open_tabs.contains(&key)
+                {
+                    self.push_tab_snapshot(&parsed);
+                }
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::ToggleMute { key } => {
+                if !self.state.persisted.muted_keys.remove(&key) {
+                    self.state.persisted.muted_keys.insert(key.clone());
+                }
+                self.state.apply_repo_channel_flags();
+                self.state.save();
+                if let Some(parsed) = ConversationKey::parse(&key) {
+                    self.update_open_tab_badge(&parsed);
+                    if self.state.open_tabs.contains(&key) {
+                        self.push_tab_snapshot(&parsed);
+                    }
+                }
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            SidebarCommand::MarkRead { key } => {
+                if let Some(parsed) = ConversationKey::parse(&key) {
+                    self.mark_conversation_read(&parsed);
+                    self.push_sidebar_snapshot();
+                    self.refresh_chrome();
+                }
+            }
+            SidebarCommand::OpenExternal { url } => {
+                let _ = host::open_url(&url);
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_tab_command(
+        &mut self,
+        key: &ConversationKey,
+        cmd: TabCommand,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        let key_str = key.as_key_string();
+        match cmd {
+            TabCommand::Ready => {
+                self.state.open_tabs.insert(key_str);
+                self.push_tab_snapshot(key);
+            }
+            TabCommand::Refresh => {
+                if let Err(err) = self.sync_conversation(key, 60) {
+                    self.handle_api_error(err);
+                }
+                self.push_tab_snapshot(key);
+                self.push_sidebar_snapshot();
+            }
+            TabCommand::SendMessage {
+                text,
+                reply_broadcast,
+            } => {
+                if let Err(err) = self.send_message(key, &text, reply_broadcast) {
+                    let _ = host::post_tab_message(
+                        key.tab_id(),
+                        &key_str,
+                        &serde_json::to_string(&TabOutbound::Error {
+                            message: format!("{err:?}"),
+                        })
+                        .unwrap_or_default(),
+                    );
+                }
+            }
+            TabCommand::SaveDraft {
+                text,
+                reply_broadcast,
+            } => {
+                if text.trim().is_empty() {
+                    self.state.persisted.drafts.remove(&key_str);
+                } else {
+                    let from_agent = self
+                        .state
+                        .persisted
+                        .drafts
+                        .get(&key_str)
+                        .is_some_and(|d| d.from_agent);
+                    self.state.persisted.drafts.insert(
+                        key_str,
+                        DraftEntry {
+                            text,
+                            from_agent,
+                            reply_broadcast,
+                        },
+                    );
+                }
+                self.state.save();
+            }
+            TabCommand::ClearAgentDraftFlag => {
+                if let Some(draft) = self.state.persisted.drafts.get_mut(&key_str) {
+                    draft.from_agent = false;
+                    self.state.save();
+                }
+                self.push_tab_snapshot(key);
+            }
+            TabCommand::OpenThread {
+                channel_id,
+                thread_ts,
+                split,
+            } => {
+                let th_key = ConversationKey::thread(channel_id, thread_ts);
+                self.open_conversation_tab(&th_key, true, split, ctx)?;
+            }
+            TabCommand::ToggleReaction { ts, name, add } => {
+                if !self.state.persisted.demo_mode && self.state.is_authenticated() {
+                    let _ = slack_api::toggle_reaction(&key.channel_id, &ts, &name, add);
+                }
+                if let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)
+                    && let Some(m) = msgs.iter_mut().find(|m| m.ts == ts)
+                {
+                    apply_reaction_locally(m, &name, add, true);
+                }
+                self.state.save();
+                self.push_tab_snapshot(key);
+            }
+            TabCommand::OpenLocation { path, line, column } => {
+                self.open_code_anchor(&path, line, column, ctx);
+            }
+            TabCommand::OpenDiff {
+                title,
+                file_name,
+                left,
+                right,
+            } => {
+                let diff = ContentDiff {
+                    left,
+                    right,
+                    left_label: Some("Before".into()),
+                    right_label: Some("Proposed".into()),
+                    title: Some(title),
+                };
+                let _ = host::open_diff(&diff, file_name.as_deref());
+            }
+            TabCommand::InvestigateInAgent => {
+                if let Err(err) = self.investigate_in_agent(key) {
+                    let _ = host::post_tab_message(
+                        key.tab_id(),
+                        &key_str,
+                        &serde_json::to_string(&TabOutbound::Error {
+                            message: format!("Could not start agent task: {err:?}"),
+                        })
+                        .unwrap_or_default(),
+                    );
+                }
+            }
+            TabCommand::AttachActiveSelection => {
+                self.attach_active_selection(key, ctx);
+            }
+            TabCommand::TogglePin => {
+                if !self.state.persisted.pinned_keys.remove(&key_str) {
+                    self.state.persisted.pinned_keys.insert(key_str);
+                }
+                self.state.apply_repo_channel_flags();
+                self.state.save();
+                self.push_tab_snapshot(key);
+                self.push_sidebar_snapshot();
+            }
+            TabCommand::ToggleMute => {
+                if !self.state.persisted.muted_keys.remove(&key_str) {
+                    self.state.persisted.muted_keys.insert(key_str);
+                }
+                self.state.apply_repo_channel_flags();
+                self.state.save();
+                self.update_open_tab_badge(key);
+                self.push_tab_snapshot(key);
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            TabCommand::MarkRead => {
+                self.mark_conversation_read(key);
+                self.push_tab_snapshot(key);
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            TabCommand::OpenInSlack { url } => {
+                let target = url.or_else(|| {
+                    self.state.persisted.workspace.as_ref().map(|w| {
+                        format!(
+                            "{}/archives/{}",
+                            w.team_url.trim_end_matches('/'),
+                            key.channel_id
+                        )
+                    })
+                });
+                if let Some(u) = target {
+                    let _ = host::open_url(&u);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn refresh_all_open_tab_badges(&self) {
+        for raw in &self.state.open_tabs {
+            if let Some(k) = ConversationKey::parse(raw) {
+                self.update_open_tab_badge(&k);
+            }
+        }
+    }
+}
+
+impl Plugin for SlackPlugin {
+    fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        let _ = host::subscribe(EventKind::SettingsChanged);
+        let _ = host::subscribe(EventKind::WebsocketReady);
+        if self.state.is_authenticated()
+            && !self.state.persisted.demo_mode
+            && self.state.persisted.conversations.is_empty()
+        {
+            let _ = self.sync_workspace();
+        }
+        self.refresh_chrome();
+        self.schedule_polls();
+        Ok(())
+    }
+
+    fn run_command(
+        &mut self,
+        id: &str,
+        ctx: &Invocation,
+        arg: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        self.state.ensure_loaded();
+        match id {
+            "open-sidebar" => {
+                host::reveal_view(SIDEBAR_VIEW_ID)?;
+                self.push_sidebar_snapshot();
+                Ok(None)
+            }
+            "open-conversation" => {
+                let key = if let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                    ConversationKey::parse(raw)
+                } else {
+                    self.pick_conversation_key("Open Slack Conversation")?
+                };
+                if let Some(k) = key {
+                    self.open_conversation_tab(&k, true, false, ctx)?;
+                }
+                Ok(None)
+            }
+            "share-selection" => {
+                self.share_selection(ctx)?;
+                Ok(None)
+            }
+            "toggle-dnd" => {
+                self.state.persisted.dnd_enabled = !self.state.persisted.dnd_enabled;
+                self.state.save();
+                self.refresh_all_open_tab_badges();
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+                Ok(None)
+            }
+            "sync-now" => {
+                if let Err(err) = self.sync_workspace() {
+                    self.handle_api_error(err);
+                }
+                let visible: Vec<String> = self.state.visible_tabs.iter().cloned().collect();
+                for key_str in visible {
+                    if let Some(key) = ConversationKey::parse(&key_str) {
+                        if let Err(err) = self.sync_conversation(&key, 50) {
+                            self.handle_api_error(err);
+                            break;
+                        }
+                        self.push_tab_snapshot(&key);
+                    }
+                }
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+                Ok(None)
+            }
+            "sign-in-oauth" => {
+                self.sign_in_oauth()?;
+                Ok(None)
+            }
+            "connect-socket" => {
+                self.connect_socket_mode(ctx)?;
+                Ok(None)
+            }
+            "disconnect-socket" => {
+                self.disconnect_socket_mode();
+                Ok(None)
+            }
+            "mark-all-read" => {
+                self.state.mark_all_read();
+                self.state.save();
+                self.refresh_all_open_tab_badges();
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+                Ok(None)
+            }
+            _ => Err(Error::NotFound(format!("unknown Slack command {id:?}"))),
+        }
+    }
+
+    fn handle_events(&mut self, events: &[Event], ctx: &Invocation) {
+        self.state.ensure_loaded();
+        for event in events {
+            match event {
+                Event::Other { kind, .. } if kind == "settings-changed" => {
+                    self.state.reload_settings();
+                    if self.state.settings.enable_socket_mode
+                        && self.socket.is_none()
+                        && host::secret_is_set(SECRET_APP_TOKEN)
+                    {
+                        let _ = self.connect_socket_mode(ctx);
+                    } else if !self.state.settings.enable_socket_mode && self.socket.is_some() {
+                        self.disconnect_socket_mode();
+                    }
+                    self.refresh_all_open_tab_badges();
+                    self.push_sidebar_snapshot();
+                    self.refresh_chrome();
+                    self.schedule_polls();
+                }
+                Event::Other { kind, .. } if kind == "websocket-ready" => {
+                    self.drain_socket_events();
+                }
+                Event::Other { kind, data } if kind == "timer" => {
+                    let id = serde_json::from_str::<String>(data).unwrap_or_else(|_| data.clone());
+                    if id == TIMER_ACTIVE_POLL {
+                        let visible: Vec<String> =
+                            self.state.visible_tabs.iter().cloned().collect();
+                        for key_str in visible {
+                            if let Some(key) = ConversationKey::parse(&key_str) {
+                                match self.sync_conversation(&key, 40) {
+                                    Ok(true) => self.push_tab_snapshot(&key),
+                                    Ok(false) => {}
+                                    Err(err) => {
+                                        self.handle_api_error(err);
+                                        self.push_sidebar_snapshot();
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                        self.schedule_polls();
+                    } else if id == TIMER_BG_POLL {
+                        if let Err(err) = self.sync_workspace() {
+                            self.handle_api_error(err);
+                        }
+                        self.push_sidebar_snapshot();
+                        self.refresh_chrome();
+                        self.schedule_polls();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Views for SlackPlugin {
+    fn render(
+        &mut self,
+        _view: &str,
+        _viewport: Option<Viewport>,
+        _ctx: &Invocation,
+    ) -> Result<View, Error> {
+        Ok(View::message("Slack"))
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        if view == SIDEBAR_VIEW_ID {
+            if let ViewEvent::Message(raw) = event
+                && let Ok(cmd) = serde_json::from_str::<SidebarCommand>(&raw)
+            {
+                self.handle_sidebar_command(cmd, ctx)?;
+            }
+            return Ok(());
+        }
+
+        // Web tab events (`channel`, `thread`, `dm`).
+        if let Some(msg) = event.tab_message() {
+            if let Some(key) = ConversationKey::parse(&msg.key)
+                && let Ok(cmd) = serde_json::from_str::<TabCommand>(&msg.text)
+            {
+                self.handle_tab_command(&key, cmd, ctx)?;
+            }
+            return Ok(());
+        }
+        if let Some(vis) = event.tab_visibility() {
+            if vis.visible {
+                self.state.open_tabs.insert(vis.key.clone());
+                self.state.visible_tabs.insert(vis.key.clone());
+                self.state.active_tab_key = Some(vis.key.clone());
+                if let Some(key) = ConversationKey::parse(&vis.key) {
+                    self.mark_conversation_read(&key);
+                    self.push_tab_snapshot(&key);
+                }
+            } else {
+                self.state.visible_tabs.remove(&vis.key);
+                if self.state.active_tab_key.as_deref() == Some(vis.key.as_str()) {
+                    self.state.active_tab_key = self.state.visible_tabs.iter().next().cloned();
+                }
+            }
+            self.push_sidebar_snapshot();
+            self.refresh_chrome();
+            self.schedule_polls();
+            return Ok(());
+        }
+        if let Some(closed_key) = event.tab_closed() {
+            self.state.open_tabs.remove(&closed_key);
+            self.state.visible_tabs.remove(&closed_key);
+            if self.state.active_tab_key.as_deref() == Some(closed_key.as_str()) {
+                self.state.active_tab_key = self.state.visible_tabs.iter().next().cloned();
+            }
+            self.push_sidebar_snapshot();
+            self.schedule_polls();
+        }
+        Ok(())
+    }
+}
+
+impl SearchProvider for SlackPlugin {
+    fn search(
+        &mut self,
+        category: &str,
+        query: &str,
+        limit: u32,
+        _ctx: &Invocation,
+    ) -> Result<SearchPage, Error> {
+        self.state.ensure_loaded();
+        if category != "slack" {
+            return Ok(SearchPage::default());
+        }
+        let q = query.trim().to_ascii_lowercase();
+        let max = (limit as usize).clamp(1, 50);
+        let mut items = Vec::new();
+        let snap = self.state.sidebar_snapshot();
+
+        for c in snap.channels.iter().chain(snap.dms.iter()) {
+            let name_match = q.is_empty()
+                || c.name.to_ascii_lowercase().contains(&q)
+                || c.topic
+                    .as_deref()
+                    .is_some_and(|t| t.to_ascii_lowercase().contains(&q));
+            if name_match {
+                let key = c.key().as_key_string();
+                items.push(SearchItem {
+                    id: key.clone(),
+                    title: c.tab_title(),
+                    description: c.topic.clone().or_else(|| c.latest_preview.clone()),
+                    target: SearchTarget::Command {
+                        id: "open-conversation".into(),
+                        arg: Some(key),
+                    },
+                });
+                if items.len() >= max {
+                    return Ok(SearchPage {
+                        items,
+                        has_more: true,
+                    });
+                }
+            }
+        }
+        for th in &snap.threads {
+            if q.is_empty()
+                || th.root_preview.to_ascii_lowercase().contains(&q)
+                || th.channel_name.to_ascii_lowercase().contains(&q)
+            {
+                let key = th.key().as_key_string();
+                items.push(SearchItem {
+                    id: key.clone(),
+                    title: th.tab_title(),
+                    description: Some(format!(
+                        "Thread by {} · {} replies",
+                        th.root_author, th.reply_count
+                    )),
+                    target: SearchTarget::Command {
+                        id: "open-conversation".into(),
+                        arg: Some(key),
+                    },
+                });
+                if items.len() >= max {
+                    return Ok(SearchPage {
+                        items,
+                        has_more: true,
+                    });
+                }
+            }
+        }
+        if !q.is_empty() {
+            for m in self.search_cached_messages(&q, max.saturating_sub(items.len())) {
+                let key = if let Some(th) = &m.thread_ts {
+                    ConversationKey::thread(&m.channel_id, th).as_key_string()
+                } else {
+                    ConversationKey::channel(&m.channel_id, false).as_key_string()
+                };
+                items.push(SearchItem {
+                    id: format!("msg:{}:{}", m.channel_id, m.ts),
+                    title: format!("{}: {}", m.author_name, state::first_line(&m.text, 72)),
+                    description: Some(format!("Message in {}", m.channel_id)),
+                    target: SearchTarget::Command {
+                        id: "open-conversation".into(),
+                        arg: Some(key),
+                    },
+                });
+                if items.len() >= max {
+                    return Ok(SearchPage {
+                        items,
+                        has_more: true,
+                    });
+                }
+            }
+        }
+        Ok(SearchPage {
+            items,
+            has_more: false,
+        })
+    }
+}
+
+impl McpProvider for SlackPlugin {
+    fn call(&mut self, tool: &str, arguments: &str, ctx: &Invocation) -> Result<String, Error> {
+        mcp::dispatch(self, tool, arguments, ctx)
+    }
+}
+
+fn apply_reaction_locally(msg: &mut Message, name: &str, add: bool, is_me: bool) {
+    if let Some(pos) = msg.reactions.iter().position(|r| r.name == name) {
+        if add {
+            if !is_me || !msg.reactions[pos].reacted_by_me {
+                msg.reactions[pos].count = msg.reactions[pos].count.saturating_add(1);
+            }
+            if is_me {
+                msg.reactions[pos].reacted_by_me = true;
+            }
+        } else {
+            if !is_me || msg.reactions[pos].reacted_by_me {
+                msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(1);
+            }
+            if is_me {
+                msg.reactions[pos].reacted_by_me = false;
+            }
+            if msg.reactions[pos].count == 0 {
+                msg.reactions.remove(pos);
+            }
+        }
+    } else if add {
+        msg.reactions.push(crate::model::Reaction {
+            name: name.to_owned(),
+            count: 1,
+            reacted_by_me: is_me,
+        });
+    }
+}
+
+fn extract_selection_text(doc: &str, selections: &[openidea_plugin::Range]) -> (String, u32, u32) {
+    let lines: Vec<&str> = doc.lines().collect();
+    if lines.is_empty() {
+        return (String::new(), 1, 1);
+    }
+    let Some(sel) = selections.first() else {
+        return (lines[0].to_owned(), 1, 1);
+    };
+    let start_line = (sel.start.line as usize).min(lines.len().saturating_sub(1));
+    let end_line = (sel.end.line as usize).min(lines.len().saturating_sub(1));
+    if sel.start == sel.end {
+        return (
+            lines[start_line].to_owned(),
+            start_line as u32 + 1,
+            start_line as u32 + 1,
+        );
+    }
+    let slice = lines[start_line..=end_line].join("\n");
+    (slice, start_line as u32 + 1, end_line as u32 + 1)
+}
+
+fn parse_query_param(query: &str, name: &str) -> Option<String> {
+    query.trim_start_matches('?').split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == name { Some(v.to_owned()) } else { None }
+    })
+}
+
+register_plugin!(SlackPlugin, views, search, mcp);

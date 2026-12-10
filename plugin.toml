@@ -1,0 +1,214 @@
+id = "dengliu.slack"
+name = "Slack"
+version = "0.1.0"
+icon = "icons/slack.svg"
+icon-dark = "icons/slack_dark.svg"
+description = "Code-centric Slack for OpenIDEA: an Agents-style sidebar managing channels, threads and 1:1 DMs, with each conversation opening as a splittable editor tab, live sync, code-link navigation, secret redaction, and AI agent handoff."
+authors = ["Deng Liu"]
+homepage = "https://github.com/dengliu/openidea-slack"
+license = "Apache-2.0"
+change-notes = "0.1.0 — initial release with sidebar conversation manager, keyed Channel/Thread/DM editor tabs, Tier 1 adaptive polling, Tier 2 Socket Mode, Share Selection with secret redaction, stack-trace/diff navigation, Search Everywhere, Agent handoff, and MCP tools."
+categories = ["tools"]
+engines.openidea = "^1.23"
+wasm = "dist/plugin.wasm"
+activation = [
+    "on-startup-finished",
+    "on-view:slack",
+    "on-command:*",
+    "on-event:websocket-ready",
+    "on-event:settings-changed",
+]
+
+[capabilities]
+required = [
+    "net:slack.com",
+    "net:api.slack.com",
+    "secrets",
+    "storage",
+    "events",
+    "clipboard",
+]
+optional = [
+    "net:wss-primary.slack.com",
+    "net:wss-backup.slack.com",
+    "project.read",
+    "editor.read",
+    "vcs.read",
+    "agents",
+]
+
+[[contributes.secrets]]
+name = "slack_user_token"
+label = "Slack OAuth Token (xoxp- / xoxb-)"
+description = "User or bot OAuth token used for Slack Web API requests (injected by OpenIDEA on egress; never readable by plugin code)."
+
+[[contributes.secrets]]
+name = "slack_app_token"
+label = "Slack App-Level Token (xapp-, optional)"
+description = "Optional Socket Mode app token (connections:write) for Tier 2 real-time push over WebSocket."
+
+[[contributes.secrets]]
+name = "slack_oauth_client_secret"
+label = "Slack OAuth Client Secret (optional)"
+description = "Optional client secret for BYO Slack App OAuth code exchange."
+
+[[contributes.views]]
+id = "slack"
+title = "Slack"
+icon = "icons/slack.svg"
+location = "right"
+secondary = true
+web = "web/sidebar.html"
+header = "none"
+
+[[contributes.webTabs]]
+id = "channel"
+title = "Slack Channel"
+icon = "icons/channel.svg"
+iconDark = "icons/channel_dark.svg"
+web = "web/chat.html"
+keepAlive = true
+restorable = true
+
+[[contributes.webTabs]]
+id = "thread"
+title = "Slack Thread"
+icon = "icons/thread.svg"
+iconDark = "icons/thread_dark.svg"
+web = "web/chat.html"
+keepAlive = true
+restorable = true
+
+[[contributes.webTabs]]
+id = "dm"
+title = "Slack DM"
+icon = "icons/dm.svg"
+iconDark = "icons/dm_dark.svg"
+web = "web/chat.html"
+keepAlive = true
+restorable = true
+
+[[contributes.statusBar]]
+id = "slack-status"
+icon = "icons/slack.svg"
+iconDark = "icons/slack_dark.svg"
+text = "Slack"
+tooltip = "Slack connection, unread mentions and Focus mode"
+command = "open-sidebar"
+align = "right"
+priority = 115
+
+[[contributes.searchCategories]]
+id = "slack"
+title = "Slack"
+
+[[contributes.commands]]
+id = "open-sidebar"
+title = "Slack: Open Sidebar"
+category = "Slack"
+
+[[contributes.commands]]
+id = "open-conversation"
+title = "Slack: Open Channel, Thread or DM…"
+category = "Slack"
+
+[[contributes.commands]]
+id = "share-selection"
+title = "Slack: Share Selection to Slack"
+category = "Slack"
+when = "editorFocus"
+
+[[contributes.commands]]
+id = "toggle-dnd"
+title = "Slack: Toggle Focus Mode (Mute Badges)"
+category = "Slack"
+
+[[contributes.commands]]
+id = "sync-now"
+title = "Slack: Sync Now"
+category = "Slack"
+
+[[contributes.commands]]
+id = "sign-in-oauth"
+title = "Slack: Sign In with OAuth…"
+category = "Slack"
+
+[[contributes.commands]]
+id = "connect-socket"
+title = "Slack: Connect Socket Mode"
+category = "Slack"
+
+[[contributes.commands]]
+id = "disconnect-socket"
+title = "Slack: Disconnect Socket Mode"
+category = "Slack"
+
+[[contributes.commands]]
+id = "mark-all-read"
+title = "Slack: Mark All Conversations Read"
+category = "Slack"
+
+[[contributes.menus]]
+menu = "editor.context"
+command = "share-selection"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-sidebar"
+
+[[contributes.menus]]
+menu = "tools"
+command = "open-conversation"
+
+[[contributes.menus]]
+menu = "tools"
+command = "toggle-dnd"
+
+[[contributes.keymaps]]
+command = "open-conversation"
+key = "Ctrl+Alt+Shift+K"
+mac = "Meta+Alt+Shift+K"
+
+[[contributes.keymaps]]
+command = "share-selection"
+key = "Ctrl+Alt+Shift+S"
+mac = "Meta+Alt+Shift+S"
+
+[contributes.settings]
+title = "Slack"
+schema = "settings.schema.json"
+
+[[contributes.mcpTools]]
+name = "slack_list_conversations"
+description = "List Slack channels, active threads, and direct messages tracked by the OpenIDEA Slack plugin, with unread counts and pinned status."
+inputSchema = "schemas/list_conversations.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "slack_read_messages"
+description = "Read messages from a Slack channel, thread, DM, or Slack permalink URL."
+inputSchema = "schemas/read_messages.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "slack_search_messages"
+description = "Search Slack messages across cached conversations and (when authenticated) Slack search API."
+inputSchema = "schemas/search_messages.schema.json"
+readOnly = true
+destructive = false
+
+[[contributes.mcpTools]]
+name = "slack_draft_reply"
+description = "Populate an unsent local draft reply inside a Slack channel, thread, or DM tab and open it for human review. Never sends external messages automatically."
+inputSchema = "schemas/draft_reply.schema.json"
+readOnly = false
+destructive = false
+
+[[contributes.mcpTools]]
+name = "slack_open_conversation"
+description = "Open or focus a Slack channel, thread, or 1:1 DM as an editor tab in OpenIDEA (optionally split beside code)."
+inputSchema = "schemas/open_conversation.schema.json"
+readOnly = true
+destructive = false

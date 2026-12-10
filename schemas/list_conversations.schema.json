@@ -1,0 +1,18 @@
+{
+  "type": "object",
+  "properties": {
+    "kind": {
+      "type": "string",
+      "enum": ["all", "channel", "thread", "dm"],
+      "description": "Filter by conversation type (default: all)."
+    },
+    "unreadOnly": {
+      "type": "boolean",
+      "description": "Return only conversations with unread messages or mentions."
+    },
+    "query": {
+      "type": "string",
+      "description": "Optional substring filter matched against conversation name or topic."
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "type": "object",
+  "properties": {
+    "channelId": {
+      "type": "string",
+      "description": "Slack channel or DM ID to open as an editor tab."
+    },
+    "threadTs": {
+      "type": "string",
+      "description": "Optional thread timestamp to open a specific thread tab."
+    },
+    "permalink": {
+      "type": "string",
+      "description": "Optional Slack permalink URL to open."
+    },
+    "split": {
+      "type": "boolean",
+      "description": "When true, opens the conversation tab split to the right of the active editor."
+    },
+    "focus": {
+      "type": "boolean",
+      "description": "When true, focuses the conversation tab composer (default: true)."
+    }
+  }
+}

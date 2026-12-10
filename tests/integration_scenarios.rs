@@ -1,0 +1,879 @@
+//! Comprehensive integration test suite for `dengliu.slack` covering all
+//! user workflows, sync tiers, tabs, badges, security/redaction, OAuth,
+//! Search Everywhere, Agent handoff, and MCP tools against `MockHost`.
+use openidea_plugin::mock::MockHost;
+use openidea_plugin::search::{SearchProvider, SearchTarget};
+use openidea_plugin::views::{TabBadge, TabPlacement, ViewEvent, Views};
+use openidea_plugin::{Context, Event, HttpResponse, McpProvider, Plugin};
+use openidea_plugin_dengliu_slack::SlackPlugin;
+use serde_json::Value;
+
+fn slack_host() -> MockHost {
+    let host = MockHost::install().with_capabilities(&[
+        "net:slack.com",
+        "net:api.slack.com",
+        "net:wss-primary.slack.com",
+        "net:wss-backup.slack.com",
+        "secrets",
+        "storage",
+        "events",
+        "clipboard",
+        "project.read",
+        "editor.read",
+        "vcs.read",
+        "agents",
+    ]);
+    host.declare_secret("slack_user_token");
+    host.declare_secret("slack_app_token");
+    host.declare_secret("slack_oauth_client_secret");
+    host
+}
+
+fn json_ok(body: Value) -> HttpResponse {
+    HttpResponse {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(&body).unwrap(),
+    }
+}
+
+fn demo_plugin(host: &MockHost) -> SlackPlugin {
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"loadDemo"}"#.into()),
+            &host.invocation(),
+        )
+        .unwrap();
+    plugin
+}
+
+#[test]
+fn scenario_1_activation_onboarding_and_status_bar_menu() {
+    let host = slack_host();
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+
+    // Unauthenticated initial sidebar state + status menu.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &host.invocation(),
+        )
+        .unwrap();
+    let msgs = host.view_messages();
+    assert!(!msgs.is_empty());
+    let last: Value = serde_json::from_str(&msgs.last().unwrap().1).unwrap();
+    assert_eq!(last["type"], "state");
+    assert_eq!(last["snapshot"]["authenticated"], false);
+    assert_eq!(last["snapshot"]["syncMode"], "disconnected");
+
+    assert!(!host.status_menu("slack-status").is_empty());
+    assert!(host.view_badges().is_empty());
+
+    // Opening sidebar command reveals the "slack" tool window.
+    plugin
+        .run_command("open-sidebar", &host.invocation(), None)
+        .unwrap();
+    assert_eq!(host.revealed_views(), vec!["slack".to_owned()]);
+}
+
+#[test]
+fn scenario_2_demo_workspace_channels_threads_and_dms_open_as_distinct_keyed_tabs() {
+    let host = slack_host();
+    let mut plugin = demo_plugin(&host);
+    let inv = host.invocation();
+
+    // Sidebar badge reflects unread mentions in demo workspace (#backend-alerts + thread + @Alex).
+    assert_eq!(
+        host.view_badges().get("slack").map(String::as_str),
+        Some("3")
+    );
+
+    // 1. Preview a channel tab (focus: false, active placement).
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                r#"{"op":"openConversation","key":"ch:C_ALERTS","focus":false,"split":false}"#
+                    .into(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let ch_tab = host
+        .web_tabs()
+        .get(&("channel".into(), "ch:C_ALERTS".into()))
+        .cloned()
+        .unwrap();
+    assert_eq!(ch_tab.title, "#backend-alerts");
+    assert!(!ch_tab.focus);
+    assert_eq!(ch_tab.placement, TabPlacement::Active);
+    assert_eq!(ch_tab.badge, Some(TabBadge::Accent));
+
+    // 2. Open a thread tab split to the right from inside the channel tab!
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_ALERTS",
+                r#"{"op":"openThread","channelId":"C_ALERTS","threadTs":"1765392100.000100","split":true}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    let th_key = "th:C_ALERTS:1765392100.000100";
+    let th_tab = host
+        .web_tabs()
+        .get(&("thread".into(), th_key.into()))
+        .cloned()
+        .unwrap();
+    assert_eq!(th_tab.placement, TabPlacement::SplitRight);
+    assert!(th_tab.focus);
+    assert!(th_tab.title.starts_with("#backend-alerts:"));
+
+    // 3. Open a 1:1 DM tab.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                r#"{"op":"openConversation","key":"dm:D_ALEX","focus":true,"split":false}"#.into(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let dm_tab = host
+        .web_tabs()
+        .get(&("dm".into(), "dm:D_ALEX".into()))
+        .cloned()
+        .unwrap();
+    assert_eq!(dm_tab.title, "@Alex Rivera");
+    assert!(dm_tab.focus);
+
+    // 4. Send a reply in the Thread tab with `replyBroadcast: true` -> mirrors to parent channel too!
+    let ch_count_before = plugin
+        .state
+        .persisted
+        .messages
+        .get("ch:C_ALERTS")
+        .map(Vec::len)
+        .unwrap_or(0);
+    plugin
+        .handle(
+            "thread",
+            ViewEvent::from_tab_message(
+                th_key,
+                r#"{"op":"sendMessage","text":"Guarding coupon null check now","replyBroadcast":true}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    let ch_count_after = plugin
+        .state
+        .persisted
+        .messages
+        .get("ch:C_ALERTS")
+        .map(Vec::len)
+        .unwrap_or(0);
+    assert_eq!(ch_count_after, ch_count_before + 1);
+    assert!(
+        plugin
+            .state
+            .persisted
+            .messages
+            .get(th_key)
+            .unwrap()
+            .iter()
+            .any(|m| m.text == "Guarding coupon null check now")
+    );
+
+    // 5. Toggle reaction inside the channel tab.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_ALERTS",
+                r#"{"op":"toggleReaction","ts":"1765392100.000100","name":"eyes","add":true}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    let eyes = plugin
+        .state
+        .persisted
+        .messages
+        .get("ch:C_ALERTS")
+        .unwrap()
+        .iter()
+        .find(|m| m.ts == "1765392100.000100")
+        .unwrap()
+        .reactions
+        .iter()
+        .find(|r| r.name == "eyes")
+        .unwrap();
+    assert_eq!(eyes.count, 3);
+    assert!(eyes.reacted_by_me);
+}
+
+#[test]
+fn scenario_3_live_slack_web_api_sync_uses_secret_placeholders_and_posts_messages() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-real-secret-value");
+    host.on_fetch(|req| {
+        // Verify host expanded the {{secret:slack_user_token}} placeholder on egress.
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        assert_eq!(auth, "Bearer xoxp-real-secret-value");
+
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T999",
+                "team": "OpenIDEA Corp",
+                "url": "https://openidea.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "members": [
+                    {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}},
+                    {"id": "U_BOB", "name": "bob", "presence": "active", "profile": {"display_name": "Bob"}}
+                ]
+            })));
+        }
+        if req.url.contains("/conversations.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    {"id": "C_ENG", "name": "eng", "is_channel": true, "unread_count_display": 1, "topic": {"value": "Core engineering"}},
+                    {"id": "D_BOB", "is_im": true, "user": "U_BOB", "unread_count_display": 2}
+                ]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"ts": "1700000100.000100", "user": "U_BOB", "text": "<@U_ME> see `src/main.rs:42`", "reply_count": 1, "latest_reply": "1700000200.000100"}
+                ]
+            })));
+        }
+        if req.url.contains("/chat.postMessage") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "ts": "1700000300.000100",
+                "message": {"ts": "1700000300.000100", "user": "U_ME", "text": "On it!"}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Verify synced workspace, channel, and DM resolved user display name.
+    assert_eq!(
+        plugin.state.persisted.workspace.as_ref().unwrap().team_name,
+        "OpenIDEA Corp"
+    );
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .conversations
+            .get("C_ENG")
+            .unwrap()
+            .name,
+        "#eng"
+    );
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .conversations
+            .get("D_BOB")
+            .unwrap()
+            .name,
+        "@Bob"
+    );
+    assert!(
+        plugin
+            .state
+            .persisted
+            .conversations
+            .get("D_BOB")
+            .unwrap()
+            .online
+    );
+
+    // Opening #eng fetches history on demand and discovers the thread + code anchor!
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_ENG"))
+        .unwrap();
+    let eng_msgs = plugin.state.persisted.messages.get("ch:C_ENG").unwrap();
+    assert_eq!(eng_msgs.len(), 1);
+    assert_eq!(eng_msgs[0].code_anchors[0].label, "src/main.rs:42");
+    assert!(
+        plugin
+            .state
+            .persisted
+            .threads
+            .contains_key("th:C_ENG:1700000100.000100")
+    );
+
+    // Posting a reply hits chat.postMessage and appends to cache.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message("ch:C_ENG", r#"{"op":"sendMessage","text":"On it!"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .messages
+            .get("ch:C_ENG")
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn scenario_4_tier1_adaptive_polling_and_http_429_rate_limit_backoff() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-token");
+    host.set_setting("activePollIntervalSec", "7");
+    host.set_setting("backgroundPollIntervalSec", "60");
+
+    host.on_fetch(|req| {
+        if req.url.contains("/conversations.history") {
+            return Ok(HttpResponse {
+                status: 429,
+                headers: vec![("Retry-After".into(), "22".into())],
+                body: Vec::new(),
+            });
+        }
+        Ok(json_ok(serde_json::json!({
+            "ok": true,
+            "team_id": "T1",
+            "team": "Acme",
+            "url": "https://acme.slack.com/",
+            "user_id": "U1",
+            "user": "me",
+            "members": [],
+            "channels": [{"id": "C1", "name": "general", "is_channel": true}]
+        })))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // With no visible tab, only background timer is scheduled (60s).
+    assert!(!host.timers().contains_key("slack-poll-active"));
+    assert_eq!(host.timers().get("slack-poll-bg"), Some(&60_000));
+
+    // Making a tab visible activates the 7s fast poll timer.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_visibility("ch:C1", true),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(host.timers().get("slack-poll-active"), Some(&7_000));
+
+    // Firing the active poll timer hits HTTP 429 Retry-After: 22 -> schedules 22s backoff!
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "timer".into(),
+            data: r#""slack-poll-active""#.into(),
+        }],
+        &inv,
+    );
+    assert_eq!(host.timers().get("slack-poll-active"), Some(&22_000));
+    assert!(
+        plugin
+            .state
+            .rate_limited_hint
+            .as_deref()
+            .unwrap()
+            .contains("22s")
+    );
+
+    // Closing the tab cancels the active poll timer.
+    plugin
+        .handle("channel", ViewEvent::from_tab_closed("ch:C1"), &inv)
+        .unwrap();
+    assert!(!host.timers().contains_key("slack-poll-active"));
+}
+
+#[test]
+fn scenario_5_tier2_socket_mode_websocket_acks_envelopes_and_updates_tab_badges() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-token");
+    host.set_secret("slack_app_token", "xapp-socket-token");
+    host.on_fetch(|req| {
+        if req.url.ends_with("/apps.connections.open") {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            assert_eq!(auth, "Bearer xapp-socket-token");
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "url": "wss://wss-primary.slack.com/link/?ticket=abc"
+            })));
+        }
+        Ok(json_ok(serde_json::json!({
+            "ok": true,
+            "team_id": "T1",
+            "team": "Acme",
+            "url": "https://acme.slack.com/",
+            "user_id": "U_ME",
+            "user": "me",
+            "members": [{"id": "U_ALEX", "name": "alex", "profile": {"display_name": "Alex"}}],
+            "channels": [{"id": "C1", "name": "alerts", "is_channel": true}]
+        })))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Open #alerts tab, then hide it (simulate user switched back to a Java file).
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C1"))
+        .unwrap();
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_visibility("ch:C1", false),
+            &inv,
+        )
+        .unwrap();
+
+    // Connect Tier 2 Socket Mode -> cancels Tier 1 polling timers!
+    plugin.run_command("connect-socket", &inv, None).unwrap();
+    assert_eq!(
+        plugin.state.sync_mode,
+        openidea_plugin_dengliu_slack::model::SyncMode::SocketMode
+    );
+    assert!(!host.timers().contains_key("slack-poll-active"));
+    assert!(!host.timers().contains_key("slack-poll-bg"));
+
+    let ws_id = host.websockets()[0].id;
+    let envelope = serde_json::json!({
+        "envelope_id": "env-42",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "channel": "C1",
+                "user": "U_ALEX",
+                "ts": "1765399000.000100",
+                "text": "<@U_ME> deploy failed in src/deploy.rs:19"
+            }
+        }
+    });
+    host.push_websocket_message(ws_id, envelope.to_string().as_bytes())
+        .unwrap();
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "websocket-ready".into(),
+            data: "{}".into(),
+        }],
+        &inv,
+    );
+
+    // 1. Mandatory Socket Mode ACK was sent back with `envelope_id`.
+    let sent = &host.websockets()[0].sent;
+    assert_eq!(sent.len(), 1);
+    let ack: Value = serde_json::from_slice(&sent[0]).unwrap();
+    assert_eq!(ack["envelope_id"], "env-42");
+
+    // 2. Hidden open tab got updated with Accent badge dot (because of @mention!) and sidebar badge updated to "1".
+    let tab = host
+        .web_tabs()
+        .get(&("channel".into(), "ch:C1".into()))
+        .cloned()
+        .unwrap();
+    assert_eq!(tab.badge, Some(TabBadge::Accent));
+    assert_eq!(
+        host.view_badges().get("slack").map(String::as_str),
+        Some("1")
+    );
+
+    // 3. Focusing the tab again clears the badge immediately!
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_visibility("ch:C1", true),
+            &inv,
+        )
+        .unwrap();
+    let tab_after = host
+        .web_tabs()
+        .get(&("channel".into(), "ch:C1".into()))
+        .cloned()
+        .unwrap();
+    assert_eq!(tab_after.badge, Some(TabBadge::None));
+    assert!(host.view_badges().is_empty());
+}
+
+#[test]
+fn scenario_6_dnd_focus_mode_mute_and_persistence_across_restart() {
+    let host = slack_host();
+    let mut plugin = demo_plugin(&host);
+    let inv = host.invocation();
+
+    // Open #backend-alerts preview (unread) and verify DND clears both sidebar and tab badges.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                r#"{"op":"openConversation","key":"ch:C_ALERTS","focus":false,"split":false}"#
+                    .into(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        host.view_badges().get("slack").map(String::as_str),
+        Some("3")
+    );
+
+    plugin.run_command("toggle-dnd", &inv, None).unwrap();
+    assert!(plugin.state.persisted.dnd_enabled);
+    assert!(host.view_badges().is_empty());
+    assert_eq!(
+        host.web_tabs()
+            .get(&("channel".into(), "ch:C_ALERTS".into()))
+            .unwrap()
+            .badge,
+        Some(TabBadge::None)
+    );
+
+    // Save draft and simulate idle reclaim / restart by creating a fresh SlackPlugin instance.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_ALERTS",
+                r#"{"op":"saveDraft","text":"WIP postmortem notes"}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    drop(plugin);
+
+    let mut restarted = SlackPlugin::default();
+    restarted.activate(&Context::default()).unwrap();
+    assert!(restarted.state.persisted.dnd_enabled);
+    assert_eq!(
+        restarted
+            .state
+            .persisted
+            .drafts
+            .get("ch:C_ALERTS")
+            .unwrap()
+            .text,
+        "WIP postmortem notes"
+    );
+}
+
+#[test]
+fn scenario_7_share_selection_redacts_secrets_and_populates_target_tab_draft() {
+    let host = slack_host();
+    let mut plugin = demo_plugin(&host);
+
+    // Editor holds a snippet containing a hardcoded AWS key and GitHub PAT.
+    host.open_editor(
+        "/project/src/config.rs",
+        "rust",
+        "const AWS_KEY: &str = \"AKIAIOSFODNN7EXAMPLE\";\nconst GH: &str = \"ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890\";\nlet retries = 3;\n",
+        &[(0, 0, 2, 16)],
+    );
+
+    // 1. User clicks Cancel on secret warning -> aborts, no tab opened.
+    host.answer_next_prompt(None);
+    plugin
+        .run_command("share-selection", &host.invocation(), None)
+        .unwrap();
+    assert!(host.web_tabs().is_empty());
+
+    // 2. User clicks OK on secret warning, then picks `#backend-alerts` -> redacted snippet drafted in tab!
+    host.answer_next_prompt(Some(&[])); // confirm -> true
+    host.answer_next_prompt(Some(&["ch:C_ALERTS"])); // pick -> ch:C_ALERTS
+    plugin
+        .run_command("share-selection", &host.invocation(), None)
+        .unwrap();
+
+    assert!(
+        host.web_tabs()
+            .contains_key(&("channel".into(), "ch:C_ALERTS".into()))
+    );
+    let draft = &plugin
+        .state
+        .persisted
+        .drafts
+        .get("ch:C_ALERTS")
+        .unwrap()
+        .text;
+    assert!(draft.contains("src/config.rs:1-3"), "{draft}");
+    assert!(draft.contains("[REDACTED:AWS Access Key ID]"), "{draft}");
+    assert!(
+        draft.contains("[REDACTED:GitHub Personal Access Token]"),
+        "{draft}"
+    );
+    assert!(!draft.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(!draft.contains("ghp_ABCD"));
+}
+
+#[test]
+fn scenario_8_code_anchor_jump_diff_viewer_and_investigate_in_agent() {
+    let host = slack_host();
+    host.add_file(
+        "/project/services/orders/OrderService.java",
+        "class OrderService {}\n",
+    );
+    let mut plugin = demo_plugin(&host);
+    let inv = host.invocation();
+
+    // 1. Click a filename-only stack trace anchor -> resolved via find_files & opened at 0-based line 141!
+    plugin
+        .handle(
+            "thread",
+            ViewEvent::from_tab_message(
+                "th:C_ALERTS:1765392100.000100",
+                r#"{"op":"openLocation","path":"OrderService.java","line":142,"column":null}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        host.opened_locations(),
+        vec![("OrderService.java".into(), 141, 0)]
+    );
+
+    // 2. Open proposed diff in OpenIDEA's native Diff Viewer.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_ALERTS",
+                r#"{"op":"openDiff","title":"Slack Diff: OrderService.java","fileName":"OrderService.java","left":"old","right":"new"}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(host.opened_diffs().len(), 1);
+    assert_eq!(
+        host.opened_diffs()[0].1.as_deref(),
+        Some("OrderService.java")
+    );
+
+    // 3. Click "Investigate in Agent" -> creates unsent agent task containing thread transcript & code anchors!
+    plugin
+        .handle(
+            "thread",
+            ViewEvent::from_tab_message(
+                "th:C_ALERTS:1765392100.000100",
+                r#"{"op":"investigateInAgent"}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    let tasks = host.agent_tasks();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].provider, "claude");
+    assert!(tasks[0].prompt.contains("OrderService.java:142"));
+    assert!(tasks[0].prompt.contains("coupon == null"));
+}
+
+#[test]
+fn scenario_9_oauth_loopback_validates_state_and_stores_secret() {
+    let host = slack_host();
+    host.set_setting("oauthClientId", r#""12345.client""#);
+    host.queue_loopback_query(Some("code=oauth-code-99&state=openidea-slack-1"));
+    host.on_fetch(|req| {
+        if req.url.ends_with("/oauth.v2.access") {
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+            assert!(body.contains("code=oauth-code-99"));
+            assert!(body.contains("client_secret={{secret:slack_oauth_client_secret}}"));
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "authed_user": {"access_token": "xoxp-fresh-oauth-token"}
+            })));
+        }
+        Ok(json_ok(serde_json::json!({
+            "ok": true,
+            "team_id": "T_OAUTH",
+            "team": "OAuth Workspace",
+            "url": "https://oauth.slack.com/",
+            "user_id": "U_OAUTH",
+            "user": "dengliu",
+            "members": [],
+            "channels": []
+        })))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    plugin
+        .run_command("sign-in-oauth", &host.invocation(), None)
+        .unwrap();
+
+    assert!(host.opened_urls()[0].starts_with("https://slack.com/oauth/v2/authorize?"));
+    assert_eq!(
+        plugin.state.persisted.workspace.as_ref().unwrap().team_name,
+        "OAuth Workspace"
+    );
+
+    // State mismatch must be rejected!
+    host.queue_loopback_query(Some("code=evil&state=wrong-state"));
+    assert!(
+        plugin
+            .run_command("sign-in-oauth", &host.invocation(), None)
+            .is_err()
+    );
+}
+
+#[test]
+fn scenario_10_search_everywhere_finds_channels_threads_dms_and_messages() {
+    let host = slack_host();
+    let mut plugin = demo_plugin(&host);
+    let inv = host.invocation();
+
+    let page = plugin.search("slack", "Alex", 20, &inv).unwrap();
+    assert!(page.items.iter().any(|i| i.title == "@Alex Rivera"));
+    let dm_item = page
+        .items
+        .iter()
+        .find(|i| i.title == "@Alex Rivera")
+        .unwrap();
+    assert_eq!(
+        dm_item.target,
+        SearchTarget::Command {
+            id: "open-conversation".into(),
+            arg: Some("dm:D_ALEX".into())
+        }
+    );
+
+    let code_hits = plugin.search("slack", "OrderService", 20, &inv).unwrap();
+    assert!(!code_hits.items.is_empty());
+}
+
+#[test]
+fn scenario_11_mcp_tools_list_read_permalink_search_open_and_draft_only_never_send() {
+    let host = slack_host();
+    let mut plugin = demo_plugin(&host);
+    let inv = host.invocation();
+
+    // 1. slack_list_conversations
+    let list_raw = plugin
+        .call("slack_list_conversations", r#"{"unreadOnly":true}"#, &inv)
+        .unwrap();
+    let list_json: Value = serde_json::from_str(&list_raw).unwrap();
+    assert!(!list_json["channels"].as_array().unwrap().is_empty());
+    assert!(!list_json["dms"].as_array().unwrap().is_empty());
+
+    // 2. slack_read_messages via Slack permalink URL!
+    let permalink = "https://acme-eng.slack.com/archives/C_ALERTS/p1765392420000300?thread_ts=1765392100.000100";
+    let read_raw = plugin
+        .call(
+            "slack_read_messages",
+            &serde_json::json!({ "permalink": permalink }).to_string(),
+            &inv,
+        )
+        .unwrap();
+    let read_json: Value = serde_json::from_str(&read_raw).unwrap();
+    assert_eq!(read_json["tabKey"], "th:C_ALERTS:1765392100.000100");
+    assert_eq!(read_json["messages"].as_array().unwrap().len(), 3);
+
+    // 3. slack_search_messages
+    let search_raw = plugin
+        .call("slack_search_messages", r#"{"query":"idempotency"}"#, &inv)
+        .unwrap();
+    let search_json: Value = serde_json::from_str(&search_raw).unwrap();
+    assert_eq!(search_json["count"], 1);
+
+    // 4. slack_draft_reply -> creates local draft with fromAgent=true, opens tab for human review, NEVER sends!
+    let msgs_before = plugin
+        .state
+        .persisted
+        .messages
+        .get("th:C_ALERTS:1765392100.000100")
+        .unwrap()
+        .len();
+    let draft_raw = plugin
+        .call(
+            "slack_draft_reply",
+            r#"{"channelId":"C_ALERTS","threadTs":"1765392100.000100","text":"I added a null guard in OrderService.java:142 — PR #99 ready for review."}"#,
+            &inv,
+        )
+        .unwrap();
+    let draft_json: Value = serde_json::from_str(&draft_raw).unwrap();
+    assert_eq!(draft_json["drafted"], true);
+    assert_eq!(draft_json["sent"], false);
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .messages
+            .get("th:C_ALERTS:1765392100.000100")
+            .unwrap()
+            .len(),
+        msgs_before
+    );
+    let stored_draft = plugin
+        .state
+        .persisted
+        .drafts
+        .get("th:C_ALERTS:1765392100.000100")
+        .unwrap();
+    assert!(stored_draft.from_agent);
+    assert!(stored_draft.text.contains("PR #99"));
+    assert!(
+        host.web_tabs()
+            .contains_key(&("thread".into(), "th:C_ALERTS:1765392100.000100".into()))
+    );
+
+    // 5. slack_open_conversation with split=true
+    let open_raw = plugin
+        .call(
+            "slack_open_conversation",
+            r#"{"channelId":"D_SAM","split":true,"focus":true}"#,
+            &inv,
+        )
+        .unwrap();
+    let open_json: Value = serde_json::from_str(&open_raw).unwrap();
+    assert_eq!(open_json["opened"], true);
+    assert_eq!(open_json["kind"], "dm");
+    assert_eq!(
+        host.web_tabs()
+            .get(&("dm".into(), "dm:D_SAM".into()))
+            .unwrap()
+            .placement,
+        TabPlacement::SplitRight
+    );
+}
