@@ -6,7 +6,7 @@
 //! are persisted in `host::storage` (well within the 64 MiB limit).
 use crate::code_links::{extract_code_anchors, extract_diff_blocks};
 use crate::model::{
-    BadgeMode, Conversation, ConversationKey, ConversationKind, DraftEntry, Message,
+    BadgeMode, Conversation, ConversationKey, ConversationKind, DraftEntry, Message, OAuthFlow,
     PluginSettings, Reaction, SidebarSnapshot, SyncMode, TabSnapshot, ThreadSummary, UserProfile,
     WorkspaceInfo,
 };
@@ -22,6 +22,8 @@ const MAX_CACHED_MESSAGES_PER_KEY: usize = 120;
 #[serde(rename_all = "camelCase")]
 pub struct PersistedState {
     pub workspace: Option<WorkspaceInfo>,
+    #[serde(default)]
+    pub preferred_workspace_host: Option<String>,
     pub demo_mode: bool,
     pub dnd_enabled: bool,
     pub pinned_keys: BTreeSet<String>,
@@ -44,6 +46,7 @@ pub struct SlackState {
     pub active_tab_key: Option<String>,
     pub last_error: Option<String>,
     pub rate_limited_hint: Option<String>,
+    pub signing_in: bool,
     pub loaded: bool,
     pub next_demo_seq: u64,
 }
@@ -124,6 +127,18 @@ impl SlackState {
             && let Ok(v) = serde_json::from_str::<String>(&raw)
         {
             s.oauth_client_id = v.trim().to_owned();
+        }
+        if let Some(raw) = host::setting("oauthFlow") {
+            s.oauth_flow = OAuthFlow::from_setting(&raw);
+        }
+        if let Some(raw) = host::setting("oauthLoopbackPort")
+            && let Ok(v) = serde_json::from_str::<u32>(&raw)
+        {
+            s.oauth_loopback_port = if v == 0 || (1024..=65535).contains(&v) {
+                v as u16
+            } else {
+                3118
+            };
         }
         if let Some(raw) = host::setting("oauthRedirectProxyUrl")
             && let Ok(v) = serde_json::from_str::<String>(&raw)
@@ -510,9 +525,20 @@ impl SlackState {
         });
 
         let (total_mentions, total_unread) = self.totals();
+        let workspace_host = if !self.settings.workspace_host.is_empty() {
+            self.settings.workspace_host.clone()
+        } else {
+            self.persisted
+                .preferred_workspace_host
+                .clone()
+                .unwrap_or_default()
+        };
         SidebarSnapshot {
             authenticated: self.is_authenticated(),
             demo_mode: self.persisted.demo_mode,
+            signing_in: self.signing_in,
+            workspace_host,
+            oauth_ready: !self.settings.oauth_client_id.is_empty(),
             has_app_token: host::secret_is_set(crate::slack_api::SECRET_APP_TOKEN),
             sync_mode: self.sync_mode,
             dnd_enabled: self.persisted.dnd_enabled,

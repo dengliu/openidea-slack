@@ -106,20 +106,49 @@ afterEach(() => {
 });
 
 describe("SidebarApp", () => {
-  it("renders onboarding actions when unauthenticated and dispatches Session Sign-In, OAuth, Settings, and Demo", async () => {
+  it("renders 1-click browser Sign In with workspace host, waiting state, and secondary options", async () => {
     const user = userEvent.setup();
-    const { posted } = installBridge();
-    render(<SidebarApp initialSnapshot={demoSnapshot({ authenticated: false, demoMode: false, syncMode: "disconnected" })} />);
+    const { posted, emit } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          authenticated: false,
+          demoMode: false,
+          syncMode: "disconnected",
+          workspaceHost: "example.enterprise.slack.com",
+        })}
+      />,
+    );
 
     expect(screen.getByText("Connect Slack to OpenIDEA")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "Sign In (Browser / Enterprise Grid Session)" }));
-    await user.click(screen.getByRole("button", { name: "Sign In with Slack OAuth" }));
-    await user.click(screen.getByRole("button", { name: "Configure Secrets & Workspace Host" }));
+    const hostInput = screen.getByLabelText("Slack workspace host");
+    expect(hostInput).toHaveValue("example.enterprise.slack.com");
+
+    await user.click(screen.getByRole("button", { name: "Sign In with Slack" }));
+    expect(posted).toContainEqual({
+      op: "startOAuth",
+      workspaceHost: "example.enterprise.slack.com",
+    });
+
+    // Waiting state while browser sign-in is in progress.
+    emit({
+      type: "state",
+      snapshot: demoSnapshot({
+        authenticated: false,
+        demoMode: false,
+        signingIn: true,
+        syncMode: "disconnected",
+      }),
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(/Complete sign-in in your browser/);
+    expect(screen.getByRole("button", { name: "Waiting for Browser Sign-In…" })).toBeDisabled();
+
+    await user.click(screen.getByRole("button", { name: "Paste Browser Session (xoxc / Cookie)" }));
+    await user.click(screen.getByRole("button", { name: "Slack Settings & Secrets" }));
     await user.click(screen.getByRole("button", { name: "Explore Demo Workspace" }));
 
     expect(posted).toContainEqual({ op: "ready" });
     expect(posted).toContainEqual({ op: "startSessionSignIn" });
-    expect(posted).toContainEqual({ op: "startOAuth" });
     expect(posted).toContainEqual({ op: "openSettings" });
     expect(posted).toContainEqual({ op: "loadDemo" });
   });

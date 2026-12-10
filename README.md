@@ -39,15 +39,12 @@ openidea-plugin link .
 ## Authentication
 
 Choose any of four ways from the Slack sidebar:
-1. **Browser / Enterprise Grid Session (`xoxc-` + `d` cookie, zero admin approval):**
+1. **1-Click Browser Sign-In (PKCE `oauth/v2_user`, Recommended):**
+   - Configure **OAuth Client ID** (`oauthClientId`) and optional **Workspace Host** (`workspaceHost`, e.g. `your-org.enterprise.slack.com`) in **Settings › Plugins › Slack**.
+   - Click **Sign In with Slack** in the Slack sidebar.
+   - Your default browser opens to Slack's authorize page; click **Allow** and the browser redirects to `http://localhost:3118/oauth/callback` (`auth.begin-loopback-port`, API 1.23), brings OpenIDEA back to focus, stores your token in the OS Keychain, and loads your channels, active threads, and 1:1 DMs automatically.
+2. **Browser / Enterprise Grid Session (`xoxc-` + `d` cookie, zero admin approval):**
    - Optional: set **Workspace Host** in **Settings › Plugins › Slack** (e.g. `your-org.enterprise.slack.com`) and approve the host prompt.
-   - Sign in to your workspace in Chrome/Edge/Arc, open DevTools (`⌥⌘I`):
-     - **Token (`xoxc-...`):** In the **Console** tab, run:
-       ```js
-       JSON.parse(localStorage.localConfig_v2).teams[Object.keys(JSON.parse(localStorage.localConfig_v2).teams)[0]].token
-       ```
-     - **Cookie (`xoxd-...`):** In **Application → Cookies → `https://app.slack.com`**, copy the value of cookie **`d`**.
-   - Click **Sign In (Browser / Enterprise Grid Session)** in OpenIDEA's Slack sidebar (or paste both into **Settings › Plugins › Slack › Secrets** under `slack_user_token` and `slack_cookie_d`). Both values are stored exclusively in your OS Keychain and injected by OpenIDEA on egress.
-2. **Direct OAuth Token (`xoxp-` / `xoxb-`):** Paste into **Settings › Plugins › Slack › Secrets** (`slack_user_token`). Optionally add `slack_app_token` (`xapp-`) for Tier 2 Socket Mode.
-3. **BYO Slack App OAuth:** Configure `oauthClientId` (and optional HTTPS redirect bounce URL `oauthRedirectProxyUrl`) in **Settings › Plugins › Slack**, then run **Slack: Sign In with OAuth…**.
+   - Sign in to your workspace in Chrome/Edge/Arc, open DevTools (`⌥⌘I`), copy `xoxc-...` from `localConfig_v2` and cookie `d` (`xoxd-...`), and click **Paste Browser Session (xoxc / Cookie)**.
+3. **Direct OAuth Token (`xoxp-` / `xoxb-`):** Paste into **Settings › Plugins › Slack › Secrets** (`slack_user_token`). Optionally add `slack_app_token` (`xapp-`) for Tier 2 Socket Mode.
 4. **Explore Demo Workspace:** Instant offline demo with `#backend-alerts`, threads, 1:1 DMs, stack traces, and diff blocks.

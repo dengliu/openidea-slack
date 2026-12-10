@@ -76,6 +76,7 @@ function threadToRow(th: ThreadSummary, openSet: ReadonlySet<string>): RowItem {
 
 export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: SidebarSnapshot | null }) {
   const [snapshot, setSnapshot] = useState<SidebarSnapshot | null>(initialSnapshot);
+  const [workspaceInput, setWorkspaceInput] = useState(initialSnapshot?.workspaceHost ?? "");
   const [query, setQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
@@ -87,6 +88,9 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
         const msg = JSON.parse(raw) as { type?: string; snapshot?: SidebarSnapshot };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
+          if (msg.snapshot.workspaceHost) {
+            setWorkspaceInput((prev) => (prev ? prev : msg.snapshot!.workspaceHost ?? ""));
+          }
         }
       } catch {
         // Ignore malformed envelopes.
@@ -241,18 +245,47 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
         <div className="onboarding">
           <h2>Connect Slack to OpenIDEA</h2>
           <p>
-            Browse channels, active threads, and 1:1 DMs here — click any conversation to open it as a splittable
-            editor tab beside your code.
+            Opens your default browser to sign in to Slack, then automatically returns here with your channels, active
+            threads, and 1:1 DMs ready as splittable editor tabs.
           </p>
+          <label className="onboarding-field">
+            <span>Workspace host (optional, for Enterprise Grid)</span>
+            <input
+              type="text"
+              className="onboarding-input"
+              value={workspaceInput}
+              placeholder="slack.com or org.enterprise.slack.com"
+              aria-label="Slack workspace host"
+              disabled={!!snapshot.signingIn}
+              onChange={(e) => setWorkspaceInput(e.target.value)}
+            />
+          </label>
           <div className="onboarding-actions">
-            <button type="button" className="btn primary" onClick={() => send({ op: "startSessionSignIn" })}>
-              Sign In (Browser / Enterprise Grid Session)
+            <button
+              type="button"
+              className="btn primary"
+              disabled={!!snapshot.signingIn}
+              onClick={() =>
+                send({
+                  op: "startOAuth",
+                  workspaceHost: workspaceInput.trim() || null,
+                })
+              }
+            >
+              {snapshot.signingIn ? "Waiting for Browser Sign-In…" : "Sign In with Slack"}
             </button>
-            <button type="button" className="btn" onClick={() => send({ op: "startOAuth" })}>
-              Sign In with Slack OAuth
+            {snapshot.signingIn && (
+              <div className="banner info" role="status">
+                <span>Complete sign-in in your browser — OpenIDEA will connect automatically.</span>
+              </div>
+            )}
+          </div>
+          <div className="onboarding-secondary">
+            <button type="button" className="btn" onClick={() => send({ op: "startSessionSignIn" })}>
+              Paste Browser Session (xoxc / Cookie)
             </button>
             <button type="button" className="btn" onClick={() => send({ op: "openSettings" })}>
-              Configure Secrets & Workspace Host
+              Slack Settings & Secrets
             </button>
             <button type="button" className="btn" onClick={() => send({ op: "loadDemo" })}>
               Explore Demo Workspace

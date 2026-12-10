@@ -52,9 +52,22 @@
     },
     "oauthClientId": {
       "type": "string",
-      "title": "OAuth Client ID (BYO Slack App)",
-      "description": "Optional Slack App Client ID for Sign In with OAuth.",
+      "title": "OAuth Client ID",
+      "description": "Slack OAuth App Client ID used for 1-click browser sign-in.",
       "default": ""
+    },
+    "oauthFlow": {
+      "type": "string",
+      "title": "OAuth Flow Mode",
+      "description": "Use PKCE (oauth/v2_user, no client secret required) or Classic (oauth/v2 with client secret).",
+      "enum": ["pkce", "classic"],
+      "default": "pkce"
+    },
+    "oauthLoopbackPort": {
+      "type": "integer",
+      "title": "OAuth Loopback Port",
+      "description": "Localhost callback port for 1-click browser OAuth (default 3118 -> http://localhost:3118/oauth/callback; 0 = ephemeral 127.0.0.1 port).",
+      "default": 3118
     },
     "oauthRedirectProxyUrl": {
       "type": "string",

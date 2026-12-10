@@ -87,6 +87,9 @@ export interface DraftEntry {
 export interface SidebarSnapshot {
   authenticated: boolean;
   demoMode: boolean;
+  signingIn?: boolean;
+  workspaceHost?: string;
+  oauthReady?: boolean;
   hasAppToken: boolean;
   syncMode: SyncMode;
   dndEnabled: boolean;

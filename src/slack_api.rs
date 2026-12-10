@@ -640,7 +640,36 @@ pub fn open_socket_connection() -> Result<String, SlackApiError> {
         .ok_or_else(|| SlackApiError::Api("missing_wss_url".into()))
 }
 
-/// Exchanges an OAuth v2 authorization code for a user/bot access token (`oauth.v2.access`).
+/// Exchanges a PKCE (`S256`) OAuth v2 user authorization code via `oauth.v2.user.access`
+/// (public client — no `client_secret` required).
+pub fn exchange_oauth_pkce_code(
+    client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+) -> Result<String, SlackApiError> {
+    let body = encode_form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", code_verifier),
+    ]);
+    let req = HttpRequest {
+        method: "POST".into(),
+        url: format!("{DEFAULT_API_BASE}/oauth.v2.user.access"),
+        headers: vec![(
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        )],
+        body: Some(body),
+        timeout_ms: Some(15_000),
+    };
+    let resp = host::fetch(&req).map_err(|e| SlackApiError::Transport(format_error(&e)))?;
+    parse_oauth_token_response(resp)
+}
+
+/// Exchanges a classic OAuth v2 authorization code for a user/bot access token (`oauth.v2.access`).
 pub fn exchange_oauth_code(
     client_id: &str,
     code: &str,
@@ -663,10 +692,37 @@ pub fn exchange_oauth_code(
         timeout_ms: Some(15_000),
     };
     let resp = host::fetch(&req).map_err(|e| SlackApiError::Transport(format_error(&e)))?;
-    let v = parse_slack_response(resp)?;
-    v["authed_user"]["access_token"]
+    parse_oauth_token_response(resp)
+}
+
+/// Parses either RFC 6749 OAuth token JSON (`{"access_token": ...}`) or Slack's wrapped
+/// `{"ok": true, "authed_user": {"access_token": ...}}` format.
+fn parse_oauth_token_response(
+    resp: openidea_plugin::HttpResponse,
+) -> Result<String, SlackApiError> {
+    if resp.status >= 400 {
+        if let Ok(json) = serde_json::from_slice::<Value>(&resp.body)
+            && let Some(err) = json["error"].as_str()
+        {
+            let desc = json["error_description"].as_str().unwrap_or(err);
+            return Err(SlackApiError::Api(desc.to_owned()));
+        }
+        return Err(SlackApiError::Transport(format!("HTTP {}", resp.status)));
+    }
+    let json: Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| SlackApiError::Transport(format!("Invalid OAuth JSON: {e}")))?;
+    if json.get("ok").and_then(Value::as_bool) == Some(false) {
+        let err = json["error"].as_str().unwrap_or("oauth_exchange_failed");
+        return Err(SlackApiError::Api(err.to_owned()));
+    }
+    if let Some(err) = json.get("error").and_then(Value::as_str) {
+        let desc = json["error_description"].as_str().unwrap_or(err);
+        return Err(SlackApiError::Api(desc.to_owned()));
+    }
+    json["authed_user"]["access_token"]
         .as_str()
-        .or_else(|| v["access_token"].as_str())
+        .or_else(|| json["access_token"].as_str())
+        .filter(|t| !t.is_empty())
         .map(str::to_owned)
         .ok_or_else(|| SlackApiError::Api("missing_access_token".into()))
 }

@@ -4,6 +4,7 @@
 pub mod code_links;
 pub mod mcp;
 pub mod model;
+pub mod pkce;
 pub mod protocol;
 pub mod redaction;
 pub mod slack_api;
@@ -12,7 +13,8 @@ pub mod state;
 use crate::code_links::{
     build_agent_investigation_prompt, extract_code_anchors, extract_diff_blocks,
 };
-use crate::model::{ConversationKey, ConversationKind, DraftEntry, Message, SyncMode};
+use crate::model::{ConversationKey, ConversationKind, DraftEntry, Message, OAuthFlow, SyncMode};
+use crate::pkce::PkceChallenge;
 use crate::protocol::{SidebarCommand, SidebarOutbound, TabCommand, TabOutbound};
 use crate::redaction::scan_and_redact;
 use crate::slack_api::{SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_USER_TOKEN, SlackApiError};
@@ -921,57 +923,169 @@ impl SlackPlugin {
         self.refresh_chrome();
     }
 
-    fn sign_in_oauth(&mut self) -> Result<(), Error> {
+    fn sign_in_oauth(&mut self, workspace_override: Option<String>) -> Result<(), Error> {
+        self.sign_in_oauth_with_pkce(workspace_override, PkceChallenge::generate())
+    }
+
+    pub fn sign_in_oauth_with_pkce(
+        &mut self,
+        workspace_override: Option<String>,
+        pkce: PkceChallenge,
+    ) -> Result<(), Error> {
         self.state.reload_settings();
-        if self.state.settings.oauth_client_id.is_empty() {
-            host::notify(
-                NotificationLevel::Info,
-                "Slack OAuth Setup",
-                "Set your Slack App Client ID in Settings › Plugins › Slack, or paste a token directly in Settings › Plugins › Slack › Secrets.",
-            );
-            let _ = host::open_settings(None);
-            return Ok(());
+
+        if let Some(raw_host) = workspace_override {
+            let normalized = slack_api::normalize_workspace_host(&raw_host);
+            self.state.persisted.preferred_workspace_host = normalized;
+            self.state.save();
         }
-        let loopback = host::begin_loopback("slack/oauth/callback")?;
+
+        let client_id = if !self.state.settings.oauth_client_id.is_empty() {
+            self.state.settings.oauth_client_id.clone()
+        } else {
+            let Some(entered) = host::input(
+                "Enter your Slack OAuth Client ID (save permanently in Settings › Plugins › Slack)",
+                None,
+            )?
+            else {
+                return Ok(());
+            };
+            let trimmed = entered.trim().to_owned();
+            if trimmed.is_empty() {
+                let _ = host::open_settings(None);
+                return Ok(());
+            }
+            trimmed
+        };
+
+        let port = if self.state.settings.oauth_redirect_proxy_url.is_empty() {
+            self.state.settings.oauth_loopback_port
+        } else {
+            0
+        };
+        let loopback = host::begin_loopback_port("oauth/callback", port)?;
         let loopback_uri = loopback.redirect_uri();
         let redirect_uri = if self.state.settings.oauth_redirect_proxy_url.is_empty() {
             loopback_uri.clone()
         } else {
             self.state.settings.oauth_redirect_proxy_url.clone()
         };
-        let state_param = format!("openidea-slack-{}", self.state.next_demo_seq + 1);
-        let scopes = "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write,reactions:read,reactions:write,users:read,search:read";
-        let auth_url = format!(
-            "https://slack.com/oauth/v2/authorize?client_id={}&user_scope={}&redirect_uri={}&state={}",
-            slack_api::url_encode(&self.state.settings.oauth_client_id),
-            slack_api::url_encode(scopes),
-            slack_api::url_encode(&redirect_uri),
-            slack_api::url_encode(&state_param),
-        );
-        host::open_url(&auth_url)?;
-        let Some(query) = loopback.wait(120_000)? else {
+
+        let authorize_host = self
+            .state
+            .persisted
+            .preferred_workspace_host
+            .as_deref()
+            .filter(|h| !h.is_empty())
+            .or_else(|| {
+                let h = self.state.settings.workspace_host.trim();
+                (!h.is_empty()).then_some(h)
+            })
+            .unwrap_or("slack.com");
+
+        let flow = self.state.settings.oauth_flow;
+        let auth_url = match flow {
+            OAuthFlow::Pkce => {
+                let scopes = "channels:read channels:history groups:read groups:history im:read im:history mpim:read mpim:history chat:write reactions:read reactions:write search:read.public search:read.private search:read.im search:read.mpim users:read";
+                format!(
+                    "https://{authorize_host}/oauth/v2_user/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+                    slack_api::url_encode(&client_id),
+                    slack_api::url_encode(&redirect_uri),
+                    slack_api::url_encode(scopes),
+                    slack_api::url_encode(&pkce.state),
+                    slack_api::url_encode(&pkce.challenge),
+                )
+            }
+            OAuthFlow::Classic => {
+                let scopes = "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write,reactions:read,reactions:write,users:read,search:read";
+                format!(
+                    "https://{authorize_host}/oauth/v2/authorize?client_id={}&user_scope={}&redirect_uri={}&state={}",
+                    slack_api::url_encode(&client_id),
+                    slack_api::url_encode(scopes),
+                    slack_api::url_encode(&redirect_uri),
+                    slack_api::url_encode(&pkce.state),
+                )
+            }
+        };
+
+        self.state.signing_in = true;
+        self.state.last_error = None;
+        self.push_sidebar_snapshot();
+
+        if let Err(err) = host::open_url(&auth_url) {
+            self.state.signing_in = false;
+            self.push_sidebar_snapshot();
+            return Err(err);
+        }
+
+        let wait_result = loopback.wait(180_000);
+        self.state.signing_in = false;
+
+        let Some(query) = wait_result? else {
+            self.state.last_error =
+                Some("Slack sign-in timed out — click Sign In with Slack to try again.".into());
+            self.push_sidebar_snapshot();
             return Err(Error::Failed("OAuth sign-in timed out.".into()));
         };
+
+        if let Some(err_code) = parse_query_param(&query, "error") {
+            let msg = format!("Slack sign-in cancelled or denied ({err_code}).");
+            self.state.last_error = Some(msg.clone());
+            self.push_sidebar_snapshot();
+            return Err(Error::Failed(msg));
+        }
+
         let code = parse_query_param(&query, "code").ok_or_else(|| {
-            Error::Failed("OAuth callback did not contain an authorization code.".into())
+            let msg = "OAuth callback did not contain an authorization code.".to_owned();
+            self.state.last_error = Some(msg.clone());
+            self.push_sidebar_snapshot();
+            Error::Failed(msg)
         })?;
         let returned_state = parse_query_param(&query, "state").unwrap_or_default();
-        if returned_state != state_param {
-            return Err(Error::Failed(
-                "OAuth state mismatch; aborted for safety.".into(),
-            ));
+        if returned_state != pkce.state {
+            let msg = "OAuth state mismatch; aborted for safety.".to_owned();
+            self.state.last_error = Some(msg.clone());
+            self.push_sidebar_snapshot();
+            return Err(Error::Failed(msg));
         }
-        let token = slack_api::exchange_oauth_code(
-            &self.state.settings.oauth_client_id,
-            &code,
-            &redirect_uri,
-        )
-        .map_err(|e| Error::Failed(e.message()))?;
+
+        let task = host::begin_task("Signing in to Slack…", false);
+        task.report(0, None, Some("Exchanging OAuth authorization code"));
+        let token = match flow {
+            OAuthFlow::Pkce => slack_api::exchange_oauth_pkce_code(
+                &client_id,
+                &code,
+                &redirect_uri,
+                &pkce.verifier,
+            ),
+            OAuthFlow::Classic => slack_api::exchange_oauth_code(&client_id, &code, &redirect_uri),
+        }
+        .map_err(|e| {
+            let msg = e.message();
+            self.state.last_error = Some(msg.clone());
+            self.push_sidebar_snapshot();
+            Error::Failed(msg)
+        })?;
+
+        let _ = host::secret_delete(SECRET_COOKIE_D);
         host::secret_set(SECRET_USER_TOKEN, &token)?;
         self.state.persisted.demo_mode = false;
+        self.state.persisted.conversations.clear();
+        self.state.persisted.threads.clear();
+        self.state.persisted.messages.clear();
+        self.state.persisted.users.clear();
+
+        task.report(50, Some(100), Some("Loading channels and direct messages"));
         if let Err(err) = self.sync_workspace() {
             self.handle_api_error(err);
+        } else if let Some(ws) = &self.state.persisted.workspace {
+            host::notify(
+                NotificationLevel::Info,
+                "Slack Connected",
+                &format!("Signed in to {} as @{}.", ws.team_name, ws.user_name),
+            );
         }
+        let _ = host::reveal_view(SIDEBAR_VIEW_ID);
         self.push_sidebar_snapshot();
         self.refresh_chrome();
         self.schedule_polls();
@@ -1095,8 +1209,11 @@ impl SlackPlugin {
                     self.push_sidebar_snapshot();
                 }
             }
-            SidebarCommand::StartOAuth => {
-                self.sign_in_oauth()?;
+            SidebarCommand::StartOAuth { workspace_host } => {
+                if let Err(err) = self.sign_in_oauth(workspace_host) {
+                    self.state.last_error = Some(format!("{err:?}"));
+                    self.push_sidebar_snapshot();
+                }
             }
             SidebarCommand::SignOut => {
                 self.sign_out();
@@ -1423,7 +1540,7 @@ impl Plugin for SlackPlugin {
                 Ok(None)
             }
             "sign-in-oauth" => {
-                self.sign_in_oauth()?;
+                self.sign_in_oauth(arg.map(str::to_owned))?;
                 Ok(None)
             }
             "sign-out" => {
@@ -1727,8 +1844,44 @@ fn extract_selection_text(doc: &str, selections: &[openidea_plugin::Range]) -> (
 fn parse_query_param(query: &str, name: &str) -> Option<String> {
     query.trim_start_matches('?').split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=')?;
-        if k == name { Some(v.to_owned()) } else { None }
+        if k == name {
+            Some(percent_decode(v))
+        } else {
+            None
+        }
     })
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 register_plugin!(SlackPlugin, views, search, mcp);

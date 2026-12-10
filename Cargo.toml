@@ -11,7 +11,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", branch = "main" }
+openidea-plugin = { git = "https://github.com/dengliu/openidea", branch = "feat/plugin-oauth-loopback-port" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

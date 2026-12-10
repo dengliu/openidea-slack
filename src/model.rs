@@ -310,6 +310,23 @@ impl BadgeMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OAuthFlow {
+    #[default]
+    Pkce,
+    Classic,
+}
+
+impl OAuthFlow {
+    pub fn from_setting(s: &str) -> Self {
+        match s.trim().trim_matches('"') {
+            "classic" => Self::Classic,
+            _ => Self::Pkce,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginSettings {
@@ -322,6 +339,8 @@ pub struct PluginSettings {
     pub redact_secrets_on_share: bool,
     pub agent_provider: String,
     pub oauth_client_id: String,
+    pub oauth_flow: OAuthFlow,
+    pub oauth_loopback_port: u16,
     pub oauth_redirect_proxy_url: String,
 }
 
@@ -337,6 +356,8 @@ impl Default for PluginSettings {
             redact_secrets_on_share: true,
             agent_provider: "claude".into(),
             oauth_client_id: String::new(),
+            oauth_flow: OAuthFlow::Pkce,
+            oauth_loopback_port: 3118,
             oauth_redirect_proxy_url: String::new(),
         }
     }
@@ -357,6 +378,9 @@ pub struct DraftEntry {
 pub struct SidebarSnapshot {
     pub authenticated: bool,
     pub demo_mode: bool,
+    pub signing_in: bool,
+    pub workspace_host: String,
+    pub oauth_ready: bool,
     pub has_app_token: bool,
     pub sync_mode: SyncMode,
     pub dnd_enabled: bool,

@@ -717,25 +717,43 @@ fn scenario_8_code_anchor_jump_diff_viewer_and_investigate_in_agent() {
 }
 
 #[test]
-fn scenario_9_oauth_loopback_validates_state_and_stores_secret() {
+fn scenario_9_oauth_pkce_fixed_port_loopback_validates_state_and_stores_secret() {
     let host = slack_host();
     host.set_setting("oauthClientId", r#""12345.client""#);
-    host.queue_loopback_query(Some("code=oauth-code-99&state=openidea-slack-1"));
+    host.set_setting("oauthLoopbackPort", "3118");
+    host.set_setting("workspaceHost", r#""acme.enterprise.slack.com""#);
+
+    let pkce = openidea_plugin_dengliu_slack::pkce::PkceChallenge {
+        verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".into(),
+        challenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM".into(),
+        state: "csrf-state-xyz".into(),
+    };
+    host.queue_loopback_query(Some("code=pkce-code-99&state=csrf-state-xyz"));
     host.on_fetch(|req| {
-        if req.url.ends_with("/oauth.v2.access") {
+        if req.url.ends_with("/oauth.v2.user.access") {
             let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
-            assert!(body.contains("code=oauth-code-99"));
-            assert!(body.contains("client_secret={{secret:slack_oauth_client_secret}}"));
+            assert!(body.contains("grant_type=authorization_code"), "{body}");
+            assert!(body.contains("code=pkce-code-99"), "{body}");
+            assert!(
+                body.contains("code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+                "{body}"
+            );
+            assert!(
+                body.contains("redirect_uri=http%3A%2F%2Flocalhost%3A3118%2Foauth%2Fcallback"),
+                "{body}"
+            );
+            // Standard RFC 6749 response (no `ok: true` wrapper!) must parse cleanly.
             return Ok(json_ok(serde_json::json!({
-                "ok": true,
-                "authed_user": {"access_token": "xoxp-fresh-oauth-token"}
+                "access_token": "xoxe.xoxp-fresh-pkce-token",
+                "token_type": "Bearer"
             })));
         }
         Ok(json_ok(serde_json::json!({
             "ok": true,
             "team_id": "T_OAUTH",
-            "team": "OAuth Workspace",
-            "url": "https://oauth.slack.com/",
+            "enterprise_id": "E_OAUTH",
+            "team": "OAuth Enterprise Workspace",
+            "url": "https://acme.enterprise.slack.com/",
             "user_id": "U_OAUTH",
             "user": "dengliu",
             "members": [],
@@ -745,23 +763,29 @@ fn scenario_9_oauth_loopback_validates_state_and_stores_secret() {
 
     let mut plugin = SlackPlugin::default();
     plugin.activate(&Context::default()).unwrap();
-    plugin
-        .run_command("sign-in-oauth", &host.invocation(), None)
-        .unwrap();
+    plugin.sign_in_oauth_with_pkce(None, pkce.clone()).unwrap();
 
-    assert!(host.opened_urls()[0].starts_with("https://slack.com/oauth/v2/authorize?"));
+    let auth_url = &host.opened_urls()[0];
+    assert!(
+        auth_url.starts_with("https://acme.enterprise.slack.com/oauth/v2_user/authorize?"),
+        "{auth_url}"
+    );
+    assert!(auth_url.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));
+    assert!(auth_url.contains("code_challenge_method=S256"));
+    assert!(auth_url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A3118%2Foauth%2Fcallback"));
     assert_eq!(
         plugin.state.persisted.workspace.as_ref().unwrap().team_name,
-        "OAuth Workspace"
+        "OAuth Enterprise Workspace"
     );
+    assert!(!plugin.state.signing_in);
 
     // State mismatch must be rejected!
     host.queue_loopback_query(Some("code=evil&state=wrong-state"));
-    assert!(
-        plugin
-            .run_command("sign-in-oauth", &host.invocation(), None)
-            .is_err()
-    );
+    assert!(plugin.sign_in_oauth_with_pkce(None, pkce.clone()).is_err());
+
+    // Browser denial (`error=access_denied`) must fail cleanly with message.
+    host.queue_loopback_query(Some("error=access_denied"));
+    assert!(plugin.sign_in_oauth_with_pkce(None, pkce).is_err());
 }
 
 #[test]

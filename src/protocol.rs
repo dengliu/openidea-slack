@@ -15,7 +15,10 @@ pub enum SidebarCommand {
     OpenSettings,
     OpenPermissions,
     StartSessionSignIn,
-    StartOAuth,
+    StartOAuth {
+        #[serde(default)]
+        workspace_host: Option<String>,
+    },
     SignOut,
     ConnectSocket,
     DisconnectSocket,
