@@ -29,6 +29,7 @@ required = [
     "clipboard",
 ]
 optional = [
+    "net:setting:workspaceHost",
     "net:wss-primary.slack.com",
     "net:wss-backup.slack.com",
     "project.read",
@@ -39,8 +40,13 @@ optional = [
 
 [[contributes.secrets]]
 name = "slack_user_token"
-label = "Slack OAuth Token (xoxp- / xoxb-)"
-description = "User or bot OAuth token used for Slack Web API requests (injected by OpenIDEA on egress; never readable by plugin code)."
+label = "Slack Token (xoxc- / xoxp- / xoxb-)"
+description = "Slack browser/desktop session token (xoxc-) or OAuth token (xoxp-/xoxb-) used for Slack Web API requests (injected on egress; never readable by plugin code)."
+
+[[contributes.secrets]]
+name = "slack_cookie_d"
+label = "Slack Session Cookie 'd' (xoxd-..., for Enterprise Grid xoxc-)"
+description = "Browser/Desktop 'd' cookie required when using an xoxc- session token on Enterprise Grid (injected as Cookie: d=... on egress; never readable by plugin code)."
 
 [[contributes.secrets]]
 name = "slack_app_token"
@@ -129,8 +135,18 @@ title = "Slack: Sync Now"
 category = "Slack"
 
 [[contributes.commands]]
+id = "sign-in-session"
+title = "Slack: Sign In with Browser / Desktop Session (Enterprise Grid)…"
+category = "Slack"
+
+[[contributes.commands]]
 id = "sign-in-oauth"
 title = "Slack: Sign In with OAuth…"
+category = "Slack"
+
+[[contributes.commands]]
+id = "sign-out"
+title = "Slack: Sign Out"
 category = "Slack"
 
 [[contributes.commands]]
@@ -163,6 +179,10 @@ command = "open-conversation"
 [[contributes.menus]]
 menu = "tools"
 command = "toggle-dnd"
+
+[[contributes.menus]]
+menu = "tools"
+command = "sign-in-session"
 
 [[contributes.keymaps]]
 command = "open-conversation"

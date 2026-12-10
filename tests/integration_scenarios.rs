@@ -251,6 +251,12 @@ fn scenario_3_live_slack_web_api_sync_uses_secret_placeholders_and_posts_message
                 ]
             })));
         }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": false,
+                "error": "missing_scope"
+            })));
+        }
         if req.url.contains("/conversations.list") {
             return Ok(json_ok(serde_json::json!({
                 "ok": true,
@@ -876,4 +882,156 @@ fn scenario_11_mcp_tools_list_read_permalink_search_open_and_draft_only_never_se
             .placement,
         TabPlacement::SplitRight
     );
+}
+
+#[test]
+fn scenario_12_enterprise_grid_xoxc_cookie_session_and_lazy_user_info() {
+    let host = MockHost::install().with_capabilities(&[
+        "net:slack.com",
+        "net:api.slack.com",
+        "net:microsoft-ai.enterprise.slack.com",
+        "secrets",
+        "storage",
+        "events",
+        "clipboard",
+    ]);
+    host.declare_secret("slack_user_token");
+    host.declare_secret("slack_cookie_d");
+    host.set_setting("workspaceHost", r#""microsoft-ai.enterprise.slack.com""#);
+
+    let fake_xoxc = ["xoxc", "111111111111", "222222222222", "abcdef123456"].join("-");
+    let fake_xoxd_raw = ["xoxd", "abc/def+ghi=="].join("-");
+    let fake_xoxd_enc = ["xoxd", "abc%2Fdef%2Bghi%3D%3D"].join("-");
+
+    host.on_fetch({
+        let fake_xoxc = fake_xoxc.clone();
+        let fake_xoxd_enc = fake_xoxd_enc.clone();
+        move |req| {
+            // Enterprise Grid requests go to configured workspaceHost with BOTH Bearer xoxc- and Cookie d=xoxd-!
+            assert!(
+                req.url.starts_with("https://microsoft-ai.enterprise.slack.com/api/"),
+                "unexpected url: {}",
+                req.url
+            );
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            let cookie = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            assert_eq!(auth, format!("Bearer {fake_xoxc}"));
+            assert_eq!(cookie, format!("d={fake_xoxd_enc}"));
+
+            if req.url.ends_with("/auth.test") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "team_id": "T_MSAI",
+                    "enterprise_id": "E_MSAI",
+                    "team": "Microsoft AI",
+                    "url": "https://microsoft-ai.enterprise.slack.com/",
+                    "user_id": "U_DENG",
+                    "user": "dengliu"
+                })));
+            }
+            if req.url.contains("/users.conversations") {
+                assert!(req.url.contains("team_id=T_MSAI"), "{}", req.url);
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "channels": [
+                        {"id": "C_INFRA", "name": "ai-infra", "is_channel": true, "unread_count_display": 1},
+                        {"id": "D_PEER", "is_im": true, "user": "U_PEER", "unread_count_display": 1}
+                    ]
+                })));
+            }
+            if req.url.contains("/users.info") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "user": {
+                        "id": "U_PEER",
+                        "name": "priya",
+                        "presence": "active",
+                        "profile": {"display_name": "Priya Nair", "title": "Principal Engineer"}
+                    }
+                })));
+            }
+            if req.url.contains("/conversations.history") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "messages": [
+                        {"ts": "1765400000.000100", "user": "U_PEER", "text": "Look at `crates/ide-host/src/lib.rs:12`"}
+                    ]
+                })));
+            }
+            if req.url.contains("/conversations.mark") {
+                return Ok(json_ok(serde_json::json!({"ok": true})));
+            }
+            panic!("unexpected Enterprise Grid call: {}", req.url);
+        }
+    });
+
+    // Prompt answers for sign-in-session: xoxc token, then raw d=xoxd-... cookie.
+    let cookie_input = format!("d={fake_xoxd_raw}");
+    host.answer_next_prompt(Some(&[fake_xoxc.as_str()]));
+    host.answer_next_prompt(Some(&[cookie_input.as_str()]));
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin.run_command("sign-in-session", &inv, None).unwrap();
+
+    // Workspace connected, users.list was skipped, DM peer resolved via lazy users.info!
+    assert_eq!(
+        plugin.state.persisted.workspace.as_ref().unwrap().team_name,
+        "Microsoft AI"
+    );
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .unwrap()
+            .enterprise_id
+            .as_deref(),
+        Some("E_MSAI")
+    );
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .conversations
+            .get("D_PEER")
+            .unwrap()
+            .name,
+        "@Priya Nair"
+    );
+    assert!(
+        !host
+            .requests()
+            .iter()
+            .any(|r| r.url.contains("/users.list"))
+    );
+
+    // Open DM tab -> fetches history with Enterprise Grid headers & displays resolved author name.
+    plugin
+        .run_command("open-conversation", &inv, Some("dm:D_PEER"))
+        .unwrap();
+    let dm_msgs = plugin.state.persisted.messages.get("dm:D_PEER").unwrap();
+    assert_eq!(dm_msgs.len(), 1);
+    assert_eq!(dm_msgs[0].author_name, "Priya Nair");
+    assert_eq!(
+        dm_msgs[0].code_anchors[0].label,
+        "crates/ide-host/src/lib.rs:12"
+    );
+
+    // Sign out clears both secrets & workspace state.
+    plugin.run_command("sign-out", &inv, None).unwrap();
+    assert!(!plugin.state.is_authenticated());
+    assert!(plugin.state.persisted.conversations.is_empty());
 }

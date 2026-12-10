@@ -38,7 +38,16 @@ openidea-plugin link .
 
 ## Authentication
 
-Choose any of three ways from the Slack sidebar:
-1. **Explore Demo Workspace** — instant offline demo with `#backend-alerts`, threads, 1:1 DMs, stack traces, and diff blocks.
-2. **Direct Token (Zero-admin):** Open **Settings › Plugins › Slack › Secrets** and paste a Slack User/Bot OAuth token (`xoxp-` / `xoxb-`) into `slack_user_token` (stored in your OS keychain; injected by OpenIDEA on egress via `{{secret:slack_user_token}}`). Optionally add `slack_app_token` (`xapp-`) for Tier 2 Socket Mode.
+Choose any of four ways from the Slack sidebar:
+1. **Browser / Enterprise Grid Session (`xoxc-` + `d` cookie, zero admin approval):**
+   - Optional: set **Workspace Host** in **Settings › Plugins › Slack** (e.g. `your-org.enterprise.slack.com`) and approve the host prompt.
+   - Sign in to your workspace in Chrome/Edge/Arc, open DevTools (`⌥⌘I`):
+     - **Token (`xoxc-...`):** In the **Console** tab, run:
+       ```js
+       JSON.parse(localStorage.localConfig_v2).teams[Object.keys(JSON.parse(localStorage.localConfig_v2).teams)[0]].token
+       ```
+     - **Cookie (`xoxd-...`):** In **Application → Cookies → `https://app.slack.com`**, copy the value of cookie **`d`**.
+   - Click **Sign In (Browser / Enterprise Grid Session)** in OpenIDEA's Slack sidebar (or paste both into **Settings › Plugins › Slack › Secrets** under `slack_user_token` and `slack_cookie_d`). Both values are stored exclusively in your OS Keychain and injected by OpenIDEA on egress.
+2. **Direct OAuth Token (`xoxp-` / `xoxb-`):** Paste into **Settings › Plugins › Slack › Secrets** (`slack_user_token`). Optionally add `slack_app_token` (`xapp-`) for Tier 2 Socket Mode.
 3. **BYO Slack App OAuth:** Configure `oauthClientId` (and optional HTTPS redirect bounce URL `oauthRedirectProxyUrl`) in **Settings › Plugins › Slack**, then run **Slack: Sign In with OAuth…**.
+4. **Explore Demo Workspace:** Instant offline demo with `#backend-alerts`, threads, 1:1 DMs, stack traces, and diff blocks.

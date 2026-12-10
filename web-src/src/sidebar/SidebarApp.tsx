@@ -245,11 +245,14 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
             editor tab beside your code.
           </p>
           <div className="onboarding-actions">
-            <button type="button" className="btn primary" onClick={() => send({ op: "startOAuth" })}>
+            <button type="button" className="btn primary" onClick={() => send({ op: "startSessionSignIn" })}>
+              Sign In (Browser / Enterprise Grid Session)
+            </button>
+            <button type="button" className="btn" onClick={() => send({ op: "startOAuth" })}>
               Sign In with Slack OAuth
             </button>
             <button type="button" className="btn" onClick={() => send({ op: "openSettings" })}>
-              Configure Token in Settings › Secrets
+              Configure Secrets & Workspace Host
             </button>
             <button type="button" className="btn" onClick={() => send({ op: "loadDemo" })}>
               Explore Demo Workspace

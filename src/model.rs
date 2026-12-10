@@ -120,6 +120,8 @@ impl ConversationKey {
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceInfo {
     pub team_id: String,
+    #[serde(default)]
+    pub enterprise_id: Option<String>,
     pub team_name: String,
     pub team_url: String,
     pub user_id: String,
@@ -311,6 +313,7 @@ impl BadgeMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PluginSettings {
+    pub workspace_host: String,
     pub repo_channels: Vec<String>,
     pub active_poll_interval_sec: u32,
     pub background_poll_interval_sec: u32,
@@ -325,6 +328,7 @@ pub struct PluginSettings {
 impl Default for PluginSettings {
     fn default() -> Self {
         Self {
+            workspace_host: String::new(),
             repo_channels: Vec::new(),
             active_poll_interval_sec: 5,
             background_poll_interval_sec: 45,

@@ -15,7 +15,7 @@ use crate::code_links::{
 use crate::model::{ConversationKey, ConversationKind, DraftEntry, Message, SyncMode};
 use crate::protocol::{SidebarCommand, SidebarOutbound, TabCommand, TabOutbound};
 use crate::redaction::scan_and_redact;
-use crate::slack_api::{SECRET_APP_TOKEN, SECRET_USER_TOKEN, SlackApiError};
+use crate::slack_api::{SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_USER_TOKEN, SlackApiError};
 use crate::state::SlackState;
 use openidea_plugin::host::{WebSocket, WebSocketRequest};
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
@@ -175,6 +175,20 @@ impl SlackPlugin {
         );
     }
 
+    pub fn workspace_host(&self) -> Option<&str> {
+        let host = self.state.settings.workspace_host.trim();
+        if !host.is_empty() {
+            return Some(host);
+        }
+        self.state
+            .persisted
+            .workspace
+            .as_ref()
+            .and_then(|w| w.team_url.strip_prefix("https://"))
+            .and_then(|rest| rest.split('/').next())
+            .filter(|h| !h.is_empty() && *h != "slack.com")
+    }
+
     fn mark_conversation_read(&mut self, key: &ConversationKey) {
         let latest = self.state.mark_key_read(key);
         self.update_open_tab_badge(key);
@@ -182,7 +196,7 @@ impl SlackPlugin {
             && self.state.is_authenticated()
             && let Some(ts) = latest
         {
-            let _ = slack_api::mark_read(&key.channel_id, &ts);
+            let _ = slack_api::mark_read(self.workspace_host(), &key.channel_id, &ts);
         }
         self.state.save();
     }
@@ -195,12 +209,47 @@ impl SlackPlugin {
             self.state.sync_mode = SyncMode::Disconnected;
             return Ok(());
         }
-        let ws = slack_api::auth_test()?;
+        let configured_host = self.state.settings.workspace_host.trim().to_owned();
+        let ws_host = (!configured_host.is_empty()).then_some(configured_host.as_str());
+        let ws = slack_api::auth_test(ws_host)?;
+        let is_enterprise = ws.enterprise_id.is_some()
+            || host::secret_is_set(SECRET_COOKIE_D)
+            || ws.team_url.contains(".enterprise.slack.com");
+        let team_id = (!ws.team_id.is_empty()).then_some(ws.team_id.clone());
         self.state.persisted.workspace = Some(ws);
-        if let Ok(users) = slack_api::list_users() {
+
+        // On Enterprise Grid orgs with 100k+ members, skip `users.list` and lazily resolve DM peers/authors via `users.info`.
+        let effective_host = self.workspace_host().map(str::to_owned);
+        if !is_enterprise && let Ok(users) = slack_api::list_users(effective_host.as_deref()) {
             self.state.persisted.users = users;
         }
-        let convs = slack_api::list_conversations(&self.state.persisted.users)?;
+        let mut convs = slack_api::list_conversations(
+            effective_host.as_deref(),
+            team_id.as_deref(),
+            &self.state.persisted.users,
+        )?;
+        // Lazily resolve DM peer display names via `users.info` (capped at 20 per sync).
+        let mut lookups = 0usize;
+        for conv in &mut convs {
+            if conv.kind == ConversationKind::Dm
+                && let Some(uid) = conv.peer_user_id.as_deref()
+            {
+                if !self.state.persisted.users.contains_key(uid) && lookups < 20 {
+                    lookups += 1;
+                    if let Ok(profile) = slack_api::fetch_user_info(effective_host.as_deref(), uid)
+                    {
+                        self.state
+                            .persisted
+                            .users
+                            .insert(profile.id.clone(), profile);
+                    }
+                }
+                if let Some(u) = self.state.persisted.users.get(uid) {
+                    conv.name = format!("@{}", u.display_name);
+                    conv.online = u.online;
+                }
+            }
+        }
         self.state.upsert_conversations(convs);
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
@@ -233,9 +282,11 @@ impl SlackPlugin {
             .as_ref()
             .map(|w| w.team_url.clone())
             .unwrap_or_default();
+        let effective_host = self.workspace_host().map(str::to_owned);
 
-        let msgs = match (&key.kind, &key.thread_ts) {
+        let mut msgs = match (&key.kind, &key.thread_ts) {
             (ConversationKind::Thread, Some(ts)) => slack_api::fetch_replies(
+                effective_host.as_deref(),
                 &key.channel_id,
                 ts,
                 limit,
@@ -244,6 +295,7 @@ impl SlackPlugin {
                 &team_url,
             )?,
             _ => slack_api::fetch_history(
+                effective_host.as_deref(),
                 &key.channel_id,
                 limit,
                 None,
@@ -252,6 +304,27 @@ impl SlackPlugin {
                 &team_url,
             )?,
         };
+        // Lazily resolve unknown message authors via `users.info` (capped at 15 per sync).
+        let mut lookups = 0usize;
+        for msg in &mut msgs {
+            if msg.user_id != "unknown"
+                && !self.state.persisted.users.contains_key(&msg.user_id)
+                && lookups < 15
+            {
+                lookups += 1;
+                if let Ok(profile) =
+                    slack_api::fetch_user_info(effective_host.as_deref(), &msg.user_id)
+                {
+                    self.state
+                        .persisted
+                        .users
+                        .insert(profile.id.clone(), profile);
+                }
+            }
+            if let Some(u) = self.state.persisted.users.get(&msg.user_id) {
+                msg.author_name = u.display_name.clone();
+            }
+        }
         let changed = self.state.merge_messages(key, msgs);
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
@@ -551,6 +624,7 @@ impl SlackPlugin {
             }
         } else {
             slack_api::post_message(
+                self.workspace_host(),
                 &key.channel_id,
                 trimmed,
                 key.thread_ts.as_deref(),
@@ -760,6 +834,93 @@ impl SlackPlugin {
         Ok(chosen.and_then(|k| ConversationKey::parse(&k)))
     }
 
+    /// Guided zero-admin sign-in for Enterprise Grid (`xoxc-` + `d` cookie) or OAuth tokens (`xoxp-` / `xoxb-`).
+    fn sign_in_session(&mut self) -> Result<(), Error> {
+        let Some(raw_token) = host::input(
+            "Paste Slack token (xoxc-... from browser/desktop, or xoxp-/xoxb-)",
+            None,
+        )?
+        else {
+            return Ok(());
+        };
+        let token = raw_token.trim().trim_matches('"').trim_matches('\'');
+        if token.is_empty()
+            || !(token.starts_with("xoxc-")
+                || token.starts_with("xoxp-")
+                || token.starts_with("xoxb-")
+                || token.starts_with("xoxe."))
+        {
+            return Err(Error::Invalid(
+                "Expected a Slack token starting with xoxc-, xoxp-, xoxb-, or xoxe.".into(),
+            ));
+        }
+
+        if token.starts_with("xoxc-") {
+            let Some(raw_cookie) = host::input(
+                "Paste Slack 'd' session cookie (xoxd-... from Application › Cookies)",
+                None,
+            )?
+            else {
+                return Ok(());
+            };
+            let normalized = slack_api::normalize_cookie_d(&raw_cookie);
+            if !normalized.starts_with("xoxd-") {
+                return Err(Error::Invalid(
+                    "Expected Slack 'd' cookie starting with xoxd-.".into(),
+                ));
+            }
+            host::secret_set(SECRET_COOKIE_D, &normalized)?;
+        } else {
+            let _ = host::secret_delete(SECRET_COOKIE_D);
+        }
+
+        host::secret_set(SECRET_USER_TOKEN, token)?;
+        self.state.persisted.demo_mode = false;
+        self.state.persisted.conversations.clear();
+        self.state.persisted.threads.clear();
+        self.state.persisted.messages.clear();
+        self.state.persisted.users.clear();
+
+        match self.sync_workspace() {
+            Ok(()) => {
+                if let Some(ws) = &self.state.persisted.workspace {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Slack Connected",
+                        &format!("Signed in to {} as @{}.", ws.team_name, ws.user_name),
+                    );
+                }
+            }
+            Err(err) => {
+                let msg = err.message();
+                self.handle_api_error(err);
+                self.push_sidebar_snapshot();
+                return Err(Error::Failed(msg));
+            }
+        }
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+        self.schedule_polls();
+        Ok(())
+    }
+
+    fn sign_out(&mut self) {
+        self.disconnect_socket_mode();
+        let _ = host::secret_delete(SECRET_USER_TOKEN);
+        let _ = host::secret_delete(SECRET_COOKIE_D);
+        self.state.persisted.demo_mode = false;
+        self.state.persisted.workspace = None;
+        self.state.persisted.conversations.clear();
+        self.state.persisted.threads.clear();
+        self.state.persisted.messages.clear();
+        self.state.persisted.users.clear();
+        self.state.sync_mode = SyncMode::Disconnected;
+        self.state.last_error = None;
+        self.state.save();
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+    }
+
     fn sign_in_oauth(&mut self) -> Result<(), Error> {
         self.state.reload_settings();
         if self.state.settings.oauth_client_id.is_empty() {
@@ -928,8 +1089,17 @@ impl SlackPlugin {
             SidebarCommand::OpenPermissions => {
                 let _ = host::open_permissions();
             }
+            SidebarCommand::StartSessionSignIn => {
+                if let Err(err) = self.sign_in_session() {
+                    self.state.last_error = Some(format!("{err:?}"));
+                    self.push_sidebar_snapshot();
+                }
+            }
             SidebarCommand::StartOAuth => {
                 self.sign_in_oauth()?;
+            }
+            SidebarCommand::SignOut => {
+                self.sign_out();
             }
             SidebarCommand::ConnectSocket => {
                 if let Err(err) = self.connect_socket_mode(ctx) {
@@ -1076,7 +1246,13 @@ impl SlackPlugin {
             }
             TabCommand::ToggleReaction { ts, name, add } => {
                 if !self.state.persisted.demo_mode && self.state.is_authenticated() {
-                    let _ = slack_api::toggle_reaction(&key.channel_id, &ts, &name, add);
+                    let _ = slack_api::toggle_reaction(
+                        self.workspace_host(),
+                        &key.channel_id,
+                        &ts,
+                        &name,
+                        add,
+                    );
                 }
                 if let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)
                     && let Some(m) = msgs.iter_mut().find(|m| m.ts == ts)
@@ -1242,8 +1418,16 @@ impl Plugin for SlackPlugin {
                 self.refresh_chrome();
                 Ok(None)
             }
+            "sign-in-session" => {
+                self.sign_in_session()?;
+                Ok(None)
+            }
             "sign-in-oauth" => {
                 self.sign_in_oauth()?;
+                Ok(None)
+            }
+            "sign-out" => {
+                self.sign_out();
                 Ok(None)
             }
             "connect-socket" => {

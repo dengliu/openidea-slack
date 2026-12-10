@@ -76,6 +76,12 @@ impl SlackState {
 
     pub fn reload_settings(&mut self) {
         let mut s = PluginSettings::default();
+        if let Some(raw) = host::setting("workspaceHost")
+            && let Ok(text) = serde_json::from_str::<String>(&raw)
+        {
+            s.workspace_host =
+                crate::slack_api::normalize_workspace_host(&text).unwrap_or_default();
+        }
         if let Some(raw) = host::setting("repoChannels")
             && let Ok(text) = serde_json::from_str::<String>(&raw)
         {
@@ -620,6 +626,7 @@ impl SlackState {
         self.last_error = None;
         self.persisted.workspace = Some(WorkspaceInfo {
             team_id: "T0DEMO".into(),
+            enterprise_id: None,
             team_name: "Acme Engineering (Demo)".into(),
             team_url: "https://acme-eng.slack.com".into(),
             user_id: "U_ME".into(),

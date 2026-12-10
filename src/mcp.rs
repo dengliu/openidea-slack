@@ -253,6 +253,7 @@ fn search_messages(plugin: &SlackPlugin, arguments: &str) -> Result<String, Erro
             .map(|w| w.team_url.as_str())
             .unwrap_or("");
         if let Ok(remote) = crate::slack_api::search_messages(
+            plugin.workspace_host(),
             q,
             limit,
             &plugin.state.persisted.users,

@@ -11,10 +11,61 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const SECRET_USER_TOKEN: &str = "slack_user_token";
+pub const SECRET_COOKIE_D: &str = "slack_cookie_d";
 pub const SECRET_APP_TOKEN: &str = "slack_app_token";
 pub const SECRET_OAUTH_CLIENT_SECRET: &str = "slack_oauth_client_secret";
 
-const API_BASE: &str = "https://slack.com/api";
+const DEFAULT_API_BASE: &str = "https://slack.com/api";
+
+/// Normalizes a Slack Enterprise Grid or custom workspace host (e.g.
+/// `https://microsoft-ai.enterprise.slack.com/` → `microsoft-ai.enterprise.slack.com`).
+pub fn normalize_workspace_host(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    let host = trimmed
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || !host.contains('.')
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return None;
+    }
+    Some(host)
+}
+
+/// Normalizes a pasted Slack `d` session cookie (`xoxd-...`), stripping any
+/// leading `d=` or quotes and percent-encoding raw `/`, `+`, `=` if unencoded.
+pub fn normalize_cookie_d(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').trim_matches('\'').trim();
+    if let Some(rest) = s.strip_prefix("d=") {
+        s = rest.trim().trim_matches('"').trim_matches('\'');
+    }
+    if let Some(semi) = s.find(';') {
+        s = s[..semi].trim();
+    }
+    if s.contains('%') {
+        s.to_owned()
+    } else {
+        s.replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D")
+    }
+}
+
+fn api_base(workspace_host: Option<&str>) -> String {
+    match workspace_host.and_then(normalize_workspace_host) {
+        Some(host) => format!("https://{host}/api"),
+        None => DEFAULT_API_BASE.to_owned(),
+    }
+}
 
 /// Parsed error returned by Slack Web API, preserving `Retry-After` seconds on HTTP 429.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,60 +87,132 @@ impl SlackApiError {
     }
 }
 
-fn auth_header(secret_name: &str) -> (String, String) {
-    (
+fn build_headers(secret_name: &str, content_type: Option<&str>) -> Vec<(String, String)> {
+    let mut headers = vec![(
         "Authorization".into(),
         format!("Bearer {{{{secret:{secret_name}}}}}"),
-    )
+    )];
+    if secret_name == SECRET_USER_TOKEN && host::secret_is_set(SECRET_COOKIE_D) {
+        headers.push((
+            "Cookie".into(),
+            format!("d={{{{secret:{SECRET_COOKIE_D}}}}}"),
+        ));
+        headers.push(("Origin".into(), "https://app.slack.com".into()));
+    }
+    if let Some(ct) = content_type {
+        headers.push(("Content-Type".into(), ct.to_owned()));
+    }
+    headers
 }
 
-fn post_json(method: &str, secret_name: &str, body: &Value) -> Result<Value, SlackApiError> {
-    let payload = serde_json::to_vec(body).map_err(|e| SlackApiError::Transport(e.to_string()))?;
-    let req = HttpRequest {
-        method: "POST".into(),
-        url: format!("{API_BASE}/{method}"),
-        headers: vec![
-            auth_header(secret_name),
-            (
-                "Content-Type".into(),
-                "application/json; charset=utf-8".into(),
-            ),
-        ],
-        body: Some(payload),
-        timeout_ms: Some(15_000),
-    };
-    execute_slack_request(req)
+fn encode_form(params: &[(&str, &str)]) -> Vec<u8> {
+    let mut out = String::new();
+    for (idx, (k, v)) in params.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        out.push_str(&url_encode(k));
+        out.push('=');
+        out.push_str(&url_encode(v));
+    }
+    out.into_bytes()
 }
 
-fn get_query(
+fn post_form(
+    workspace_host: Option<&str>,
     method: &str,
     secret_name: &str,
     params: &[(&str, &str)],
 ) -> Result<Value, SlackApiError> {
-    let mut url = format!("{API_BASE}/{method}");
-    if !params.is_empty() {
-        url.push('?');
-        for (idx, (k, v)) in params.iter().enumerate() {
-            if idx > 0 {
-                url.push('&');
-            }
-            url.push_str(&url_encode(k));
-            url.push('=');
-            url.push_str(&url_encode(v));
-        }
-    }
-    let req = HttpRequest {
-        method: "GET".into(),
-        url,
-        headers: vec![auth_header(secret_name)],
-        body: None,
+    let body = encode_form(params);
+    execute_with_fallback(workspace_host, |base| HttpRequest {
+        method: "POST".into(),
+        url: format!("{base}/{method}"),
+        headers: build_headers(secret_name, Some("application/x-www-form-urlencoded")),
+        body: Some(body.clone()),
         timeout_ms: Some(15_000),
-    };
-    execute_slack_request(req)
+    })
 }
 
-fn execute_slack_request(req: HttpRequest) -> Result<Value, SlackApiError> {
-    let resp = host::fetch(&req).map_err(|e| SlackApiError::Transport(format_error(&e)))?;
+fn post_json(
+    workspace_host: Option<&str>,
+    method: &str,
+    secret_name: &str,
+    body: &Value,
+) -> Result<Value, SlackApiError> {
+    // Enterprise Grid xoxc- sessions are most compatible with form-encoded POSTs.
+    if secret_name == SECRET_USER_TOKEN && host::secret_is_set(SECRET_COOKIE_D) {
+        let mut owned: Vec<(String, String)> = Vec::new();
+        if let Some(map) = body.as_object() {
+            for (k, v) in map {
+                let s = match v {
+                    Value::String(st) => st.clone(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Number(n) => n.to_string(),
+                    other => other.to_string(),
+                };
+                owned.push((k.clone(), s));
+            }
+        }
+        let pairs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        return post_form(workspace_host, method, secret_name, &pairs);
+    }
+    let payload = serde_json::to_vec(body).map_err(|e| SlackApiError::Transport(e.to_string()))?;
+    execute_with_fallback(workspace_host, |base| HttpRequest {
+        method: "POST".into(),
+        url: format!("{base}/{method}"),
+        headers: build_headers(secret_name, Some("application/json; charset=utf-8")),
+        body: Some(payload.clone()),
+        timeout_ms: Some(15_000),
+    })
+}
+
+fn get_query(
+    workspace_host: Option<&str>,
+    method: &str,
+    secret_name: &str,
+    params: &[(&str, &str)],
+) -> Result<Value, SlackApiError> {
+    let query = String::from_utf8(encode_form(params)).unwrap_or_default();
+    execute_with_fallback(workspace_host, |base| {
+        let url = if query.is_empty() {
+            format!("{base}/{method}")
+        } else {
+            format!("{base}/{method}?{query}")
+        };
+        HttpRequest {
+            method: "GET".into(),
+            url,
+            headers: build_headers(secret_name, None),
+            body: None,
+            timeout_ms: Some(15_000),
+        }
+    })
+}
+
+fn execute_with_fallback(
+    workspace_host: Option<&str>,
+    build_req: impl Fn(&str) -> HttpRequest,
+) -> Result<Value, SlackApiError> {
+    let primary = api_base(workspace_host);
+    let req = build_req(&primary);
+    match host::fetch(&req) {
+        Ok(resp) => parse_slack_response(resp),
+        Err(Error::Denied(_)) if primary != DEFAULT_API_BASE => {
+            // Fall back to slack.com if the user hasn't approved `net:setting:workspaceHost` yet.
+            let fallback_req = build_req(DEFAULT_API_BASE);
+            let resp = host::fetch(&fallback_req)
+                .map_err(|e| SlackApiError::Transport(format_error(&e)))?;
+            parse_slack_response(resp)
+        }
+        Err(e) => Err(SlackApiError::Transport(format_error(&e))),
+    }
+}
+
+fn parse_slack_response(resp: openidea_plugin::HttpResponse) -> Result<Value, SlackApiError> {
     if resp.status == 429 {
         let retry = resp
             .headers
@@ -138,11 +261,20 @@ pub fn url_encode(input: &str) -> String {
     out
 }
 
-/// Calls `auth.test` to validate the user token and obtain workspace/user identity.
-pub fn auth_test() -> Result<WorkspaceInfo, SlackApiError> {
-    let v = post_json("auth.test", SECRET_USER_TOKEN, &serde_json::json!({}))?;
+/// Calls `auth.test` to validate the token (OAuth or Enterprise Grid xoxc+d) and obtain workspace identity.
+pub fn auth_test(workspace_host: Option<&str>) -> Result<WorkspaceInfo, SlackApiError> {
+    let v = post_json(
+        workspace_host,
+        "auth.test",
+        SECRET_USER_TOKEN,
+        &serde_json::json!({}),
+    )?;
     Ok(WorkspaceInfo {
         team_id: v["team_id"].as_str().unwrap_or_default().to_owned(),
+        enterprise_id: v["enterprise_id"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         team_name: v["team"].as_str().unwrap_or("Slack").to_owned(),
         team_url: v["url"].as_str().unwrap_or("https://slack.com/").to_owned(),
         user_id: v["user_id"].as_str().unwrap_or_default().to_owned(),
@@ -150,19 +282,36 @@ pub fn auth_test() -> Result<WorkspaceInfo, SlackApiError> {
     })
 }
 
-/// Lists public/private channels, 1:1 DMs, and group DMs (`conversations.list`).
+/// Lists the user's joined channels, 1:1 DMs, and group DMs.
+/// On Enterprise Grid, prefers `users.conversations` (scoped by `team_id` when available)
+/// to avoid enumerating tens of thousands of org-wide channels, falling back to `conversations.list`.
 pub fn list_conversations(
+    workspace_host: Option<&str>,
+    team_id: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
 ) -> Result<Vec<Conversation>, SlackApiError> {
-    let v = get_query(
-        "conversations.list",
+    let mut params = vec![
+        ("types", "public_channel,private_channel,im,mpim"),
+        ("exclude_archived", "true"),
+        ("limit", "200"),
+    ];
+    if let Some(tid) = team_id.filter(|t| !t.is_empty()) {
+        params.push(("team_id", tid));
+    }
+    let v = match get_query(
+        workspace_host,
+        "users.conversations",
         SECRET_USER_TOKEN,
-        &[
-            ("types", "public_channel,private_channel,im,mpim"),
-            ("exclude_archived", "true"),
-            ("limit", "200"),
-        ],
-    )?;
+        &params,
+    ) {
+        Ok(v) => v,
+        Err(_) => get_query(
+            workspace_host,
+            "conversations.list",
+            SECRET_USER_TOKEN,
+            &params,
+        )?,
+    };
     let channels = v["channels"].as_array().cloned().unwrap_or_default();
     let mut out = Vec::with_capacity(channels.len());
     for ch in channels {
@@ -243,40 +392,65 @@ pub fn list_conversations(
 }
 
 /// Fetches workspace users (`users.list`) for author display names & DM resolution.
-pub fn list_users() -> Result<BTreeMap<String, UserProfile>, SlackApiError> {
-    let v = get_query("users.list", SECRET_USER_TOKEN, &[("limit", "200")])?;
+pub fn list_users(
+    workspace_host: Option<&str>,
+) -> Result<BTreeMap<String, UserProfile>, SlackApiError> {
+    let v = get_query(
+        workspace_host,
+        "users.list",
+        SECRET_USER_TOKEN,
+        &[("limit", "200")],
+    )?;
     let members = v["members"].as_array().cloned().unwrap_or_default();
     let mut map = BTreeMap::new();
     for m in members {
-        let Some(id) = m["id"].as_str() else { continue };
-        let username = m["name"].as_str().unwrap_or(id).to_owned();
-        let display = m["profile"]["display_name"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .or_else(|| m["profile"]["real_name"].as_str().filter(|s| !s.is_empty()))
-            .or_else(|| m["real_name"].as_str().filter(|s| !s.is_empty()))
-            .unwrap_or(&username)
-            .to_owned();
-        map.insert(
-            id.to_owned(),
-            UserProfile {
-                id: id.to_owned(),
-                username,
-                display_name: display,
-                title: m["profile"]["title"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                online: m["presence"].as_str() == Some("active"),
-                is_bot: m["is_bot"].as_bool().unwrap_or(false),
-            },
-        );
+        if let Some(profile) = parse_user_profile(&m) {
+            map.insert(profile.id.clone(), profile);
+        }
     }
     Ok(map)
 }
 
+/// Fetches a single user's profile (`users.info`) — used lazily on large Enterprise Grid orgs.
+pub fn fetch_user_info(
+    workspace_host: Option<&str>,
+    user_id: &str,
+) -> Result<UserProfile, SlackApiError> {
+    let v = get_query(
+        workspace_host,
+        "users.info",
+        SECRET_USER_TOKEN,
+        &[("user", user_id)],
+    )?;
+    parse_user_profile(&v["user"]).ok_or_else(|| SlackApiError::Api("user_not_found".into()))
+}
+
+fn parse_user_profile(m: &Value) -> Option<UserProfile> {
+    let id = m["id"].as_str().filter(|s| !s.is_empty())?;
+    let username = m["name"].as_str().unwrap_or(id).to_owned();
+    let display = m["profile"]["display_name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .or_else(|| m["profile"]["real_name"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| m["real_name"].as_str().filter(|s| !s.is_empty()))
+        .unwrap_or(&username)
+        .to_owned();
+    Some(UserProfile {
+        id: id.to_owned(),
+        username,
+        display_name: display,
+        title: m["profile"]["title"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        online: m["presence"].as_str() == Some("active"),
+        is_bot: m["is_bot"].as_bool().unwrap_or(false),
+    })
+}
+
 /// Fetches recent messages of a channel or DM (`conversations.history`).
 pub fn fetch_history(
+    workspace_host: Option<&str>,
     channel_id: &str,
     limit: u32,
     oldest: Option<&str>,
@@ -289,7 +463,12 @@ pub fn fetch_history(
     if let Some(o) = oldest {
         params.push(("oldest", o));
     }
-    let v = get_query("conversations.history", SECRET_USER_TOKEN, &params)?;
+    let v = get_query(
+        workspace_host,
+        "conversations.history",
+        SECRET_USER_TOKEN,
+        &params,
+    )?;
     let mut msgs = parse_messages(channel_id, &v["messages"], users, current_user_id, team_url);
     msgs.sort_by(|a, b| a.ts.cmp(&b.ts));
     Ok(msgs)
@@ -297,6 +476,7 @@ pub fn fetch_history(
 
 /// Fetches a thread's parent message and replies (`conversations.replies`).
 pub fn fetch_replies(
+    workspace_host: Option<&str>,
     channel_id: &str,
     thread_ts: &str,
     limit: u32,
@@ -306,6 +486,7 @@ pub fn fetch_replies(
 ) -> Result<Vec<Message>, SlackApiError> {
     let limit_str = limit.clamp(1, 200).to_string();
     let v = get_query(
+        workspace_host,
         "conversations.replies",
         SECRET_USER_TOKEN,
         &[
@@ -320,7 +501,9 @@ pub fn fetch_replies(
 }
 
 /// Posts a message to a channel, DM, or thread (`chat.postMessage`).
+#[allow(clippy::too_many_arguments)]
 pub fn post_message(
+    workspace_host: Option<&str>,
     channel_id: &str,
     text: &str,
     thread_ts: Option<&str>,
@@ -339,7 +522,7 @@ pub fn post_message(
             body["reply_broadcast"] = Value::Bool(true);
         }
     }
-    let v = post_json("chat.postMessage", SECRET_USER_TOKEN, &body)?;
+    let v = post_json(workspace_host, "chat.postMessage", SECRET_USER_TOKEN, &body)?;
     if let Some(msg_val) = v.get("message")
         && msg_val.is_object()
     {
@@ -374,8 +557,13 @@ pub fn post_message(
 }
 
 /// Marks a channel/DM read cursor (`conversations.mark`).
-pub fn mark_read(channel_id: &str, ts: &str) -> Result<(), SlackApiError> {
+pub fn mark_read(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+    ts: &str,
+) -> Result<(), SlackApiError> {
     let _ = post_json(
+        workspace_host,
         "conversations.mark",
         SECRET_USER_TOKEN,
         &serde_json::json!({ "channel": channel_id, "ts": ts }),
@@ -385,6 +573,7 @@ pub fn mark_read(channel_id: &str, ts: &str) -> Result<(), SlackApiError> {
 
 /// Adds or removes an emoji reaction (`reactions.add` / `reactions.remove`).
 pub fn toggle_reaction(
+    workspace_host: Option<&str>,
     channel_id: &str,
     ts: &str,
     name: &str,
@@ -396,6 +585,7 @@ pub fn toggle_reaction(
         "reactions.remove"
     };
     let _ = post_json(
+        workspace_host,
         method,
         SECRET_USER_TOKEN,
         &serde_json::json!({ "channel": channel_id, "timestamp": ts, "name": name }),
@@ -405,6 +595,7 @@ pub fn toggle_reaction(
 
 /// Searches Slack messages (`search.messages`).
 pub fn search_messages(
+    workspace_host: Option<&str>,
     query: &str,
     limit: u32,
     users: &BTreeMap<String, UserProfile>,
@@ -413,6 +604,7 @@ pub fn search_messages(
 ) -> Result<Vec<Message>, SlackApiError> {
     let count = limit.clamp(1, 100).to_string();
     let v = get_query(
+        workspace_host,
         "search.messages",
         SECRET_USER_TOKEN,
         &[("query", query), ("count", count.as_str())],
@@ -436,6 +628,7 @@ pub fn search_messages(
 /// Requests a dynamic Socket Mode `wss://` URL via `apps.connections.open` using `slack_app_token`.
 pub fn open_socket_connection() -> Result<String, SlackApiError> {
     let v = post_json(
+        None,
         "apps.connections.open",
         SECRET_APP_TOKEN,
         &serde_json::json!({}),
@@ -461,7 +654,7 @@ pub fn exchange_oauth_code(
     );
     let req = HttpRequest {
         method: "POST".into(),
-        url: format!("{API_BASE}/oauth.v2.access"),
+        url: format!("{DEFAULT_API_BASE}/oauth.v2.access"),
         headers: vec![(
             "Content-Type".into(),
             "application/x-www-form-urlencoded".into(),
@@ -469,7 +662,8 @@ pub fn exchange_oauth_code(
         body: Some(body.into_bytes()),
         timeout_ms: Some(15_000),
     };
-    let v = execute_slack_request(req)?;
+    let resp = host::fetch(&req).map_err(|e| SlackApiError::Transport(format_error(&e)))?;
+    let v = parse_slack_response(resp)?;
     v["authed_user"]["access_token"]
         .as_str()
         .or_else(|| v["access_token"].as_str())

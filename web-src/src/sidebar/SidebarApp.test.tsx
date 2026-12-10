@@ -106,17 +106,19 @@ afterEach(() => {
 });
 
 describe("SidebarApp", () => {
-  it("renders onboarding actions when unauthenticated and dispatches OAuth, Settings, and Demo", async () => {
+  it("renders onboarding actions when unauthenticated and dispatches Session Sign-In, OAuth, Settings, and Demo", async () => {
     const user = userEvent.setup();
     const { posted } = installBridge();
     render(<SidebarApp initialSnapshot={demoSnapshot({ authenticated: false, demoMode: false, syncMode: "disconnected" })} />);
 
     expect(screen.getByText("Connect Slack to OpenIDEA")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Sign In (Browser / Enterprise Grid Session)" }));
     await user.click(screen.getByRole("button", { name: "Sign In with Slack OAuth" }));
-    await user.click(screen.getByRole("button", { name: "Configure Token in Settings › Secrets" }));
+    await user.click(screen.getByRole("button", { name: "Configure Secrets & Workspace Host" }));
     await user.click(screen.getByRole("button", { name: "Explore Demo Workspace" }));
 
     expect(posted).toContainEqual({ op: "ready" });
+    expect(posted).toContainEqual({ op: "startSessionSignIn" });
     expect(posted).toContainEqual({ op: "startOAuth" });
     expect(posted).toContainEqual({ op: "openSettings" });
     expect(posted).toContainEqual({ op: "loadDemo" });

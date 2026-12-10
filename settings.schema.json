@@ -1,5 +1,11 @@
 {
   "properties": {
+    "workspaceHost": {
+      "type": "string",
+      "title": "Workspace Host (Enterprise Grid, optional)",
+      "description": "Custom or Enterprise Grid Slack host (e.g. microsoft-ai.enterprise.slack.com). Leave blank to use slack.com.",
+      "default": ""
+    },
     "repoChannels": {
       "type": "string",
       "title": "Repository Channels",
