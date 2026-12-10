@@ -155,6 +155,8 @@ impl SlackPlugin {
             ),
             StatusMenuEntry::action("Sync Now", "sync-now"),
             StatusMenuEntry::action("Mark All Read", "mark-all-read"),
+            StatusMenuEntry::Separator,
+            StatusMenuEntry::action("Sign Out of Slack", "sign-out"),
         ];
         if host::set_status_item_menu(STATUS_ITEM_ID, &status, &menu).is_err() {
             host::set_status_item(STATUS_ITEM_ID, &status);
@@ -217,10 +219,13 @@ impl SlackPlugin {
         let ws_host = (!configured_host.is_empty()).then_some(configured_host.as_str());
         let ws = slack_api::auth_test(ws_host)?;
         let is_enterprise = ws.enterprise_id.is_some()
+            || ws.team_id.starts_with('E')
             || host::secret_is_set(SECRET_COOKIE_D)
             || ws.team_url.contains(".enterprise.slack.com");
         let team_id = (!ws.team_id.is_empty()).then_some(ws.team_id.clone());
+        let enterprise_id = ws.enterprise_id.clone();
         self.state.persisted.workspace = Some(ws);
+        self.state.save();
 
         // On Enterprise Grid orgs with 100k+ members, skip `users.list` and lazily resolve DM peers/authors via `users.info`.
         let effective_host = self.workspace_host().map(str::to_owned);
@@ -230,6 +235,7 @@ impl SlackPlugin {
         let mut convs = slack_api::list_conversations(
             effective_host.as_deref(),
             team_id.as_deref(),
+            enterprise_id.as_deref(),
             &self.state.persisted.users,
         )?;
         // Lazily resolve DM peer display names via `users.info` (capped at 20 per sync).

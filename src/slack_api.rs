@@ -287,37 +287,175 @@ pub fn auth_test(workspace_host: Option<&str>) -> Result<WorkspaceInfo, SlackApi
     })
 }
 
-/// Lists the user's joined channels, 1:1 DMs, and group DMs.
-/// On Enterprise Grid, prefers `users.conversations` (scoped by `team_id` when available)
-/// to avoid enumerating tens of thousands of org-wide channels, falling back to `conversations.list`.
+/// Lists workspace IDs (`T...`) accessible to an Enterprise Grid token via `auth.teams.list`.
+pub fn list_accessible_teams(workspace_host: Option<&str>) -> Result<Vec<String>, SlackApiError> {
+    let v = get_query(
+        workspace_host,
+        "auth.teams.list",
+        SECRET_USER_TOKEN,
+        &[("limit", "100")],
+    )?;
+    let teams = v["teams"].as_array().cloned().unwrap_or_default();
+    let mut ids = Vec::new();
+    for t in teams {
+        if let Some(id) = t["id"].as_str()
+            && id.starts_with('T')
+            && !ids.iter().any(|existing| existing == id)
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    Ok(ids)
+}
+
+/// Lists the user's joined channels, 1:1 DMs, and group DMs with full Enterprise Grid support.
+///
+/// On Enterprise Grid org-wide tokens, `auth.test` may return an `E...` enterprise ID in `team_id`
+/// (which Slack rejects with `team_access_not_granted` if passed as `team_id`), or require
+/// enumerating accessible `T...` workspaces via `auth.teams.list` while DMs live at the org scope.
 pub fn list_conversations(
     workspace_host: Option<&str>,
     team_id: Option<&str>,
+    enterprise_id: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
 ) -> Result<Vec<Conversation>, SlackApiError> {
-    let mut params = vec![
-        ("types", "public_channel,private_channel,im,mpim"),
-        ("exclude_archived", "true"),
-        ("limit", "200"),
-    ];
-    if let Some(tid) = team_id.filter(|t| !t.is_empty()) {
-        params.push(("team_id", tid));
+    let mut by_id: BTreeMap<String, Conversation> = BTreeMap::new();
+    let mut last_err: Option<SlackApiError> = None;
+
+    // Only real workspace IDs (`T...`) are valid `team_id` values; never pass `E...` org IDs.
+    let mut team_ids: Vec<String> = Vec::new();
+    if let Some(tid) = team_id.filter(|t| t.starts_with('T')) {
+        team_ids.push(tid.to_owned());
     }
-    let v = match get_query(
+    if (enterprise_id.is_some() || team_id.is_some_and(|t| t.starts_with('E')))
+        && let Ok(discovered) = list_accessible_teams(workspace_host)
+    {
+        for id in discovered {
+            if !team_ids.contains(&id) {
+                team_ids.push(id);
+            }
+        }
+    }
+
+    // 1. Try `users.conversations` without `team_id` first (works on single-workspace AND many org tokens).
+    if let Err(err) = collect_conversations(
         workspace_host,
         "users.conversations",
-        SECRET_USER_TOKEN,
-        &params,
+        "public_channel,private_channel,im,mpim",
+        None,
+        users,
+        &mut by_id,
     ) {
-        Ok(v) => v,
-        Err(_) => get_query(
+        last_err = Some(err);
+    }
+
+    // 2. For Enterprise Grid / multi-workspace tokens, also query each accessible `T...` workspace
+    // (skipping individual restricted teams that return `team_access_not_granted`).
+    for tid in &team_ids {
+        if let Err(err) = collect_conversations(
+            workspace_host,
+            "users.conversations",
+            "public_channel,private_channel,im,mpim",
+            Some(tid.as_str()),
+            users,
+            &mut by_id,
+        ) && last_err.is_none()
+        {
+            last_err = Some(err);
+        }
+    }
+
+    // 3. If no DMs were returned yet on Enterprise Grid, fetch `im,mpim` at the org level (no `team_id`).
+    if !by_id.values().any(|c| c.kind.is_dm()) {
+        let _ = collect_conversations(
+            workspace_host,
+            "users.conversations",
+            "im,mpim",
+            None,
+            users,
+            &mut by_id,
+        );
+    }
+
+    // 4. Fallback to `conversations.list` if `users.conversations` yielded nothing.
+    if by_id.is_empty() {
+        let mut fallback_ok = collect_conversations(
             workspace_host,
             "conversations.list",
-            SECRET_USER_TOKEN,
-            &params,
-        )?,
-    };
-    let channels = v["channels"].as_array().cloned().unwrap_or_default();
+            "public_channel,private_channel,im,mpim",
+            None,
+            users,
+            &mut by_id,
+        )
+        .is_ok();
+        for tid in &team_ids {
+            match collect_conversations(
+                workspace_host,
+                "conversations.list",
+                "public_channel,private_channel,im,mpim",
+                Some(tid.as_str()),
+                users,
+                &mut by_id,
+            ) {
+                Ok(_) => fallback_ok = true,
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if !fallback_ok
+            && by_id.is_empty()
+            && let Some(err) = last_err
+        {
+            return Err(err);
+        }
+    }
+
+    Ok(by_id.into_values().collect())
+}
+
+fn collect_conversations(
+    workspace_host: Option<&str>,
+    method: &str,
+    types: &str,
+    tid: Option<&str>,
+    users: &BTreeMap<String, UserProfile>,
+    by_id: &mut BTreeMap<String, Conversation>,
+) -> Result<usize, SlackApiError> {
+    let mut cursor = String::new();
+    let mut added = 0usize;
+    for _page in 0..3 {
+        let mut params = vec![
+            ("types", types),
+            ("exclude_archived", "true"),
+            ("limit", "200"),
+        ];
+        if let Some(t) = tid {
+            params.push(("team_id", t));
+        }
+        if !cursor.is_empty() {
+            params.push(("cursor", cursor.as_str()));
+        }
+        let v = get_query(workspace_host, method, SECRET_USER_TOKEN, &params)?;
+        let parsed = parse_conversations(&v["channels"], users);
+        for conv in parsed {
+            if !by_id.contains_key(&conv.id) {
+                added += 1;
+            }
+            by_id.insert(conv.id.clone(), conv);
+        }
+        cursor = v["response_metadata"]["next_cursor"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if cursor.is_empty() {
+            break;
+        }
+    }
+    Ok(added)
+}
+
+fn parse_conversations(arr: &Value, users: &BTreeMap<String, UserProfile>) -> Vec<Conversation> {
+    let channels = arr.as_array().cloned().unwrap_or_default();
     let mut out = Vec::with_capacity(channels.len());
     for ch in channels {
         let id = match ch["id"].as_str() {
@@ -393,7 +531,7 @@ pub fn list_conversations(
             member_count,
         });
     }
-    Ok(out)
+    out
 }
 
 /// Fetches workspace users (`users.list`) for author display names & DM resolution.

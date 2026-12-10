@@ -964,8 +964,19 @@ fn scenario_12_enterprise_grid_xoxc_cookie_session_and_lazy_user_info() {
                     "user": "dengliu"
                 })));
             }
+            if req.url.contains("/auth.teams.list") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "teams": [{"id": "T_MSAI", "name": "Microsoft AI"}]
+                })));
+            }
             if req.url.contains("/users.conversations") {
-                assert!(req.url.contains("team_id=T_MSAI"), "{}", req.url);
+                if !req.url.contains("team_id=T_MSAI") {
+                    return Ok(json_ok(serde_json::json!({
+                        "ok": false,
+                        "error": "missing_argument"
+                    })));
+                }
                 return Ok(json_ok(serde_json::json!({
                     "ok": true,
                     "channels": [
@@ -1059,4 +1070,99 @@ fn scenario_12_enterprise_grid_xoxc_cookie_session_and_lazy_user_info() {
     plugin.run_command("sign-out", &inv, None).unwrap();
     assert!(!plugin.state.is_authenticated());
     assert!(plugin.state.persisted.conversations.is_empty());
+}
+
+#[test]
+fn scenario_13_enterprise_grid_org_token_uses_auth_teams_list_and_handles_team_access_not_granted()
+{
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxe.xoxp-grid-org-token");
+    host.on_fetch(|req| {
+        // Must NEVER pass an `E...` Enterprise ID as `team_id`.
+        assert!(
+            !req.url.contains("team_id=E_ORG"),
+            "must not pass enterprise ID as team_id: {}",
+            req.url
+        );
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "E_ORG",
+                "enterprise_id": "E_ORG",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_DENG",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/auth.teams.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "teams": [
+                    {"id": "T_RESTRICTED", "name": "Restricted Sub-Workspace"},
+                    {"id": "T_MAIN", "name": "MAI Engineering"}
+                ]
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            if req.url.contains("team_id=T_RESTRICTED") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "team_access_not_granted"
+                })));
+            }
+            if req.url.contains("team_id=T_MAIN") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "channels": [
+                        {"id": "C_MAI", "name": "mai-platform", "is_channel": true, "unread_count_display": 3}
+                    ]
+                })));
+            }
+            if req.url.contains("types=im%2Cmpim") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "channels": [
+                        {"id": "D_ORG_DM", "is_im": true, "user": "U_MATE", "unread_count_display": 1}
+                    ]
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": false,
+                "error": "missing_argument"
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_MATE", "name": "alex", "profile": {"display_name": "Alex"}}
+            })));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+
+    assert_eq!(plugin.state.last_error, None);
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .conversations
+            .get("C_MAI")
+            .unwrap()
+            .name,
+        "#mai-platform"
+    );
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .conversations
+            .get("D_ORG_DM")
+            .unwrap()
+            .name,
+        "@Alex"
+    );
 }
