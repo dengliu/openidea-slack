@@ -17,9 +17,7 @@ Code-centric Slack inside OpenIDEA — designed with the same **sidebar + keyed 
 
 ## Requirements
 
-Requires OpenIDEA with plugin API `1.23` (`[[contributes.webTabs]]`, see [l0ng-ai/openidea#9450](https://github.com/l0ng-ai/openidea/pull/9450)).
-
-> Note: `Cargo.toml` currently tracks the `feat/plugin-web-tabs` branch of `dengliu/openidea` until PR #9450 merges into `l0ng-ai/openidea` `main`.
+Requires OpenIDEA with plugin API `1.23` (`[[contributes.webTabs]]`, merged in [l0ng-ai/openidea#9450](https://github.com/l0ng-ai/openidea/pull/9450)).
 
 ## Setup & Testing Locally
 
