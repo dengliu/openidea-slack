@@ -17,7 +17,9 @@ use crate::model::{ConversationKey, ConversationKind, DraftEntry, Message, OAuth
 use crate::pkce::PkceChallenge;
 use crate::protocol::{SidebarCommand, SidebarOutbound, TabCommand, TabOutbound};
 use crate::redaction::scan_and_redact;
-use crate::slack_api::{SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_USER_TOKEN, SlackApiError};
+use crate::slack_api::{
+    SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_REFRESH_TOKEN, SECRET_USER_TOKEN, SlackApiError,
+};
 use crate::state::SlackState;
 use openidea_plugin::host::{WebSocket, WebSocketRequest};
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
@@ -909,6 +911,7 @@ impl SlackPlugin {
     fn sign_out(&mut self) {
         self.disconnect_socket_mode();
         let _ = host::secret_delete(SECRET_USER_TOKEN);
+        let _ = host::secret_delete(SECRET_REFRESH_TOKEN);
         let _ = host::secret_delete(SECRET_COOKIE_D);
         self.state.persisted.demo_mode = false;
         self.state.persisted.workspace = None;
@@ -971,24 +974,15 @@ impl SlackPlugin {
             self.state.settings.oauth_redirect_proxy_url.clone()
         };
 
-        let authorize_host = self
-            .state
-            .persisted
-            .preferred_workspace_host
-            .as_deref()
-            .filter(|h| !h.is_empty())
-            .or_else(|| {
-                let h = self.state.settings.workspace_host.trim();
-                (!h.is_empty()).then_some(h)
-            })
-            .unwrap_or("slack.com");
-
+        // Slack's OAuth authorization endpoint is always `https://slack.com/...` — Enterprise Grid
+        // subdomains (`*.enterprise.slack.com/oauth/...`) render the generic web login page and
+        // drop OAuth query parameters instead of redirecting back to `redirect_uri`.
         let flow = self.state.settings.oauth_flow;
         let auth_url = match flow {
             OAuthFlow::Pkce => {
                 let scopes = "channels:read channels:history groups:read groups:history im:read im:history mpim:read mpim:history chat:write reactions:read reactions:write search:read.public search:read.private search:read.im search:read.mpim users:read";
                 format!(
-                    "https://{authorize_host}/oauth/v2_user/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+                    "https://slack.com/oauth/v2_user/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
                     slack_api::url_encode(&client_id),
                     slack_api::url_encode(&redirect_uri),
                     slack_api::url_encode(scopes),
@@ -999,7 +993,7 @@ impl SlackPlugin {
             OAuthFlow::Classic => {
                 let scopes = "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write,reactions:read,reactions:write,users:read,search:read";
                 format!(
-                    "https://{authorize_host}/oauth/v2/authorize?client_id={}&user_scope={}&redirect_uri={}&state={}",
+                    "https://slack.com/oauth/v2/authorize?client_id={}&user_scope={}&redirect_uri={}&state={}",
                     slack_api::url_encode(&client_id),
                     slack_api::url_encode(scopes),
                     slack_api::url_encode(&redirect_uri),
@@ -1068,7 +1062,12 @@ impl SlackPlugin {
         })?;
 
         let _ = host::secret_delete(SECRET_COOKIE_D);
-        host::secret_set(SECRET_USER_TOKEN, &token)?;
+        host::secret_set(SECRET_USER_TOKEN, &token.access_token)?;
+        if let Some(refresh) = &token.refresh_token {
+            let _ = host::secret_set(SECRET_REFRESH_TOKEN, refresh);
+        } else {
+            let _ = host::secret_delete(SECRET_REFRESH_TOKEN);
+        }
         self.state.persisted.demo_mode = false;
         self.state.persisted.conversations.clear();
         self.state.persisted.threads.clear();

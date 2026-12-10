@@ -24,6 +24,7 @@ fn slack_host() -> MockHost {
         "agents",
     ]);
     host.declare_secret("slack_user_token");
+    host.declare_secret("slack_refresh_token");
     host.declare_secret("slack_app_token");
     host.declare_secret("slack_oauth_client_secret");
     host
@@ -767,7 +768,7 @@ fn scenario_9_oauth_pkce_fixed_port_loopback_validates_state_and_stores_secret()
 
     let auth_url = &host.opened_urls()[0];
     assert!(
-        auth_url.starts_with("https://acme.enterprise.slack.com/oauth/v2_user/authorize?"),
+        auth_url.starts_with("https://slack.com/oauth/v2_user/authorize?"),
         "{auth_url}"
     );
     assert!(auth_url.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"));

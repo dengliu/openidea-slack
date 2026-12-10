@@ -58,6 +58,11 @@ name = "slack_oauth_client_secret"
 label = "Slack OAuth Client Secret (optional)"
 description = "Optional client secret for BYO Slack App OAuth code exchange."
 
+[[contributes.secrets]]
+name = "slack_refresh_token"
+label = "Slack OAuth Refresh Token (auto-managed)"
+description = "Automatically stored refresh token for rotating Slack user OAuth tokens."
+
 [[contributes.views]]
 id = "slack"
 title = "Slack"

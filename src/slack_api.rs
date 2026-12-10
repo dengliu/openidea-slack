@@ -11,6 +11,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const SECRET_USER_TOKEN: &str = "slack_user_token";
+pub const SECRET_REFRESH_TOKEN: &str = "slack_refresh_token";
 pub const SECRET_COOKIE_D: &str = "slack_cookie_d";
 pub const SECRET_APP_TOKEN: &str = "slack_app_token";
 pub const SECRET_OAUTH_CLIENT_SECRET: &str = "slack_oauth_client_secret";
@@ -61,10 +62,14 @@ pub fn normalize_cookie_d(raw: &str) -> String {
 }
 
 fn api_base(workspace_host: Option<&str>) -> String {
-    match workspace_host.and_then(normalize_workspace_host) {
-        Some(host) => format!("https://{host}/api"),
-        None => DEFAULT_API_BASE.to_owned(),
+    // Only browser-session `xoxc-` + `d` cookie auth needs the Enterprise Grid subdomain;
+    // standard OAuth tokens (`xoxp-` / `xoxe.xoxp-` / `xoxb-`) always work on `https://slack.com/api`.
+    if host::secret_is_set(SECRET_COOKIE_D)
+        && let Some(h) = workspace_host.and_then(normalize_workspace_host)
+    {
+        return format!("https://{h}/api");
     }
+    DEFAULT_API_BASE.to_owned()
 }
 
 /// Parsed error returned by Slack Web API, preserving `Retry-After` seconds on HTTP 429.
@@ -640,6 +645,13 @@ pub fn open_socket_connection() -> Result<String, SlackApiError> {
         .ok_or_else(|| SlackApiError::Api("missing_wss_url".into()))
 }
 
+/// Result of an OAuth v2 / PKCE code or refresh-token exchange.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthTokenResult {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
+}
+
 /// Exchanges a PKCE (`S256`) OAuth v2 user authorization code via `oauth.v2.user.access`
 /// (public client — no `client_secret` required).
 pub fn exchange_oauth_pkce_code(
@@ -647,7 +659,7 @@ pub fn exchange_oauth_pkce_code(
     code: &str,
     redirect_uri: &str,
     code_verifier: &str,
-) -> Result<String, SlackApiError> {
+) -> Result<OAuthTokenResult, SlackApiError> {
     let body = encode_form(&[
         ("grant_type", "authorization_code"),
         ("client_id", client_id),
@@ -674,7 +686,7 @@ pub fn exchange_oauth_code(
     client_id: &str,
     code: &str,
     redirect_uri: &str,
-) -> Result<String, SlackApiError> {
+) -> Result<OAuthTokenResult, SlackApiError> {
     let body = format!(
         "client_id={}&client_secret={{{{secret:{SECRET_OAUTH_CLIENT_SECRET}}}}}&code={}&redirect_uri={}",
         url_encode(client_id),
@@ -699,7 +711,7 @@ pub fn exchange_oauth_code(
 /// `{"ok": true, "authed_user": {"access_token": ...}}` format.
 fn parse_oauth_token_response(
     resp: openidea_plugin::HttpResponse,
-) -> Result<String, SlackApiError> {
+) -> Result<OAuthTokenResult, SlackApiError> {
     if resp.status >= 400 {
         if let Ok(json) = serde_json::from_slice::<Value>(&resp.body)
             && let Some(err) = json["error"].as_str()
@@ -719,12 +731,21 @@ fn parse_oauth_token_response(
         let desc = json["error_description"].as_str().unwrap_or(err);
         return Err(SlackApiError::Api(desc.to_owned()));
     }
-    json["authed_user"]["access_token"]
+    let access_token = json["authed_user"]["access_token"]
         .as_str()
         .or_else(|| json["access_token"].as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned)
-        .ok_or_else(|| SlackApiError::Api("missing_access_token".into()))
+        .ok_or_else(|| SlackApiError::Api("missing_access_token".into()))?;
+    let refresh_token = json["authed_user"]["refresh_token"]
+        .as_str()
+        .or_else(|| json["refresh_token"].as_str())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned);
+    Ok(OAuthTokenResult {
+        access_token,
+        refresh_token,
+    })
 }
 
 pub fn parse_messages(
