@@ -723,7 +723,7 @@ pub fn fetch_avatar_data_url(url: &str) -> Result<String, SlackApiError> {
     ))
 }
 
-fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+pub(crate) fn sniff_image_mime(bytes: &[u8]) -> &'static str {
     if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
         "image/png"
     } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
@@ -737,7 +737,7 @@ fn sniff_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn base64_standard_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_standard_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -821,6 +821,7 @@ pub fn post_message(
     text: &str,
     thread_ts: Option<&str>,
     reply_broadcast: bool,
+    unfurl_links: bool,
     users: &BTreeMap<String, UserProfile>,
     current_user_id: &str,
     team_url: &str,
@@ -828,6 +829,8 @@ pub fn post_message(
     let mut body = serde_json::json!({
         "channel": channel_id,
         "text": text,
+        "unfurl_links": unfurl_links,
+        "unfurl_media": unfurl_links,
     });
     if let Some(ts) = thread_ts {
         body["thread_ts"] = Value::String(ts.to_owned());
@@ -852,6 +855,15 @@ pub fn post_message(
         .get(current_user_id)
         .map(|u| u.display_name.clone())
         .unwrap_or_else(|| "You".into());
+    let attachments = if unfurl_links {
+        crate::link_preview::extract_urls(text)
+            .into_iter()
+            .filter_map(|u| crate::link_preview::synthesize_link_preview(&u))
+            .take(3)
+            .collect()
+    } else {
+        Vec::new()
+    };
     Ok(Message {
         permalink: build_permalink(team_url, channel_id, &ts, thread_ts),
         ts,
@@ -861,6 +873,7 @@ pub fn post_message(
         author_name,
         code_anchors: extract_code_anchors(text),
         diff_blocks: extract_diff_blocks(text),
+        attachments,
         text: text.to_owned(),
         reply_count: 0,
         latest_reply_ts: None,
@@ -1130,6 +1143,14 @@ pub fn parse_one_message(
     let permalink = build_permalink(team_url, channel_id, &ts, thread_ts.as_deref());
     let code_anchors = extract_code_anchors(&text);
     let diff_blocks = extract_diff_blocks(&text);
+    let mut attachments = crate::link_preview::parse_slack_attachments(m);
+    if attachments.is_empty() {
+        for url in crate::link_preview::extract_urls(&text).into_iter().take(2) {
+            if let Some(synth) = crate::link_preview::synthesize_link_preview(&url) {
+                attachments.push(synth);
+            }
+        }
+    }
     Message {
         ts,
         channel_id: channel_id.to_owned(),
@@ -1144,6 +1165,7 @@ pub fn parse_one_message(
         mentions_me,
         code_anchors,
         diff_blocks,
+        attachments,
         permalink,
     }
 }

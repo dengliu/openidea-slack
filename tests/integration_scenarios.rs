@@ -15,6 +15,14 @@ fn slack_host() -> MockHost {
         "net:api.slack.com",
         "net:*.slack-edge.com",
         "net:secure.gravatar.com",
+        "net:files.slack.com",
+        "net:slack-imgs.com",
+        "net:*.slack-imgs.com",
+        "net:github.com",
+        "net:opengraph.githubassets.com",
+        "net:avatars.githubusercontent.com",
+        "net:github.githubassets.com",
+        "net:i.ytimg.com",
         "fs.read:/mock/slack/IndexedDB",
         "fs.read:~/Library/Application Support/Slack/IndexedDB",
         "net:wss-primary.slack.com",
@@ -1683,5 +1691,223 @@ fn scenario_16_channel_mention_candidates_via_conversations_members() {
             .unwrap()
             .username,
         "pzhang"
+    );
+}
+
+#[test]
+fn scenario_17_link_unfurl_thumbnails_and_live_composer_preview() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-unfurl-token");
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ];
+    let png_clone = png_bytes.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_LINKS", "name": "links", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {
+                        "ts": "1765600000.000100",
+                        "user": "U_ME",
+                        "text": "Check <https://example.com/blog|Our Post>",
+                        "attachments": [{
+                            "service_name": "Example",
+                            "title": "Our Post",
+                            "title_link": "https://example.com/blog",
+                            "text": "Summary of the post",
+                            "color": "3574f0",
+                            "thumb_url": "https://slack-imgs.com/?url=thumb"
+                        }],
+                        "files": [{
+                            "id": "F1",
+                            "title": "arch.png",
+                            "pretty_type": "PNG",
+                            "mimetype": "image/png",
+                            "permalink": "https://microsoft-ai.enterprise.slack.com/files/F1",
+                            "thumb_480": "https://files.slack.com/files-tmb/T1-F1/arch_480.png"
+                        }]
+                    }
+                ]
+            })));
+        }
+        if req.url == "https://slack-imgs.com/?url=thumb" {
+            // Must NOT leak Slack Authorization header to slack-imgs.com
+            assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: png_clone.clone(),
+            });
+        }
+        if req.url == "https://files.slack.com/files-tmb/T1-F1/arch_480.png" {
+            // Private Slack files MUST send expanded Bearer secret on egress
+            assert!(
+                req.headers
+                    .iter()
+                    .any(|(k, v)| k.eq_ignore_ascii_case("authorization")
+                        && v == "Bearer xoxp-unfurl-token")
+            );
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: png_clone.clone(),
+            });
+        }
+        if req.url == "https://github.com/l0ng-ai/openidea/pull/9450" {
+            assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html".into())],
+                body: br#"<html><head>
+                    <meta property="og:title" content="feat: keyed web tabs (#9450)"/>
+                    <meta property="og:description" content="Adds contributes.webTabs"/>
+                    <meta property="og:image" content="https://opengraph.githubassets.com/1/l0ng-ai/openidea/pull/9450"/>
+                </head></html>"#
+                    .to_vec(),
+            });
+        }
+        if req.url == "https://opengraph.githubassets.com/1/l0ng-ai/openidea/pull/9450" {
+            assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: png_clone.clone(),
+            });
+        }
+        if req.url.contains("/chat.postMessage") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            assert_eq!(body["unfurl_links"], Value::Bool(true));
+            assert_eq!(body["unfurl_media"], Value::Bool(true));
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "ts": "1765600001.000100",
+                "message": {
+                    "ts": "1765600001.000100",
+                    "user": "U_ME",
+                    "text": body["text"]
+                }
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_LINKS"))
+        .unwrap();
+
+    // 1. Synced Slack attachment + private file thumbnail both hydrated as `data:image/png;base64,...`
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_LINKS", false));
+    assert_eq!(snap.messages[0].attachments.len(), 2);
+    assert!(
+        snap.messages[0].attachments[0]
+            .thumb_data_url
+            .as_deref()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+    );
+    assert!(
+        snap.messages[0].attachments[1]
+            .image_data_url
+            .as_deref()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+    );
+
+    // 2. Live composer `fetchLinkPreview` returns OpenGraph title + hydrated image thumbnail
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_LINKS",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://github.com/l0ng-ai/openidea/pull/9450"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let tab_msgs = host.tab_messages();
+    let preview_msg = tab_msgs
+        .iter()
+        .filter(|(tid, key, _)| tid == "channel" && key == "ch:C_LINKS")
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(raw).ok())
+        .find(|v| v["type"] == "linkPreview")
+        .expect("should emit live linkPreview outbound message");
+    assert_eq!(
+        preview_msg["preview"]["title"],
+        "feat: keyed web tabs (#9450)"
+    );
+    assert!(
+        preview_msg["preview"]["imageDataUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+    );
+
+    // 3. Sending a link sets `unfurl_links: true`, hydrates thumbnail immediately, and schedules delayed refresh.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_LINKS",
+                serde_json::json!({
+                    "op": "sendMessage",
+                    "text": "PTAL <https://github.com/l0ng-ai/openidea/pull/9450|PR #9450>",
+                    "replyBroadcast": false,
+                    "unfurlLinks": true
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let updated = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_LINKS", false));
+    let sent_msg = updated
+        .messages
+        .iter()
+        .find(|m| m.ts == "1765600001.000100")
+        .unwrap();
+    assert_eq!(sent_msg.attachments.len(), 1);
+    assert!(
+        sent_msg.attachments[0]
+            .image_data_url
+            .as_deref()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,"))
     );
 }

@@ -2,6 +2,7 @@
 //! Agents-inspired right-hand sidebar managing channels, active threads and 1:1/group DMs,
 //! with each conversation opening as a keyed, splittable editor tab (`[[contributes.webTabs]]`, API 1.23).
 pub mod code_links;
+pub mod link_preview;
 pub mod mcp;
 pub mod model;
 pub mod pkce;
@@ -35,6 +36,7 @@ const SIDEBAR_VIEW_ID: &str = "slack";
 const STATUS_ITEM_ID: &str = "slack-status";
 const TIMER_ACTIVE_POLL: &str = "slack-poll-active";
 const TIMER_BG_POLL: &str = "slack-poll-bg";
+const TIMER_UNFURL_REFRESH: &str = "slack-unfurl-refresh";
 
 #[derive(Default)]
 pub struct SlackPlugin {
@@ -577,13 +579,38 @@ impl SlackPlugin {
             }
             uids_to_hydrate.push(peer_uid);
         }
-        task.report(75, Some(100), Some("Caching profile photos"));
+        task.report(75, Some(100), Some("Caching profile photos & thumbnails"));
         self.hydrate_avatars(&uids_to_hydrate, 16);
+        self.hydrate_message_thumbnails(&msgs, 12);
         let changed = self.state.merge_messages(key, msgs);
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
         self.state.save();
         Ok(changed)
+    }
+
+    /// Downloads missing link-preview thumbnails & icons into `plugin_dir/thumbs.json`
+    /// so sandboxed webviews render rich link cards without violating CSP.
+    pub fn hydrate_message_thumbnails(&mut self, msgs: &[Message], max_fetches: usize) {
+        let mut urls: Vec<String> = Vec::new();
+        for msg in msgs.iter().rev() {
+            for att in &msg.attachments {
+                for u in [&att.image_url, &att.thumb_url, &att.service_icon_url]
+                    .into_iter()
+                    .flatten()
+                {
+                    if !self.state.thumb_cache.contains_key(u) && !urls.iter().any(|e| e == u) {
+                        urls.push(u.clone());
+                    }
+                }
+            }
+        }
+        for url in urls.into_iter().take(max_fetches) {
+            if let Ok(data_url) = link_preview::fetch_thumbnail_data_url(&url) {
+                self.state.insert_thumb_data_url(url, data_url);
+            }
+        }
+        self.state.save_thumb_cache();
     }
 
     /// Tier 1 adaptive polling scheduler (`events.schedule`):
@@ -731,13 +758,13 @@ impl SlackPlugin {
         let kind = ev["type"].as_str().unwrap_or("");
         match kind {
             "message" => {
-                // Skip message_deleted / message_changed tombstones without text.
-                if ev["subtype"]
-                    .as_str()
-                    .is_some_and(|s| s != "thread_broadcast")
-                {
-                    return false;
-                }
+                let subtype = ev["subtype"].as_str();
+                // Handle Slack's async link unfurl updates (`message_changed` carries new `attachments`).
+                let (msg_val, is_update) = match subtype {
+                    None | Some("thread_broadcast") => (ev, false),
+                    Some("message_changed") if ev["message"].is_object() => (&ev["message"], true),
+                    _ => return false,
+                };
                 let Some(channel_id) = ev["channel"].as_str() else {
                     return false;
                 };
@@ -757,7 +784,7 @@ impl SlackPlugin {
                     .unwrap_or_default();
                 let msg = slack_api::parse_one_message(
                     channel_id,
-                    ev,
+                    msg_val,
                     &self.state.persisted.users,
                     &current_uid,
                     &team_url,
@@ -773,7 +800,12 @@ impl SlackPlugin {
                 } else {
                     ConversationKey::channel(channel_id, channel_id.starts_with('G'))
                 };
-                self.state.record_incoming_message(&key, msg);
+                self.hydrate_message_thumbnails(std::slice::from_ref(&msg), 4);
+                if is_update {
+                    self.state.merge_messages(&key, vec![msg]);
+                } else {
+                    self.state.record_incoming_message(&key, msg);
+                }
                 self.update_open_tab_badge(&key);
                 if self.state.open_tabs.contains(&key.as_key_string()) {
                     self.push_tab_snapshot(&key);
@@ -826,6 +858,7 @@ impl SlackPlugin {
         key: &ConversationKey,
         text: &str,
         reply_broadcast: bool,
+        unfurl_links: bool,
     ) -> Result<(), Error> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -846,8 +879,9 @@ impl SlackPlugin {
             .as_ref()
             .map(|w| w.team_url.clone())
             .unwrap_or_default();
+        let urls = link_preview::extract_urls(trimmed);
 
-        let posted = if self.state.persisted.demo_mode {
+        let mut posted = if self.state.persisted.demo_mode {
             self.state.next_demo_seq += 1;
             let ts = format!("1765393{:03}.000100", self.state.next_demo_seq);
             let author_name = self
@@ -857,6 +891,14 @@ impl SlackPlugin {
                 .get(&current_uid)
                 .map(|u| u.display_name.clone())
                 .unwrap_or_else(|| "You".into());
+            let attachments = if unfurl_links {
+                urls.iter()
+                    .filter_map(|u| link_preview::synthesize_link_preview(u))
+                    .take(3)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Message {
                 ts: ts.clone(),
                 channel_id: key.channel_id.clone(),
@@ -865,6 +907,7 @@ impl SlackPlugin {
                 author_name,
                 code_anchors: extract_code_anchors(trimmed),
                 diff_blocks: extract_diff_blocks(trimmed),
+                attachments,
                 text: trimmed.to_owned(),
                 reply_count: 0,
                 latest_reply_ts: None,
@@ -884,6 +927,7 @@ impl SlackPlugin {
                 trimmed,
                 key.thread_ts.as_deref(),
                 reply_broadcast,
+                unfurl_links,
                 &self.state.persisted.users,
                 &current_uid,
                 &team_url,
@@ -894,6 +938,22 @@ impl SlackPlugin {
                 Error::Failed(msg)
             })?
         };
+
+        // Enrich posted message with OpenGraph metadata & cached thumbnail immediately when permitted.
+        if unfurl_links && !urls.is_empty() && !self.state.persisted.demo_mode {
+            if posted.attachments.is_empty() {
+                for url in urls.iter().take(2) {
+                    if let Some(preview) = link_preview::fetch_link_preview_metadata(url) {
+                        posted.attachments.push(preview);
+                    }
+                }
+            }
+            self.hydrate_message_thumbnails(std::slice::from_ref(&posted), 4);
+            // Slack's server unfurls arbitrary external URLs asynchronously (~1-3s after post);
+            // schedule a quick follow-up sync to pull in Slack's full unfurled card & thumbnail.
+            self.state.pending_unfurl_key = Some(key_str.clone());
+            let _ = host::schedule(TIMER_UNFURL_REFRESH, 2_500);
+        }
 
         self.state.merge_messages(key, vec![posted.clone()]);
         // Also mirror broadcast replies into the parent channel timeline.
@@ -1638,8 +1698,9 @@ impl SlackPlugin {
             TabCommand::SendMessage {
                 text,
                 reply_broadcast,
+                unfurl_links,
             } => {
-                if let Err(err) = self.send_message(key, &text, reply_broadcast) {
+                if let Err(err) = self.send_message(key, &text, reply_broadcast, unfurl_links) {
                     let _ = host::post_tab_message(
                         key.tab_id(),
                         &key_str,
@@ -1743,6 +1804,31 @@ impl SlackPlugin {
             TabCommand::LoadMentions => {
                 self.load_channel_mentions(key);
                 self.push_tab_snapshot(key);
+            }
+            TabCommand::FetchLinkPreview { url } => {
+                if let Some(mut preview) = link_preview::fetch_link_preview_metadata(&url) {
+                    for media_url in [
+                        preview.image_url.clone(),
+                        preview.thumb_url.clone(),
+                        preview.service_icon_url.clone(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        if !self.state.thumb_cache.contains_key(&media_url)
+                            && let Ok(data_url) = link_preview::fetch_thumbnail_data_url(&media_url)
+                        {
+                            self.state.insert_thumb_data_url(media_url, data_url);
+                        }
+                    }
+                    self.state.save_thumb_cache();
+                    self.state.hydrate_preview_from_cache(&mut preview);
+                    if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
+                        preview: Box::new(preview),
+                    }) {
+                        let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                    }
+                }
             }
             TabCommand::TogglePin => {
                 if !self.state.persisted.pinned_keys.remove(&key_str) {
@@ -1947,6 +2033,13 @@ impl Plugin for SlackPlugin {
                             }
                         }
                         self.schedule_polls();
+                    } else if id == TIMER_UNFURL_REFRESH {
+                        if let Some(key_str) = self.state.pending_unfurl_key.take()
+                            && let Some(key) = ConversationKey::parse(&key_str)
+                            && self.sync_conversation(&key, 20).is_ok()
+                        {
+                            self.push_tab_snapshot(&key);
+                        }
                     } else if id == TIMER_BG_POLL {
                         if let Err(err) = self.sync_workspace() {
                             self.handle_api_error(err);

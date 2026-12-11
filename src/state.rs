@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const STORAGE_STATE_KEY: &str = "slack.state.v1";
 const AVATAR_CACHE_FILENAME: &str = "avatars.json";
+const THUMB_CACHE_FILENAME: &str = "thumbs.json";
 const MAX_CACHED_AVATARS: usize = 300;
+const MAX_CACHED_THUMBS: usize = 80;
 const MAX_CACHED_MESSAGES_PER_KEY: usize = 120;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -51,8 +53,13 @@ pub struct SlackState {
     /// User avatar `data:image/...;base64,...` cache persisted to `plugin_dir/avatars.json`.
     pub avatar_cache: BTreeMap<String, String>,
     pub avatar_cache_dirty: bool,
+    /// Link/file thumbnail `data:image/...;base64,...` cache persisted to `plugin_dir/thumbs.json`.
+    pub thumb_cache: BTreeMap<String, String>,
+    pub thumb_cache_dirty: bool,
     /// Cached channel member user IDs (`channel_id -> [user_id, ...]`) for `@` mention autocomplete.
     pub channel_members: BTreeMap<String, Vec<String>>,
+    /// Tab key waiting for a delayed unfurl refresh after sending a message with a link.
+    pub pending_unfurl_key: Option<String>,
     pub settings: PluginSettings,
     pub sync_mode: SyncMode,
     pub open_tabs: BTreeSet<String>,
@@ -78,6 +85,7 @@ impl SlackState {
             self.persisted = parsed;
         }
         self.load_avatar_cache();
+        self.load_thumb_cache();
         if self.persisted.demo_mode {
             self.sync_mode = SyncMode::Demo;
         } else if host::secret_is_set(crate::slack_api::SECRET_USER_TOKEN) {
@@ -123,6 +131,64 @@ impl SlackState {
         if self.avatar_cache.get(&uid) != Some(&data_url) {
             self.avatar_cache.insert(uid, data_url);
             self.avatar_cache_dirty = true;
+        }
+    }
+
+    pub fn load_thumb_cache(&mut self) {
+        if let Ok(dir) = host::fs::plugin_dir() {
+            let path = format!("{}/{THUMB_CACHE_FILENAME}", dir.trim_end_matches('/'));
+            if let Ok(raw) = host::fs::read_file(&path)
+                && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+            {
+                self.thumb_cache = map;
+            }
+        }
+    }
+
+    pub fn save_thumb_cache(&mut self) {
+        if !self.thumb_cache_dirty {
+            return;
+        }
+        while self.thumb_cache.len() > MAX_CACHED_THUMBS {
+            if let Some(first_key) = self.thumb_cache.keys().next().cloned() {
+                self.thumb_cache.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        if let Ok(dir) = host::fs::plugin_dir() {
+            let path = format!("{}/{THUMB_CACHE_FILENAME}", dir.trim_end_matches('/'));
+            if let Ok(raw) = serde_json::to_string(&self.thumb_cache)
+                && host::fs::write_file(&path, &raw).is_ok()
+            {
+                self.thumb_cache_dirty = false;
+            }
+        }
+    }
+
+    pub fn insert_thumb_data_url(&mut self, url: impl Into<String>, data_url: String) {
+        let u = url.into();
+        if self.thumb_cache.get(&u) != Some(&data_url) {
+            self.thumb_cache.insert(u, data_url);
+            self.thumb_cache_dirty = true;
+        }
+    }
+
+    pub fn hydrate_preview_from_cache(&self, att: &mut crate::model::LinkPreview) {
+        if let Some(u) = &att.service_icon_url
+            && let Some(d) = self.thumb_cache.get(u)
+        {
+            att.service_icon_data_url = Some(d.clone());
+        }
+        if let Some(u) = &att.thumb_url
+            && let Some(d) = self.thumb_cache.get(u)
+        {
+            att.thumb_data_url = Some(d.clone());
+        }
+        if let Some(u) = &att.image_url
+            && let Some(d) = self.thumb_cache.get(u)
+        {
+            att.image_data_url = Some(d.clone());
         }
     }
 
@@ -967,12 +1033,17 @@ impl SlackState {
             }
         };
 
-        let messages = self
+        let mut messages = self
             .persisted
             .messages
             .get(&key_str)
             .cloned()
             .unwrap_or_default();
+        for msg in &mut messages {
+            for att in &mut msg.attachments {
+                self.hydrate_preview_from_cache(att);
+            }
+        }
 
         let users = self
             .persisted
@@ -1201,6 +1272,10 @@ impl SlackState {
                 author_name: author.into(),
                 code_anchors: extract_code_anchors(text),
                 diff_blocks: extract_diff_blocks(text),
+                attachments: crate::link_preview::extract_urls(text)
+                    .into_iter()
+                    .filter_map(|u| crate::link_preview::synthesize_link_preview(&u))
+                    .collect(),
                 text: text.into(),
                 reply_count: replies,
                 latest_reply_ts: if replies > 0 {

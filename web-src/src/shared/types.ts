@@ -65,6 +65,23 @@ export interface DiffBlock {
   right: string;
 }
 
+export interface LinkPreview {
+  url: string;
+  title?: string | null;
+  text?: string | null;
+  siteName?: string | null;
+  authorName?: string | null;
+  color?: string | null;
+  footer?: string | null;
+  serviceIconUrl?: string | null;
+  serviceIconDataUrl?: string | null;
+  thumbUrl?: string | null;
+  thumbDataUrl?: string | null;
+  imageUrl?: string | null;
+  imageDataUrl?: string | null;
+  isFile?: boolean;
+}
+
 export interface Message {
   ts: string;
   channelId: string;
@@ -79,6 +96,7 @@ export interface Message {
   mentionsMe: boolean;
   codeAnchors: CodeAnchor[];
   diffBlocks: DiffBlock[];
+  attachments?: LinkPreview[];
   permalink?: string | null;
 }
 

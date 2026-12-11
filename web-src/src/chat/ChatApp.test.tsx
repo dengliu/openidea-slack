@@ -168,6 +168,7 @@ describe("ChatApp", () => {
       op: "sendMessage",
       text: "Proposed fix ready in PR #42.\n`OrderService.java:142`",
       replyBroadcast: true,
+      unfurlLinks: true,
     });
     expect(composer.textContent?.trim()).toBe("");
   });
@@ -343,6 +344,7 @@ describe("ChatApp", () => {
       op: "sendMessage",
       text: "<@U_FARAZ>",
       replyBroadcast: false,
+      unfurlLinks: true,
     });
   });
 
@@ -463,5 +465,75 @@ describe("ChatApp", () => {
 
     await user.click(screen.getByRole("link", { name: "Design Doc" }));
     expect(posted).toContainEqual({ op: "openInSlack", url: "https://example.com/doc" });
+  });
+
+  it("renders message link unfurl thumbnails and live composer thumbnail preview with dismiss", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          draft: { text: "See <https://github.com/l0ng-ai/openidea/pull/9450|PR #9450>", fromAgent: false, replyBroadcast: false },
+          messages: [
+            {
+              ts: "1765398888.000100",
+              channelId: "C_ALERTS",
+              threadTs: null,
+              userId: "U_MAYA",
+              authorName: "Maya Chen",
+              text: "Shared <https://youtu.be/dQw4w9WgXcQ>",
+              replyCount: 0,
+              reactions: [],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+              attachments: [
+                {
+                  url: "https://youtu.be/dQw4w9WgXcQ",
+                  title: "Release Demo",
+                  text: "Walkthrough of Slack tabs",
+                  siteName: "YouTube",
+                  color: "#ff0000",
+                  thumbDataUrl: "data:image/png;base64,YT_THUMB",
+                },
+              ],
+            },
+          ],
+        })}
+      />,
+    );
+
+    // Message unfurl card renders thumbnail image and clickable title
+    expect(screen.getByAltText("Release Demo")).toHaveAttribute("src", "data:image/png;base64,YT_THUMB");
+    await user.click(screen.getByRole("link", { name: "Release Demo" }));
+    expect(posted).toContainEqual({ op: "openInSlack", url: "https://youtu.be/dQw4w9WgXcQ" });
+
+    // Host pushes live composer link preview card with image thumbnail
+    emit({
+      type: "linkPreview",
+      preview: {
+        url: "https://github.com/l0ng-ai/openidea/pull/9450",
+        title: "feat: keyed web tabs (#9450)",
+        siteName: "GitHub",
+        color: "#24292f",
+        imageDataUrl: "data:image/png;base64,GH_OG",
+      },
+    });
+    expect(screen.getByAltText("feat: keyed web tabs (#9450)")).toHaveAttribute(
+      "src",
+      "data:image/png;base64,GH_OG",
+    );
+
+    // Dismissing composer preview suppresses unfurlLinks on send
+    await user.click(screen.getByRole("button", { name: "Remove link preview" }));
+    expect(screen.queryByAltText("feat: keyed web tabs (#9450)")).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(posted).toContainEqual({
+      op: "sendMessage",
+      text: "See <https://github.com/l0ng-ai/openidea/pull/9450|PR #9450>",
+      replyBroadcast: false,
+      unfurlLinks: false,
+    });
   });
 });

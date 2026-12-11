@@ -258,6 +258,39 @@ pub struct DiffBlock {
     pub right: String,
 }
 
+/// Rich link unfurl card or image file preview attached to a Slack message (or live composer draft).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkPreview {
+    pub url: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub site_name: Option<String>,
+    #[serde(default)]
+    pub author_name: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub footer: Option<String>,
+    #[serde(default)]
+    pub service_icon_url: Option<String>,
+    #[serde(default)]
+    pub service_icon_data_url: Option<String>,
+    #[serde(default)]
+    pub thumb_url: Option<String>,
+    #[serde(default)]
+    pub thumb_data_url: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
+    #[serde(default)]
+    pub image_data_url: Option<String>,
+    #[serde(default)]
+    pub is_file: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -275,6 +308,8 @@ pub struct Message {
     pub mentions_me: bool,
     pub code_anchors: Vec<CodeAnchor>,
     pub diff_blocks: Vec<DiffBlock>,
+    #[serde(default)]
+    pub attachments: Vec<LinkPreview>,
     pub permalink: Option<String>,
 }
 

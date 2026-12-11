@@ -41,9 +41,17 @@ import {
   slackTextToEditorDoc,
   type EditorInlineTrigger,
 } from "../shared/slackRichCodec";
-import type { Message, TabSnapshot, UserView } from "../shared/types";
+import type { LinkPreview, Message, TabSnapshot, UserView } from "../shared/types";
 import { EmojiPicker } from "./EmojiPicker";
+import { LinkPreviewCard } from "./LinkPreviewCard";
 import { buildMentionOptions, MentionPopover, type MentionOption } from "./MentionPopover";
+
+function extractFirstHttpsUrl(text: string): string | null {
+  const m = /https:\/\/[^\s<>|"'`)\]]+/.exec(text);
+  if (!m) return null;
+  const clean = m[0].replace(/[.,;:!?]+$/, "");
+  return clean.length > 10 ? clean : null;
+}
 
 function send(op: Record<string, unknown>) {
   window.openidea?.postMessage(JSON.stringify(op));
@@ -134,6 +142,8 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [linkText, setLinkText] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
   const [reactionPickerTs, setReactionPickerTs] = useState<string | null>(null);
+  const [composerPreview, setComposerPreview] = useState<LinkPreview | null>(null);
+  const [dismissedPreviewUrls, setDismissedPreviewUrls] = useState<Set<string>>(() => new Set());
 
   // Inline `@` mention and `:emoji` autocomplete triggers
   const [mentionTrigger, setMentionTrigger] = useState<EditorInlineTrigger | null>(null);
@@ -142,6 +152,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [emojiActiveIdx, setEmojiActiveIdx] = useState(0);
 
   const requestedMentionsForRef = useRef<string | null>(null);
+  const requestedPreviewUrlRef = useRef<string | null>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const lastSyncedDraftRef = useRef<string>(initialSnapshot?.draft.text ?? "");
@@ -384,6 +395,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
           type?: string;
           snapshot?: TabSnapshot;
           snippet?: string;
+          preview?: LinkPreview;
           message?: string;
         };
         if (msg.type === "state" && msg.snapshot) {
@@ -416,6 +428,8 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
             }
             ed.commands.focus("end");
           }
+        } else if (msg.type === "linkPreview" && msg.preview) {
+          setComposerPreview(msg.preview);
         } else if (msg.type === "error" && typeof msg.message === "string") {
           setErrorBanner(msg.message);
         }
@@ -484,6 +498,22 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     requestedMentionsForRef.current = snapshot.channelId;
     send({ op: "loadMentions" });
   }, [mentionTrigger, snapshot]);
+
+  // Auto-fetch live thumbnail preview when the composer draft contains an `https://` URL.
+  const activeDraftUrl = useMemo(() => extractFirstHttpsUrl(draft), [draft]);
+  useEffect(() => {
+    if (!activeDraftUrl || dismissedPreviewUrls.has(activeDraftUrl)) {
+      setComposerPreview(null);
+      requestedPreviewUrlRef.current = null;
+      return;
+    }
+    if (requestedPreviewUrlRef.current === activeDraftUrl) return;
+    const timer = window.setTimeout(() => {
+      requestedPreviewUrlRef.current = activeDraftUrl;
+      send({ op: "fetchLinkPreview", url: activeDraftUrl });
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [activeDraftUrl, dismissedPreviewUrls]);
 
   const filteredMessages = useMemo(() => {
     const msgs = snapshot?.messages ?? [];
@@ -592,10 +622,20 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     if (!editor) return;
     const wireText = serializeEditorToSlack(editor.getJSON(), mentionPoolRef.current);
     if (!wireText.trim()) return;
-    send({ op: "sendMessage", text: wireText, replyBroadcast: replyBroadcastRef.current });
+    const urlInMsg = extractFirstHttpsUrl(wireText);
+    const unfurlLinks = !urlInMsg || !dismissedPreviewUrls.has(urlInMsg);
+    send({
+      op: "sendMessage",
+      text: wireText,
+      replyBroadcast: replyBroadcastRef.current,
+      unfurlLinks,
+    });
     editor.commands.clearContent(false);
     setDraft("");
     lastSyncedDraftRef.current = "";
+    setComposerPreview(null);
+    requestedPreviewUrlRef.current = null;
+    setDismissedPreviewUrls(new Set());
     setMentionTrigger(null);
     setEmojiTrigger(null);
     setReplyBroadcast(false);
@@ -1123,6 +1163,24 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               <EditorContent editor={editor} />
             </div>
 
+            {composerPreview && activeDraftUrl === composerPreview.url && (
+              <div className="composer-preview-wrap">
+                <LinkPreviewCard
+                  preview={composerPreview}
+                  compact
+                  onOpenUrl={(url) => send({ op: "openInSlack", url })}
+                  onDismiss={() => {
+                    setDismissedPreviewUrls((prev) => {
+                      const next = new Set(prev);
+                      next.add(composerPreview.url);
+                      return next;
+                    });
+                    setComposerPreview(null);
+                  }}
+                />
+              </div>
+            )}
+
             {isThread && (
               <div className="composer-broadcast-row">
                 <label className="broadcast-toggle">
@@ -1263,6 +1321,18 @@ function MessageRow({
         </div>
 
         <SlackMarkdown text={msg.text} users={users} onOpenUrl={onOpenUrl} />
+
+        {msg.attachments && msg.attachments.length > 0 && (
+          <div className="unfurl-list">
+            {msg.attachments.map((att, idx) => (
+              <LinkPreviewCard
+                key={`${att.url || att.title || "att"}:${idx}`}
+                preview={att}
+                onOpenUrl={onOpenUrl}
+              />
+            ))}
+          </div>
+        )}
 
         {(msg.codeAnchors.length > 0 || msg.diffBlocks.length > 0) && (
           <div className="anchor-row">
