@@ -130,6 +130,9 @@ pub enum TabCommand {
         ts: String,
         url: String,
     },
+    SetChatFontSize {
+        font_size: Option<u8>,
+    },
     TogglePin,
     ToggleMute,
     MarkRead,

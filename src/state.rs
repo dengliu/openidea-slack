@@ -46,6 +46,9 @@ pub struct PersistedState {
     /// Third-party hosts the user previously allowed for link preview / thumbnail fetches.
     #[serde(default)]
     pub approved_preview_hosts: BTreeSet<String>,
+    /// User-configured chat text font size in px (`10..=24`), shared across all Slack chat tabs.
+    #[serde(default)]
+    pub chat_font_size: Option<u8>,
     /// Cached messages keyed by `ConversationKey::as_key_string()` (`ch:...`, `th:...`, `dm:...`).
     pub messages: BTreeMap<String, Vec<Message>>,
 }
@@ -1188,6 +1191,7 @@ impl SlackState {
             users,
             user_profiles,
             mention_candidates,
+            chat_font_size: self.persisted.chat_font_size,
             last_error: self.last_error.clone(),
         }
     }

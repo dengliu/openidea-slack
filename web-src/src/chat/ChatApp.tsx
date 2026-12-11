@@ -1,6 +1,6 @@
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Avatar } from "../shared/Avatar";
 import { formatReactionEmoji, resolveSlackEmoji, searchEmojis, type EmojiEntry } from "../shared/emoji";
 import { formatSlackTimestamp } from "../shared/format";
@@ -55,6 +55,14 @@ function extractFirstHttpsUrl(text: string): string | null {
 
 function send(op: Record<string, unknown>) {
   window.openidea?.postMessage(JSON.stringify(op));
+}
+
+const DEFAULT_CHAT_FONT_SIZE = 13;
+const MIN_CHAT_FONT_SIZE = 10;
+const MAX_CHAT_FONT_SIZE = 24;
+
+function clampFontSize(px: number): number {
+  return Math.max(MIN_CHAT_FONT_SIZE, Math.min(MAX_CHAT_FONT_SIZE, Math.round(px)));
 }
 
 interface ActiveFormats {
@@ -131,6 +139,11 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const [chatFontSize, setChatFontSize] = useState<number>(() =>
+    clampFontSize(initialSnapshot?.chatFontSize ?? DEFAULT_CHAT_FONT_SIZE),
+  );
+  const [fontZoomBadgeVisible, setFontZoomBadgeVisible] = useState(false);
+  const fontZoomTimerRef = useRef<number | null>(null);
 
   // Slack WYSIWYG composer UI state
   const [formattingOpen, setFormattingOpen] = useState(true);
@@ -400,6 +413,9 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
+          if (msg.snapshot.chatFontSize !== undefined) {
+            setChatFontSize(clampFontSize(msg.snapshot.chatFontSize ?? DEFAULT_CHAT_FONT_SIZE));
+          }
           // Hydrate WYSIWYG composer when a new remote/agent draft arrives or differs from last synced draft.
           if (msg.snapshot.draft.text !== lastSyncedDraftRef.current) {
             lastSyncedDraftRef.current = msg.snapshot.draft.text;
@@ -470,22 +486,91 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     return () => window.removeEventListener("mousedown", onDown);
   }, [headingMenuOpen, attachMenuOpen, emojiPickerOpen, linkPopoverOpen, reactionPickerTs]);
 
-  // Cmd/Ctrl+F opens in-tab message filter (matching Agents' SessionEditor FindBar).
+  const stepChatFontSize = useCallback((delta: -1 | 0 | 1) => {
+    setChatFontSize((prev) => {
+      const next = delta === 0 ? DEFAULT_CHAT_FONT_SIZE : clampFontSize(prev + delta);
+      send({
+        op: "setChatFontSize",
+        fontSize: next === DEFAULT_CHAT_FONT_SIZE ? null : next,
+      });
+      return next;
+    });
+    setFontZoomBadgeVisible(true);
+    if (fontZoomTimerRef.current !== null) {
+      window.clearTimeout(fontZoomTimerRef.current);
+    }
+    fontZoomTimerRef.current = window.setTimeout(() => {
+      setFontZoomBadgeVisible(false);
+      fontZoomTimerRef.current = null;
+    }, 1800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (fontZoomTimerRef.current !== null) {
+        window.clearTimeout(fontZoomTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Cmd/Ctrl+F opens in-tab message filter; Cmd/Ctrl + =/-/0 scales chat text font size only
+  // (preventing frame-bridge.js from scaling icons and profile avatars via root.style.zoom).
   useEffect(() => {
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        setFindOpen(true);
-        setTimeout(() => findInputRef.current?.focus(), 0);
+      if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+        const lower = e.key.toLowerCase();
+        if (lower === "f") {
+          e.preventDefault();
+          setFindOpen(true);
+          setTimeout(() => findInputRef.current?.focus(), 0);
+          return;
+        }
+        if (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd") {
+          e.preventDefault();
+          e.stopPropagation();
+          stepChatFontSize(1);
+          return;
+        }
+        if (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+          e.preventDefault();
+          e.stopPropagation();
+          stepChatFontSize(-1);
+          return;
+        }
+        if (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+          e.preventDefault();
+          e.stopPropagation();
+          stepChatFontSize(0);
+          return;
+        }
       } else if (e.key === "Escape" && findOpen) {
         e.preventDefault();
         setFindOpen(false);
         setFindQuery("");
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [findOpen]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [findOpen, stepChatFontSize]);
+
+  // Also intercept host-initiated View -> Zoom (`fontZoomDelta`) so icons/avatars never zoom.
+  useEffect(() => {
+    const onHostMessage = (e: MessageEvent) => {
+      const m = e.data as { tag?: string; fontZoomDelta?: number } | null;
+      if (!m || m.tag !== "openidea-view") return;
+      if (m.fontZoomDelta === -1 || m.fontZoomDelta === 0 || m.fontZoomDelta === 1) {
+        const clearZoom = () => {
+          document.documentElement.style.zoom = "";
+          document.documentElement.style.removeProperty("zoom");
+        };
+        clearZoom();
+        queueMicrotask(clearZoom);
+        stepChatFontSize(m.fontZoomDelta);
+      }
+    };
+    window.addEventListener("message", onHostMessage);
+    return () => window.removeEventListener("message", onHostMessage);
+  }, [stepChatFontSize]);
 
   useEffect(() => {
     streamEndRef.current?.scrollIntoView?.({ block: "end" });
@@ -690,7 +775,24 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const isComposerEmpty = draft.trim().length === 0 && (editor?.isEmpty ?? true);
 
   return (
-    <div className="chat-root">
+    <div
+      className="chat-root"
+      style={{ "--chat-font-size": `${chatFontSize}px` } as CSSProperties}
+    >
+      {fontZoomBadgeVisible && (
+        <div className="font-zoom-pill" role="status" aria-live="polite">
+          <span>{chatFontSize}px</span>
+          {chatFontSize !== DEFAULT_CHAT_FONT_SIZE && (
+            <button
+              type="button"
+              className="font-zoom-reset"
+              onClick={() => stepChatFontSize(0)}
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      )}
       <header className="chat-header">
         <div className="chat-header-meta">
           <div className="chat-header-title">

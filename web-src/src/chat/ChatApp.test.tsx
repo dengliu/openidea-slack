@@ -536,4 +536,43 @@ describe("ChatApp", () => {
       unfurlLinks: false,
     });
   });
+
+  it("supports Cmd/Ctrl +=/- and 0 to scale chat font size only (never zooming root/icons/avatars)", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    const { container } = render(<ChatApp initialSnapshot={channelSnapshot()} />);
+    const root = container.querySelector(".chat-root") as HTMLElement;
+
+    expect(root.style.getPropertyValue("--chat-font-size")).toBe("13px");
+
+    // Cmd+= increases font size by 1px and persists via setChatFontSize
+    fireEvent.keyDown(window, { key: "=", code: "Equal", metaKey: true });
+    expect(root.style.getPropertyValue("--chat-font-size")).toBe("14px");
+    expect(posted).toContainEqual({ op: "setChatFontSize", fontSize: 14 });
+    expect(screen.getByRole("status")).toHaveTextContent("14px");
+    expect(document.documentElement.style.zoom || "").toBe("");
+
+    // Cmd+= again -> 15px
+    fireEvent.keyDown(window, { key: "+", code: "Equal", metaKey: true, shiftKey: true });
+    expect(root.style.getPropertyValue("--chat-font-size")).toBe("15px");
+
+    // Cmd+- decreases back to 14px
+    fireEvent.keyDown(window, { key: "-", code: "Minus", metaKey: true });
+    expect(root.style.getPropertyValue("--chat-font-size")).toBe("14px");
+    expect(posted).toContainEqual({ op: "setChatFontSize", fontSize: 14 });
+
+    // Host View->Zoom fontZoomDelta clears root.style.zoom (so icons/avatars never zoom) and steps text size
+    document.documentElement.style.zoom = "1.08";
+    fireEvent(
+      window,
+      new MessageEvent("message", { data: { tag: "openidea-view", fontZoomDelta: 1 } }),
+    );
+    expect(document.documentElement.style.zoom).toBe("");
+    expect(root.style.getPropertyValue("--chat-font-size")).toBe("15px");
+
+    // Reset button (or Cmd+0) returns to default 13px and persists null
+    await user.click(screen.getByRole("button", { name: "Reset" }));
+    expect(root.style.getPropertyValue("--chat-font-size")).toBe("13px");
+    expect(posted).toContainEqual({ op: "setChatFontSize", fontSize: null });
+  });
 });

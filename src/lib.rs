@@ -1957,6 +1957,16 @@ impl SlackPlugin {
                     self.push_tab_snapshot(key);
                 }
             }
+            TabCommand::SetChatFontSize { font_size } => {
+                self.state.persisted.chat_font_size = font_size.map(|px| px.clamp(10, 24));
+                self.state.save();
+                let open_keys: Vec<String> = self.state.open_tabs.iter().cloned().collect();
+                for open_key in open_keys {
+                    if let Some(parsed) = ConversationKey::parse(&open_key) {
+                        self.push_tab_snapshot(&parsed);
+                    }
+                }
+            }
             TabCommand::TogglePin => {
                 if !self.state.persisted.pinned_keys.remove(&key_str) {
                     self.state.persisted.pinned_keys.insert(key_str);

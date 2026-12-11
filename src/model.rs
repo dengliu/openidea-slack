@@ -561,6 +561,8 @@ pub struct TabSnapshot {
     pub user_profiles: BTreeMap<String, UserView>,
     #[serde(default)]
     pub mention_candidates: Vec<UserView>,
+    #[serde(default)]
+    pub chat_font_size: Option<u8>,
     pub last_error: Option<String>,
 }
 

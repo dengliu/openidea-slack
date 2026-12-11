@@ -2046,3 +2046,49 @@ fn scenario_18_masked_hyperlink_og_thumbnail_survives_history_sync_and_timer_eve
             .is_some_and(|s| s.starts_with("data:image/jpeg;base64,"))
     );
 }
+
+#[test]
+fn scenario_19_chat_font_size_clamps_syncs_across_tabs_and_persists() {
+    let host = slack_host();
+    let mut plugin = demo_plugin(&host);
+    let inv = host.invocation();
+
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_ALERTS"))
+        .unwrap();
+    plugin
+        .run_command("open-conversation", &inv, Some("dm:D_ALEX"))
+        .unwrap();
+
+    // Out-of-range size clamps cleanly to 24px and broadcasts to every open tab.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message("ch:C_ALERTS", r#"{"op":"setChatFontSize","fontSize":30}"#),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(plugin.state.persisted.chat_font_size, Some(24));
+    assert_eq!(
+        plugin
+            .state
+            .tab_snapshot(&ConversationKey::dm("D_ALEX", false))
+            .chat_font_size,
+        Some(24)
+    );
+
+    // Persists across restart.
+    let mut reloaded = SlackPlugin::default();
+    reloaded.state.ensure_loaded();
+    assert_eq!(reloaded.state.persisted.chat_font_size, Some(24));
+
+    // Resetting to null restores default.
+    reloaded
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message("dm:D_ALEX", r#"{"op":"setChatFontSize","fontSize":null}"#),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(reloaded.state.persisted.chat_font_size, None);
+}

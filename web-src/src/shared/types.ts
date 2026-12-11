@@ -190,6 +190,7 @@ export interface TabSnapshot {
   users: Record<string, string>;
   userProfiles?: Record<string, UserView>;
   mentionCandidates?: UserView[];
+  chatFontSize?: number | null;
   lastError?: string | null;
 }
 
