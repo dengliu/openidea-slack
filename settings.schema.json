@@ -26,9 +26,9 @@
     },
     "enableSocketMode": {
       "type": "boolean",
-      "title": "Enable Tier 2 Socket Mode (WebSocket)",
-      "description": "Connect to Slack Socket Mode automatically when an App-Level token (xapp-) is configured.",
-      "default": false
+      "title": "Prefer Tier 2 Socket Mode (Realtime WebSocket)",
+      "description": "Automatically connect to Slack Socket Mode (real-time push, zero polling) whenever an App-Level Token (xapp-) is configured; falls back seamlessly to Tier 1 polling when unset.",
+      "default": true
     },
     "badgeMode": {
       "type": "string",

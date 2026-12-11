@@ -49,6 +49,7 @@ const TIMER_ACTIVE_POLL: &str = "slack-poll-active";
 const TIMER_BG_POLL: &str = "slack-poll-bg";
 const TIMER_UNFURL_REFRESH: &str = "slack-unfurl-refresh";
 const TIMER_GITHUB_DEVICE_POLL: &str = "slack-github-device-poll";
+const TIMER_SOCKET_RECONNECT: &str = "slack-socket-reconnect";
 
 #[derive(Default)]
 pub struct SlackPlugin {
@@ -990,8 +991,40 @@ impl SlackPlugin {
         }
     }
 
-    /// Tier 2 Socket Mode (`apps.connections.open` + host-owned `WebSocket::connect`).
-    pub fn connect_socket_mode(&mut self, ctx: &Invocation) -> Result<(), Error> {
+    fn should_auto_connect_socket(&self) -> bool {
+        self.state.settings.enable_socket_mode
+            && !self.state.persisted.demo_mode
+            && self.state.is_authenticated()
+            && !self.state.auth_expired
+            && !self.state.socket_manually_disconnected
+            && host::secret_is_set(SECRET_APP_TOKEN)
+    }
+
+    fn schedule_socket_reconnect(&mut self) {
+        if !self.should_auto_connect_socket() {
+            host::cancel_schedule(TIMER_SOCKET_RECONNECT);
+            return;
+        }
+        let exp = self.state.socket_reconnect_attempts.min(4);
+        let delay_ms = (3_000u32.saturating_mul(1u32 << exp)).min(60_000);
+        self.state.socket_reconnect_attempts =
+            self.state.socket_reconnect_attempts.saturating_add(1);
+        let _ = host::schedule(TIMER_SOCKET_RECONNECT, delay_ms);
+    }
+
+    fn maybe_auto_connect_socket_mode(&mut self, preferred: Option<openidea_plugin::Project>) {
+        if self.socket.is_some() || !self.should_auto_connect_socket() {
+            return;
+        }
+        if self.connect_socket_mode_with_project(preferred).is_err() {
+            self.schedule_socket_reconnect();
+        }
+    }
+
+    fn connect_socket_mode_with_project(
+        &mut self,
+        preferred: Option<openidea_plugin::Project>,
+    ) -> Result<(), Error> {
         self.state.ensure_loaded();
         if !host::secret_is_set(SECRET_APP_TOKEN) {
             return Err(Error::Invalid(
@@ -999,8 +1032,14 @@ impl SlackPlugin {
                     .into(),
             ));
         }
-        let project = ctx
-            .project()
+        if self.socket.is_some() {
+            self.state.sync_mode = SyncMode::SocketMode;
+            self.schedule_polls();
+            self.push_sidebar_snapshot();
+            self.refresh_chrome();
+            return Ok(());
+        }
+        let project = preferred
             .or_else(|| host::projects().ok().and_then(|mut ps| ps.drain(..).next()))
             .ok_or_else(|| {
                 Error::Invalid("Open a project window before connecting Socket Mode.".into())
@@ -1017,6 +1056,9 @@ impl SlackPlugin {
             },
         )?;
         self.socket = Some(ws);
+        self.state.socket_manually_disconnected = false;
+        self.state.socket_reconnect_attempts = 0;
+        host::cancel_schedule(TIMER_SOCKET_RECONNECT);
         self.state.sync_mode = SyncMode::SocketMode;
         self.state.last_error = None;
         self.schedule_polls();
@@ -1025,9 +1067,25 @@ impl SlackPlugin {
         Ok(())
     }
 
+    /// Tier 2 Socket Mode (`apps.connections.open` + host-owned `WebSocket::connect`).
+    pub fn connect_socket_mode(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        self.state.socket_manually_disconnected = false;
+        host::cancel_schedule(TIMER_SOCKET_RECONNECT);
+        self.connect_socket_mode_with_project(ctx.project())
+    }
+
     pub fn disconnect_socket_mode(&mut self) {
+        self.disconnect_socket_mode_inner(true);
+    }
+
+    fn disconnect_socket_mode_inner(&mut self, manual: bool) {
         if let Some(ws) = self.socket.take() {
             let _ = ws.close();
+        }
+        if manual {
+            self.state.socket_manually_disconnected = true;
+            self.state.socket_reconnect_attempts = 0;
+            host::cancel_schedule(TIMER_SOCKET_RECONNECT);
         }
         self.state.sync_mode = if self.state.persisted.demo_mode {
             SyncMode::Demo
@@ -1039,6 +1097,9 @@ impl SlackPlugin {
         self.schedule_polls();
         self.push_sidebar_snapshot();
         self.refresh_chrome();
+        if !manual {
+            self.schedule_socket_reconnect();
+        }
     }
 
     /// Drains inbound Socket Mode envelopes, sends mandatory ACKs, and routes live events.
@@ -1066,7 +1127,7 @@ impl SlackPlugin {
         let mut any_change = false;
         for env in envelopes {
             if env["type"].as_str() == Some("disconnect") {
-                self.disconnect_socket_mode();
+                self.disconnect_socket_mode_inner(false);
                 return;
             }
             if env["type"].as_str() == Some("events_api") {
@@ -1077,7 +1138,7 @@ impl SlackPlugin {
             }
         }
         if batch.closed {
-            self.disconnect_socket_mode();
+            self.disconnect_socket_mode_inner(false);
             return;
         }
         if any_change {
@@ -1633,9 +1694,12 @@ impl SlackPlugin {
                 return Err(Error::Failed(msg));
             }
         }
+        self.state.socket_manually_disconnected = false;
+        self.state.socket_reconnect_attempts = 0;
         self.push_all_open_tab_snapshots();
         self.push_sidebar_snapshot();
         self.refresh_chrome();
+        self.maybe_auto_connect_socket_mode(None);
         self.schedule_polls();
         Ok(())
     }
@@ -1827,9 +1891,12 @@ impl SlackPlugin {
             );
         }
         let _ = host::reveal_view(SIDEBAR_VIEW_ID);
+        self.state.socket_manually_disconnected = false;
+        self.state.socket_reconnect_attempts = 0;
         self.push_all_open_tab_snapshots();
         self.push_sidebar_snapshot();
         self.refresh_chrome();
+        self.maybe_auto_connect_socket_mode(None);
         self.schedule_polls();
         Ok(())
     }
@@ -1908,6 +1975,7 @@ impl SlackPlugin {
     ) -> Result<(), Error> {
         match cmd {
             SidebarCommand::Ready => {
+                self.maybe_auto_connect_socket_mode(ctx.project());
                 self.push_sidebar_snapshot();
                 self.refresh_chrome();
                 self.schedule_polls();
@@ -3077,6 +3145,8 @@ impl SlackPlugin {
             self.schedule_polls();
         } else if id == TIMER_GITHUB_DEVICE_POLL {
             self.poll_pending_github_auth();
+        } else if id == TIMER_SOCKET_RECONNECT {
+            self.maybe_auto_connect_socket_mode(None);
         } else if id == TIMER_UNFURL_REFRESH {
             if let Some(key_str) = self.state.pending_unfurl_key.take()
                 && let Some(key) = ConversationKey::parse(&key_str)
@@ -3111,6 +3181,7 @@ impl Plugin for SlackPlugin {
             } else if self.state.persisted.sections.is_empty() {
                 let _ = self.sync_slack_sections(false);
             }
+            self.maybe_auto_connect_socket_mode(None);
         }
         self.refresh_chrome();
         self.schedule_polls();

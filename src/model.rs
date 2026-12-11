@@ -526,7 +526,7 @@ impl Default for PluginSettings {
             repo_channels: Vec::new(),
             active_poll_interval_sec: 60,
             background_poll_interval_sec: 300,
-            enable_socket_mode: false,
+            enable_socket_mode: true,
             badge_mode: BadgeMode::Mentions,
             redact_secrets_on_share: true,
             agent_provider: "claude".into(),

@@ -94,6 +94,8 @@ pub struct SlackState {
     pub last_presence_sync_sec: i64,
     pub last_sections_sync_sec: i64,
     pub active_poll_cursor: usize,
+    pub socket_manually_disconnected: bool,
+    pub socket_reconnect_attempts: u32,
     pub signing_in: bool,
     pub loaded: bool,
     pub next_demo_seq: u64,

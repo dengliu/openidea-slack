@@ -506,6 +506,14 @@ fn scenario_5_tier2_socket_mode_websocket_acks_envelopes_and_updates_tab_badges(
     plugin.activate(&Context::default()).unwrap();
     let inv = host.invocation();
 
+    // Auto-connects Tier 2 Socket Mode on activation whenever `slack_app_token` is set -> cancels Tier 1 polling!
+    assert_eq!(
+        plugin.state.sync_mode,
+        openidea_plugin_dengliu_slack::model::SyncMode::SocketMode
+    );
+    assert!(!host.timers().contains_key("slack-poll-active"));
+    assert!(!host.timers().contains_key("slack-poll-bg"));
+
     // Open #alerts tab, then hide it (simulate user switched back to a Java file).
     plugin
         .run_command("open-conversation", &inv, Some("ch:C1"))
@@ -518,8 +526,9 @@ fn scenario_5_tier2_socket_mode_websocket_acks_envelopes_and_updates_tab_badges(
         )
         .unwrap();
 
-    // Connect Tier 2 Socket Mode -> cancels Tier 1 polling timers!
+    // Calling connect-socket while already connected is idempotent (no duplicate WebSocket opened).
     plugin.run_command("connect-socket", &inv, None).unwrap();
+    assert_eq!(host.websockets().len(), 1);
     assert_eq!(
         plugin.state.sync_mode,
         openidea_plugin_dengliu_slack::model::SyncMode::SocketMode
@@ -583,6 +592,49 @@ fn scenario_5_tier2_socket_mode_websocket_acks_envelopes_and_updates_tab_badges(
         .cloned()
         .unwrap();
     assert_eq!(tab_after.badge, Some(TabBadge::None));
+
+    // 4. Slack periodic `disconnect` frame falls back to polling AND schedules auto-reconnect (3s),
+    // which seamlessly opens a new WebSocket and pauses polling again!
+    host.push_websocket_message(
+        ws_id,
+        br#"{"type":"disconnect","reason":"refresh_requested"}"#,
+    )
+    .unwrap();
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "websocket-ready".into(),
+            data: "{}".into(),
+        }],
+        &inv,
+    );
+    assert_eq!(
+        plugin.state.sync_mode,
+        openidea_plugin_dengliu_slack::model::SyncMode::Polling
+    );
+    assert_eq!(host.timers().get("slack-socket-reconnect"), Some(&3_000));
+
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "timer".into(),
+            data: r#""slack-socket-reconnect""#.into(),
+        }],
+        &inv,
+    );
+    assert_eq!(
+        plugin.state.sync_mode,
+        openidea_plugin_dengliu_slack::model::SyncMode::SocketMode
+    );
+    assert_eq!(host.websockets().len(), 2);
+    assert!(!host.timers().contains_key("slack-poll-active"));
+    assert!(!host.timers().contains_key("slack-socket-reconnect"));
+
+    // 5. Manual disconnect respects user choice (cancels auto-reconnect and stays in Polling).
+    plugin.run_command("disconnect-socket", &inv, None).unwrap();
+    assert_eq!(
+        plugin.state.sync_mode,
+        openidea_plugin_dengliu_slack::model::SyncMode::Polling
+    );
+    assert!(!host.timers().contains_key("slack-socket-reconnect"));
     assert!(host.view_badges().is_empty());
 }
 
