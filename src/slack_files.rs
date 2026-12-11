@@ -500,7 +500,7 @@ pub fn extract_canvas_user_ids(html: &str) -> Vec<String> {
     let mut i = 0usize;
     while i < len {
         let preceded_by_marker = (bytes[i] == b'@' && i + 10 <= len && bytes[i + 1] == b'U')
-            || (html[i..].starts_with("/team/U") && i + 15 <= len);
+            || (bytes[i..].starts_with(b"/team/U") && i + 15 <= len);
         if preceded_by_marker {
             let start = if bytes[i] == b'@' { i + 1 } else { i + 6 };
             let mut j = start + 1;
@@ -712,7 +712,7 @@ pub fn format_tab_title(raw: &str) -> String {
                 j += 1;
             }
             // Handle optional Slack skin-tone modifier (`:thumbsup::skin-tone-3:`)
-            if j + 1 < len && bytes[j] == b':' && decoded[j..].starts_with("::skin-tone-") {
+            if j + 1 < len && bytes[j] == b':' && bytes[j..].starts_with(b"::skin-tone-") {
                 let mut k = j + "::skin-tone-".len();
                 while k < len && bytes[k].is_ascii_digit() {
                     k += 1;
@@ -1149,7 +1149,7 @@ fn extract_html_attr(tag_body: &str, attr_name: &str) -> Option<String> {
                 return (!val.is_empty()).then(|| decode_html_entities(&val));
             }
         }
-        search_from = pos + 1;
+        search_from = pos + needle.len();
     }
     None
 }
@@ -1281,11 +1281,23 @@ mod tests {
 
     #[test]
     fn extracts_canvas_user_ids_from_mentions() {
-        let html =
-            "<p>Owner: @U09E199MT9R @U0B5Z9KFHR6 and <a href=\"/team/U01234567AB\">Alex</a></p>";
+        // Include multi-byte UTF-8 chars (em-dash, smart quotes, emoji, CJK) to prevent char-boundary panics.
+        let html = "<p>Guide — “Support” 🚀 中文 Owner: @U09E199MT9R @U0B5Z9KFHR6 and <a href=\"/team/U01234567AB\">Alex</a></p>";
         assert_eq!(
             extract_canvas_user_ids(html),
             vec!["U09E199MT9R", "U0B5Z9KFHR6", "U01234567AB"]
+        );
+        assert_eq!(
+            extract_canvas_file_ids("Docs — “linked” 🚀 F09DZULDCDV", "F0000000001"),
+            vec!["F09DZULDCDV"]
+        );
+        assert_eq!(
+            extract_custom_emoji_names("Hub — “emoji” 🚀 :slack: :linear:"),
+            vec!["slack", "linear"]
+        );
+        assert_eq!(
+            format_tab_title(":slack: Support — “Hub” 🚀 &amp; :robot_face:"),
+            "Support — “Hub” 🚀 & 🤖"
         );
     }
 }
