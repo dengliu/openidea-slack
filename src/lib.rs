@@ -469,8 +469,7 @@ impl SlackPlugin {
                     .is_none_or(|u| !u.profile_enriched);
                 if r_needs && lookups < 25 {
                     lookups += 1;
-                    if let Ok(profile) =
-                        slack_api::fetch_user_info(effective_host.as_deref(), ruid)
+                    if let Ok(profile) = slack_api::fetch_user_info(effective_host.as_deref(), ruid)
                     {
                         self.state
                             .persisted
@@ -489,8 +488,7 @@ impl SlackPlugin {
                 .get(&key.channel_id)
                 .and_then(|c| c.peer_user_id.clone())
         {
-            if let Ok(online) =
-                slack_api::fetch_user_presence(effective_host.as_deref(), &peer_uid)
+            if let Ok(online) = slack_api::fetch_user_presence(effective_host.as_deref(), &peer_uid)
                 && let Some(u) = self.state.persisted.users.get_mut(&peer_uid)
             {
                 u.online = online;

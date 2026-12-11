@@ -288,10 +288,10 @@ pub fn extract_sections_from_v8_buffer(buf: &[u8]) -> Option<SyncedSectionConfig
         };
         let name = display_name_for_section(kind, &raw.name);
         let channel_ids = memberships.get(&raw.id).cloned().unwrap_or_default();
-        let collapsed = collapsed_map
-            .get(&raw.id)
-            .copied()
-            .unwrap_or(matches!(kind, SectionType::UserGroup | SectionType::Channels));
+        let collapsed = collapsed_map.get(&raw.id).copied().unwrap_or(matches!(
+            kind,
+            SectionType::UserGroup | SectionType::Channels
+        ));
         sections.push(SidebarSection {
             id: raw.id,
             kind,

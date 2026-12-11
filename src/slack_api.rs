@@ -685,7 +685,13 @@ pub fn fetch_avatar_data_url(url: &str) -> Result<String, SlackApiError> {
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .map(|(_, v)| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
         .filter(|m| m.starts_with("image/"))
         .unwrap_or_else(|| sniff_image_mime(&resp.body).to_owned());
     Ok(format!(

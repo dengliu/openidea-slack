@@ -1280,7 +1280,12 @@ fn scenario_14_avatar_fetching_presence_custom_status_and_disk_cache() {
 
     // Sidebar snapshot carries hydrated data: avatar URL, online presence, custom status, and is_ext_shared.
     let sidebar = plugin.state.sidebar_snapshot();
-    assert!(sidebar.channels.iter().any(|c| c.id == "C_EXT" && c.is_ext_shared));
+    assert!(
+        sidebar
+            .channels
+            .iter()
+            .any(|c| c.id == "C_EXT" && c.is_ext_shared)
+    );
     let dm = sidebar.dms.iter().find(|d| d.id == "D_PRIYA").unwrap();
     assert!(dm.online);
     assert_eq!(dm.peer_status_emoji.as_deref(), Some(":speech_balloon:"));
@@ -1296,7 +1301,9 @@ fn scenario_14_avatar_fetching_presence_custom_status_and_disk_cache() {
         .state
         .tab_snapshot(&ConversationKey::dm("D_PRIYA", false));
     assert_eq!(
-        tab.peer_profile.as_ref().and_then(|p| p.status_emoji.as_deref()),
+        tab.peer_profile
+            .as_ref()
+            .and_then(|p| p.status_emoji.as_deref()),
         Some(":speech_balloon:")
     );
     assert!(
@@ -1424,11 +1431,12 @@ fn scenario_15_slack_desktop_section_sync_and_section_management() {
     let inv = host.invocation();
 
     // Exercise host::fs recursive directory walk + V8 IndexedDB section parser + apply_synced_sections.
-    let desktop_cfg = openidea_plugin_dengliu_slack::slack_sections::discover_slack_desktop_sections_in(
-        &["/mock/slack/IndexedDB/https_app.slack.com_0.indexeddb.blob"],
-    )
-    .unwrap()
-    .expect("should discover Slack Desktop IndexedDB blob");
+    let desktop_cfg =
+        openidea_plugin_dengliu_slack::slack_sections::discover_slack_desktop_sections_in(&[
+            "/mock/slack/IndexedDB/https_app.slack.com_0.indexeddb.blob",
+        ])
+        .unwrap()
+        .expect("should discover Slack Desktop IndexedDB blob");
     plugin.state.apply_synced_sections(desktop_cfg);
     plugin.state.save();
 
@@ -1457,7 +1465,8 @@ fn scenario_15_slack_desktop_section_sync_and_section_management() {
         .handle(
             "slack",
             ViewEvent::Message(
-                serde_json::json!({"op": "setSectionSort", "sectionId": "L_MY", "sort": "recent"}).to_string(),
+                serde_json::json!({"op": "setSectionSort", "sectionId": "L_MY", "sort": "recent"})
+                    .to_string(),
             ),
             &inv,
         )
@@ -1485,7 +1494,9 @@ fn scenario_15_slack_desktop_section_sync_and_section_management() {
     plugin
         .handle(
             "slack",
-            ViewEvent::Message(serde_json::json!({"op": "createSection", "name": "On-Call"}).to_string()),
+            ViewEvent::Message(
+                serde_json::json!({"op": "createSection", "name": "On-Call"}).to_string(),
+            ),
             &inv,
         )
         .unwrap();
@@ -1556,4 +1567,3 @@ fn scenario_15_slack_desktop_section_sync_and_section_management() {
             .any(|s| s.id == created_id)
     );
 }
-
