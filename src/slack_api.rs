@@ -924,6 +924,50 @@ pub fn post_message(
     })
 }
 
+/// Updates an existing Slack message's text (`chat.update`).
+pub fn update_message(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+    ts: &str,
+    text: &str,
+    users: &BTreeMap<String, UserProfile>,
+    current_user_id: &str,
+    team_url: &str,
+) -> Result<Option<Message>, SlackApiError> {
+    let body = serde_json::json!({
+        "channel": channel_id,
+        "ts": ts,
+        "text": text,
+    });
+    let v = post_json(workspace_host, "chat.update", SECRET_USER_TOKEN, &body)?;
+    if let Some(msg_val) = v.get("message")
+        && msg_val.is_object()
+    {
+        return Ok(Some(parse_one_message(
+            channel_id,
+            msg_val,
+            users,
+            current_user_id,
+            team_url,
+        )));
+    }
+    Ok(None)
+}
+
+/// Permanently deletes an existing Slack message (`chat.delete`).
+pub fn delete_message(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+    ts: &str,
+) -> Result<(), SlackApiError> {
+    let body = serde_json::json!({
+        "channel": channel_id,
+        "ts": ts,
+    });
+    let _ = post_json(workspace_host, "chat.delete", SECRET_USER_TOKEN, &body)?;
+    Ok(())
+}
+
 /// Marks a channel/DM read cursor (`conversations.mark`).
 pub fn mark_read(
     workspace_host: Option<&str>,

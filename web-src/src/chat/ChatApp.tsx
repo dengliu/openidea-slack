@@ -5,21 +5,26 @@ import { Avatar } from "../shared/Avatar";
 import { formatReactionEmoji, resolveSlackEmoji, searchEmojis, type EmojiEntry } from "../shared/emoji";
 import { formatSlackTimestamp } from "../shared/format";
 import {
+  AddReactionIcon,
   AtIcon,
   BellOffIcon,
   BulletListIcon,
+  CheckIcon,
   ChevronIcon,
   CloseIcon,
   CodeBlockIcon,
   CodeIcon,
+  CopyTextIcon,
   DiffIcon,
   DividerIcon,
   ExternalLinkIcon,
   HashIcon,
   LinkIcon,
   LockIcon,
+  MoreVerticalIcon,
   OrderedListIcon,
   ParagraphIcon,
+  PencilIcon,
   PinIcon,
   PlusIcon,
   QuoteIcon,
@@ -29,6 +34,7 @@ import {
   SmileIcon,
   SparkIcon,
   ThreadIcon,
+  TrashIcon,
   UserIcon,
 } from "../shared/icons";
 import { SlackMarkdown } from "../shared/markdown";
@@ -196,6 +202,10 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [linkText, setLinkText] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
   const [reactionPickerTs, setReactionPickerTs] = useState<string | null>(null);
+  const [moreMenuTs, setMoreMenuTs] = useState<string | null>(null);
+  const [editingMsgTs, setEditingMsgTs] = useState<string | null>(null);
+  const [deletingMsgTs, setDeletingMsgTs] = useState<string | null>(null);
+  const [copiedLinkTs, setCopiedLinkTs] = useState<string | null>(null);
   const [composerPreviews, setComposerPreviews] = useState<Record<string, LinkPreview>>({});
   const [loadingPreviewKeys, setLoadingPreviewKeys] = useState<Set<string>>(() => new Set());
   const [unavailablePreviewKeys, setUnavailablePreviewKeys] = useState<Set<string>>(() => new Set());
@@ -540,16 +550,23 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     send({ op: "ready" });
   }, []);
 
-  // Close floating popovers when clicking outside.
+  // Close floating popovers when clicking outside or pressing Escape.
   useEffect(() => {
-    if (!headingMenuOpen && !attachMenuOpen && !emojiPickerOpen && !linkPopoverOpen && !reactionPickerTs) {
+    if (
+      !headingMenuOpen &&
+      !attachMenuOpen &&
+      !emojiPickerOpen &&
+      !linkPopoverOpen &&
+      !reactionPickerTs &&
+      !moreMenuTs
+    ) {
       return;
     }
     const onDown = (e: MouseEvent) => {
       const target = e.target as HTMLElement | null;
       if (
         target?.closest(
-          ".emoji-picker, .composer-popover, .heading-menu, .attach-menu, .link-popover, .toolbar-btn, .composer-action-btn, .add-reaction-btn",
+          ".emoji-picker, .composer-popover, .heading-menu, .attach-menu, .link-popover, .toolbar-btn, .composer-action-btn, .add-reaction-btn, .msg-hover-bar, .msg-more-menu, .msg-reaction-popover",
         )
       ) {
         return;
@@ -559,10 +576,25 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
       setEmojiPickerOpen(false);
       setLinkPopoverOpen(false);
       setReactionPickerTs(null);
+      setMoreMenuTs(null);
+    };
+    const onEsc = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setHeadingMenuOpen(false);
+        setAttachMenuOpen(false);
+        setEmojiPickerOpen(false);
+        setLinkPopoverOpen(false);
+        setReactionPickerTs(null);
+        setMoreMenuTs(null);
+      }
     };
     window.addEventListener("mousedown", onDown);
-    return () => window.removeEventListener("mousedown", onDown);
-  }, [headingMenuOpen, attachMenuOpen, emojiPickerOpen, linkPopoverOpen, reactionPickerTs]);
+    window.addEventListener("keydown", onEsc);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onEsc);
+    };
+  }, [headingMenuOpen, attachMenuOpen, emojiPickerOpen, linkPopoverOpen, reactionPickerTs, moreMenuTs]);
 
   const stepChatFontSize = useCallback((delta: -1 | 0 | 1) => {
     setChatFontSize((prev) => {
@@ -1079,22 +1111,65 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
             <MessageRow
               key={msg.ts}
               msg={msg}
+              currentUserId={snapshot.currentUserId}
+              workspaceUrl={snapshot.workspaceUrl}
               users={snapshot.users}
               userProfiles={snapshot.userProfiles ?? {}}
               providerAuths={providerAuths}
               isThreadTab={isThread}
               reactionPickerOpen={reactionPickerTs === msg.ts}
-              onToggleReactionPicker={() =>
-                setReactionPickerTs((cur) => (cur === msg.ts ? null : msg.ts))
-              }
-              onAddReaction={(emojiName) => {
-                send({ op: "toggleReaction", ts: msg.ts, name: emojiName, add: true });
+              moreMenuOpen={moreMenuTs === msg.ts}
+              isEditing={editingMsgTs === msg.ts}
+              isConfirmingDelete={deletingMsgTs === msg.ts}
+              linkCopied={copiedLinkTs === msg.ts}
+              onToggleReactionPicker={() => {
+                setMoreMenuTs(null);
+                setReactionPickerTs((cur) => (cur === msg.ts ? null : msg.ts));
+              }}
+              onToggleMoreMenu={() => {
+                setReactionPickerTs(null);
+                setMoreMenuTs((cur) => (cur === msg.ts ? null : msg.ts));
+              }}
+              onCloseMoreMenu={() => setMoreMenuTs(null)}
+              onToggleReaction={(emojiName, add) => {
+                send({ op: "toggleReaction", ts: msg.ts, name: emojiName, add });
                 setReactionPickerTs(null);
               }}
+              onStartEdit={() => {
+                setMoreMenuTs(null);
+                setDeletingMsgTs(null);
+                setEditingMsgTs(msg.ts);
+              }}
+              onCancelEdit={() => setEditingMsgTs(null)}
+              onSaveEdit={(nextText) => {
+                send({ op: "editMessage", ts: msg.ts, text: nextText });
+                setEditingMsgTs(null);
+              }}
+              onRequestDelete={() => {
+                setMoreMenuTs(null);
+                setEditingMsgTs(null);
+                setDeletingMsgTs(msg.ts);
+              }}
+              onCancelDelete={() => setDeletingMsgTs(null)}
+              onConfirmDelete={() => {
+                send({ op: "deleteMessage", ts: msg.ts });
+                setDeletingMsgTs(null);
+              }}
+              onCopyText={(text, isLink) => {
+                send({ op: "copyText", text });
+                setMoreMenuTs(null);
+                if (isLink) {
+                  setCopiedLinkTs(msg.ts);
+                  window.setTimeout(() => {
+                    setCopiedLinkTs((cur) => (cur === msg.ts ? null : cur));
+                  }, 1800);
+                }
+              }}
               onOpenUrl={(url) => send({ op: "openInSlack", url })}
-              onOpenThread={(split) =>
-                send({ op: "openThread", channelId: msg.channelId, threadTs: msg.ts, split })
-              }
+              onOpenThread={(split) => {
+                setMoreMenuTs(null);
+                send({ op: "openThread", channelId: msg.channelId, threadTs: msg.ts, split });
+              }}
             />
           ))
         )}
@@ -1554,26 +1629,74 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   );
 }
 
+const QUICK_REACTIONS: { name: string; emoji: string; label: string }[] = [
+  { name: "white_check_mark", emoji: "✅", label: "Completed" },
+  { name: "eyes", emoji: "👀", label: "Taking a look" },
+  { name: "raised_hands", emoji: "🙌", label: "Nicely done" },
+];
+
+function buildMessagePermalink(msg: Message, workspaceUrl?: string | null): string | null {
+  if (msg.permalink) return msg.permalink;
+  if (!workspaceUrl || !msg.channelId || !msg.ts) return null;
+  const base = workspaceUrl.replace(/\/+$/, "");
+  const p = msg.ts.replace(".", "");
+  const suffix =
+    msg.threadTs && msg.threadTs !== msg.ts
+      ? `?thread_ts=${encodeURIComponent(msg.threadTs)}&cid=${encodeURIComponent(msg.channelId)}`
+      : "";
+  return `${base}/archives/${msg.channelId}/p${p}${suffix}`;
+}
+
 function MessageRow({
   msg,
+  currentUserId,
+  workspaceUrl,
   users,
   userProfiles,
   providerAuths,
   isThreadTab,
   reactionPickerOpen,
+  moreMenuOpen,
+  isEditing,
+  isConfirmingDelete,
+  linkCopied,
   onToggleReactionPicker,
-  onAddReaction,
+  onToggleMoreMenu,
+  onCloseMoreMenu,
+  onToggleReaction,
+  onStartEdit,
+  onCancelEdit,
+  onSaveEdit,
+  onRequestDelete,
+  onCancelDelete,
+  onConfirmDelete,
+  onCopyText,
   onOpenUrl,
   onOpenThread,
 }: {
   msg: Message;
+  currentUserId: string;
+  workspaceUrl?: string | null;
   users: Record<string, string>;
   userProfiles: Record<string, UserView>;
   providerAuths: Record<string, ProviderAuthState>;
   isThreadTab: boolean;
   reactionPickerOpen: boolean;
+  moreMenuOpen: boolean;
+  isEditing: boolean;
+  isConfirmingDelete: boolean;
+  linkCopied: boolean;
   onToggleReactionPicker: () => void;
-  onAddReaction: (emojiName: string) => void;
+  onToggleMoreMenu: () => void;
+  onCloseMoreMenu: () => void;
+  onToggleReaction: (emojiName: string, add: boolean) => void;
+  onStartEdit: () => void;
+  onCancelEdit: () => void;
+  onSaveEdit: (nextText: string) => void;
+  onRequestDelete: () => void;
+  onCancelDelete: () => void;
+  onConfirmDelete: () => void;
+  onCopyText: (text: string, isLink?: boolean) => void;
   onOpenUrl: (url: string) => void;
   onOpenThread: (split: boolean) => void;
 }) {
@@ -1581,9 +1704,195 @@ function MessageRow({
   const statusGlyph = resolveSlackEmoji(profile?.statusEmoji);
   const statusTooltip = [statusGlyph, profile?.statusText].filter(Boolean).join(" ");
   const replyUserIds = (msg.replyUsers ?? []).slice(0, 4);
+  const isOwnMessage = Boolean(currentUserId) && msg.userId === currentUserId;
+  const messageLink = buildMessagePermalink(msg, workspaceUrl);
+  const actionsOpen = reactionPickerOpen || moreMenuOpen;
+
+  const [editDraft, setEditDraft] = useState(msg.text);
+  const editInputRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (isEditing) {
+      setEditDraft(msg.text);
+      window.setTimeout(() => {
+        const el = editInputRef.current;
+        if (el) {
+          el.focus();
+          el.setSelectionRange(el.value.length, el.value.length);
+        }
+      }, 0);
+    }
+  }, [isEditing, msg.text]);
+
+  const submitEdit = () => {
+    const trimmed = editDraft.trim();
+    if (!trimmed) return;
+    if (trimmed === msg.text.trim()) {
+      onCancelEdit();
+      return;
+    }
+    onSaveEdit(trimmed);
+  };
 
   return (
-    <article className={`msg ${msg.mentionsMe ? "mention" : ""}`}>
+    <article
+      className={`msg ${msg.mentionsMe ? "mention" : ""} ${actionsOpen ? "actions-open" : ""} ${isEditing ? "editing" : ""}`}
+    >
+      {!isEditing && (
+        <div className="msg-hover-bar" role="toolbar" aria-label="Message actions">
+          {QUICK_REACTIONS.map((qr) => {
+            const existing = msg.reactions.find((r) => r.name === qr.name);
+            const active = Boolean(existing?.reactedByMe);
+            return (
+              <button
+                key={qr.name}
+                type="button"
+                className={`msg-hover-btn quick-emoji ${active ? "active" : ""}`}
+                aria-label={qr.label}
+                title={qr.label}
+                onClick={() => onToggleReaction(qr.name, !active)}
+              >
+                <span aria-hidden="true">{qr.emoji}</span>
+              </button>
+            );
+          })}
+
+          <div className="msg-hover-anchor">
+            <button
+              type="button"
+              className={`msg-hover-btn ${reactionPickerOpen ? "active" : ""}`}
+              aria-label="Add reaction"
+              title="Add reaction"
+              aria-expanded={reactionPickerOpen}
+              onClick={onToggleReactionPicker}
+            >
+              <AddReactionIcon size={15} />
+            </button>
+            {reactionPickerOpen && (
+              <div className="msg-reaction-popover from-hover">
+                <EmojiPicker
+                  title="Add reaction"
+                  onSelect={(entry) => onToggleReaction(entry.name, true)}
+                />
+              </div>
+            )}
+          </div>
+
+          {!isThreadTab && (
+            <button
+              type="button"
+              className="msg-hover-btn"
+              aria-label="Reply in thread"
+              title="Reply in thread"
+              onClick={(e) => onOpenThread(!e.altKey)}
+            >
+              <ThreadIcon size={15} />
+            </button>
+          )}
+
+          <div className="msg-hover-anchor">
+            <button
+              type="button"
+              className={`msg-hover-btn ${moreMenuOpen ? "active" : ""}`}
+              aria-label="More actions"
+              title="More actions"
+              aria-haspopup="menu"
+              aria-expanded={moreMenuOpen}
+              onClick={onToggleMoreMenu}
+            >
+              <MoreVerticalIcon size={15} />
+            </button>
+
+            {moreMenuOpen && (
+              <div className="msg-more-menu" role="menu" aria-label="Message options">
+                {isOwnMessage && (
+                  <>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="msg-more-item"
+                      onClick={onStartEdit}
+                    >
+                      <PencilIcon size={14} />
+                      <span className="msg-more-label">Edit message</span>
+                      <span className="msg-more-shortcut">E</span>
+                    </button>
+                    <div className="msg-more-sep" role="separator" />
+                  </>
+                )}
+
+                {messageLink && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="msg-more-item"
+                    onClick={() => onCopyText(messageLink, true)}
+                  >
+                    <LinkIcon size={14} />
+                    <span className="msg-more-label">Copy link</span>
+                    <span className="msg-more-shortcut">L</span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="msg-more-item"
+                  onClick={() => onCopyText(msg.text, false)}
+                >
+                  <CopyTextIcon size={14} />
+                  <span className="msg-more-label">Copy message</span>
+                  <span className="msg-more-shortcut">⌘C</span>
+                </button>
+
+                {!isThreadTab && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="msg-more-item"
+                    onClick={() => onOpenThread(true)}
+                  >
+                    <ThreadIcon size={14} />
+                    <span className="msg-more-label">Reply in thread</span>
+                  </button>
+                )}
+
+                {messageLink && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="msg-more-item"
+                    onClick={() => {
+                      onCloseMoreMenu();
+                      onOpenUrl(messageLink);
+                    }}
+                  >
+                    <ExternalLinkIcon size={14} />
+                    <span className="msg-more-label">Open in Slack</span>
+                  </button>
+                )}
+
+                {isOwnMessage && (
+                  <>
+                    <div className="msg-more-sep" role="separator" />
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="msg-more-item danger"
+                      onClick={onRequestDelete}
+                    >
+                      <TrashIcon size={14} />
+                      <span className="msg-more-label">Delete message…</span>
+                      <span className="msg-more-shortcut">delete</span>
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <div className="msg-avatar-slot">
         <Avatar
           name={profile?.displayName ?? msg.authorName}
@@ -1607,9 +1916,64 @@ function MessageRow({
             </span>
           )}
           <time className="msg-time">{formatSlackTimestamp(msg.ts)}</time>
+          {linkCopied && (
+            <span className="msg-copied-pill" role="status">
+              <CheckIcon size={11} />
+              <span>Link copied</span>
+            </span>
+          )}
         </div>
 
-        <SlackMarkdown text={msg.text} users={users} onOpenUrl={onOpenUrl} />
+        {isEditing ? (
+          <div className="msg-edit-box">
+            <textarea
+              ref={editInputRef}
+              className="msg-edit-textarea"
+              aria-label="Edit message"
+              rows={Math.min(8, Math.max(2, editDraft.split("\n").length))}
+              value={editDraft}
+              onChange={(e) => setEditDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  onCancelEdit();
+                } else if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  submitEdit();
+                }
+              }}
+            />
+            <div className="msg-edit-actions">
+              <button type="button" className="btn" onClick={onCancelEdit}>
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn primary"
+                disabled={!editDraft.trim()}
+                onClick={submitEdit}
+              >
+                Save Changes
+              </button>
+            </div>
+          </div>
+        ) : (
+          <SlackMarkdown text={msg.text} users={users} onOpenUrl={onOpenUrl} />
+        )}
+
+        {isConfirmingDelete && (
+          <div className="msg-delete-confirm" role="alertdialog" aria-label="Confirm delete message">
+            <span>Delete this message? This cannot be undone.</span>
+            <div className="msg-delete-confirm-actions">
+              <button type="button" className="btn" onClick={onCancelDelete}>
+                Cancel
+              </button>
+              <button type="button" className="btn danger" onClick={onConfirmDelete}>
+                Delete
+              </button>
+            </div>
+          </div>
+        )}
 
         {msg.attachments && msg.attachments.length > 0 && (
           <div className="unfurl-list">
@@ -1679,34 +2043,26 @@ function MessageRow({
               className={`reaction-pill ${r.reactedByMe ? "mine" : ""}`}
               aria-label={`:${r.name}: ${r.count}`}
               title={`:${r.name}:`}
-              onClick={() =>
-                send({ op: "toggleReaction", ts: msg.ts, name: r.name, add: !r.reactedByMe })
-              }
+              onClick={() => onToggleReaction(r.name, !r.reactedByMe)}
             >
               <span>{formatReactionEmoji(r.name)}</span>
               <span>{r.count}</span>
             </button>
           ))}
 
-          <div className="msg-reaction-wrap">
-            <button
-              type="button"
-              className={`add-reaction-btn ${reactionPickerOpen ? "active" : ""}`}
-              aria-label="Add reaction"
-              title="Add reaction"
-              onClick={onToggleReactionPicker}
-            >
-              <SmileIcon size={13} />
-            </button>
-            {reactionPickerOpen && (
-              <div className="msg-reaction-popover">
-                <EmojiPicker
-                  title="Add reaction"
-                  onSelect={(entry) => onAddReaction(entry.name)}
-                />
-              </div>
-            )}
-          </div>
+          {msg.reactions.length > 0 && (
+            <div className="msg-reaction-wrap">
+              <button
+                type="button"
+                className={`add-reaction-btn ${reactionPickerOpen ? "active" : ""}`}
+                aria-label="Add another reaction"
+                title="Add reaction"
+                onClick={onToggleReactionPicker}
+              >
+                <SmileIcon size={13} />
+              </button>
+            </div>
+          )}
 
           {!isThreadTab && (
             <button

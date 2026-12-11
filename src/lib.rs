@@ -1153,6 +1153,17 @@ impl SlackPlugin {
         match kind {
             "message" => {
                 let subtype = ev["subtype"].as_str();
+                if subtype == Some("message_deleted") {
+                    if let (Some(channel_id), Some(deleted_ts)) = (
+                        ev["channel"].as_str(),
+                        ev["deleted_ts"]
+                            .as_str()
+                            .or_else(|| ev["previous_message"]["ts"].as_str()),
+                    ) {
+                        return self.remove_message_from_cache(channel_id, deleted_ts);
+                    }
+                    return false;
+                }
                 // Handle Slack's async link unfurl updates (`message_changed` carries new `attachments`).
                 let (msg_val, is_update) = match subtype {
                     None | Some("thread_broadcast") => (ev, false),
@@ -1454,6 +1465,165 @@ impl SlackPlugin {
         self.push_sidebar_snapshot();
         self.refresh_chrome();
         Ok(())
+    }
+
+    fn edit_message(&mut self, key: &ConversationKey, ts: &str, text: &str) -> Result<(), Error> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(Error::Invalid("Message text cannot be empty.".into()));
+        }
+        let current_uid = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.clone())
+            .unwrap_or_else(|| "U_ME".into());
+        let team_url = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.team_url.clone())
+            .unwrap_or_default();
+
+        let remote_msg = if !self.state.persisted.demo_mode && self.state.is_authenticated() {
+            self.maybe_proactively_refresh_slack_oauth();
+            let ws_host = self.workspace_host().map(str::to_owned);
+            let res = slack_api::update_message(
+                ws_host.as_deref(),
+                &key.channel_id,
+                ts,
+                trimmed,
+                &self.state.persisted.users,
+                &current_uid,
+                &team_url,
+            );
+            let res = match res {
+                Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                    slack_api::update_message(
+                        ws_host.as_deref(),
+                        &key.channel_id,
+                        ts,
+                        trimmed,
+                        &self.state.persisted.users,
+                        &current_uid,
+                        &team_url,
+                    )
+                }
+                other => other,
+            };
+            res.map_err(|e| {
+                let msg = if e.is_auth_expired() {
+                    "Slack session expired — click Re-sign In to reconnect.".to_owned()
+                } else {
+                    e.message()
+                };
+                self.handle_api_error(e);
+                self.push_sidebar_snapshot();
+                Error::Failed(msg)
+            })?
+        } else {
+            None
+        };
+
+        let mut updated_keys: Vec<ConversationKey> = Vec::new();
+        for (tab_key, msgs) in &mut self.state.persisted.messages {
+            if let Some(existing) = msgs
+                .iter_mut()
+                .find(|m| m.channel_id == key.channel_id && m.ts == ts)
+            {
+                if let Some(ref fresh) = remote_msg {
+                    existing.text = fresh.text.clone();
+                    existing.code_anchors = fresh.code_anchors.clone();
+                    existing.diff_blocks = fresh.diff_blocks.clone();
+                    if !fresh.attachments.is_empty() {
+                        existing.attachments = fresh.attachments.clone();
+                    }
+                } else {
+                    existing.text = trimmed.to_owned();
+                    existing.code_anchors = extract_code_anchors(trimmed);
+                    existing.diff_blocks = extract_diff_blocks(trimmed);
+                }
+                if let Some(parsed) = ConversationKey::parse(tab_key) {
+                    updated_keys.push(parsed);
+                }
+            }
+        }
+        if let Some(th) = self
+            .state
+            .persisted
+            .threads
+            .get_mut(&format!("th:{}:{ts}", key.channel_id))
+        {
+            th.root_preview = trimmed.chars().take(120).collect();
+        }
+        self.state.save();
+        for uk in &updated_keys {
+            if self.state.open_tabs.contains(&uk.as_key_string()) {
+                self.push_tab_snapshot(uk);
+            }
+        }
+        self.push_tab_snapshot(key);
+        self.push_sidebar_snapshot();
+        Ok(())
+    }
+
+    fn delete_message(&mut self, key: &ConversationKey, ts: &str) -> Result<(), Error> {
+        if !self.state.persisted.demo_mode && self.state.is_authenticated() {
+            self.maybe_proactively_refresh_slack_oauth();
+            let ws_host = self.workspace_host().map(str::to_owned);
+            let res = slack_api::delete_message(ws_host.as_deref(), &key.channel_id, ts);
+            let res = match res {
+                Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                    slack_api::delete_message(ws_host.as_deref(), &key.channel_id, ts)
+                }
+                other => other,
+            };
+            res.map_err(|e| {
+                let msg = if e.is_auth_expired() {
+                    "Slack session expired — click Re-sign In to reconnect.".to_owned()
+                } else {
+                    e.message()
+                };
+                self.handle_api_error(e);
+                self.push_sidebar_snapshot();
+                Error::Failed(msg)
+            })?;
+        }
+        self.remove_message_from_cache(&key.channel_id, ts);
+        self.state.save();
+        self.push_tab_snapshot(key);
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+        Ok(())
+    }
+
+    fn remove_message_from_cache(&mut self, channel_id: &str, ts: &str) -> bool {
+        let mut changed = false;
+        let mut affected_tabs: Vec<ConversationKey> = Vec::new();
+        for (tab_key, msgs) in &mut self.state.persisted.messages {
+            let before = msgs.len();
+            msgs.retain(|m| !(m.channel_id == channel_id && m.ts == ts));
+            if msgs.len() != before {
+                changed = true;
+                if let Some(parsed) = ConversationKey::parse(tab_key) {
+                    affected_tabs.push(parsed);
+                }
+            }
+        }
+        let th_key = format!("th:{channel_id}:{ts}");
+        if self.state.persisted.threads.remove(&th_key).is_some() {
+            changed = true;
+        }
+        if changed {
+            for ak in affected_tabs {
+                if self.state.open_tabs.contains(&ak.as_key_string()) {
+                    self.push_tab_snapshot(&ak);
+                }
+            }
+        }
+        changed
     }
 
     /// "Share Selection to Slack" (`editor.context` menu + shortcut) with local secret scanning & redaction.
@@ -2233,6 +2403,30 @@ impl SlackPlugin {
                 if let Err(err) =
                     self.send_message(key, &text, reply_broadcast, unfurl_links, &dismissed_urls)
                 {
+                    let _ = host::post_tab_message(
+                        key.tab_id(),
+                        &key_str,
+                        &serde_json::to_string(&TabOutbound::Error {
+                            message: format!("{err:?}"),
+                        })
+                        .unwrap_or_default(),
+                    );
+                }
+            }
+            TabCommand::EditMessage { ts, text } => {
+                if let Err(err) = self.edit_message(key, &ts, &text) {
+                    let _ = host::post_tab_message(
+                        key.tab_id(),
+                        &key_str,
+                        &serde_json::to_string(&TabOutbound::Error {
+                            message: format!("{err:?}"),
+                        })
+                        .unwrap_or_default(),
+                    );
+                }
+            }
+            TabCommand::DeleteMessage { ts } => {
+                if let Err(err) = self.delete_message(key, &ts) {
                     let _ = host::post_tab_message(
                         key.tab_id(),
                         &key_str,

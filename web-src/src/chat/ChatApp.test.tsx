@@ -826,4 +826,120 @@ describe("ChatApp", () => {
       "data:image/svg+xml;base64,PHN2Zy8+",
     );
   });
+
+  it("renders Slack-style hover quick actions (✅ 👀 🙌, Reply in thread, ⋮ menu) with Copy link, inline Edit, and Delete confirmation", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          currentUserId: "U_ME",
+          workspaceUrl: "https://microsoft-ai.enterprise.slack.com/",
+          messages: [
+            {
+              ts: "1765392100.000100",
+              channelId: "C_ALERTS",
+              threadTs: null,
+              userId: "U_MAYA",
+              authorName: "Maya Chen",
+              text: "CPU pinning rollout starts today",
+              replyCount: 0,
+              reactions: [],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+              permalink: "https://microsoft-ai.enterprise.slack.com/archives/C_ALERTS/p1765392100000100",
+            },
+            {
+              ts: "1765392200.000200",
+              channelId: "C_ALERTS",
+              threadTs: null,
+              userId: "U_ME",
+              authorName: "Deng Liu",
+              text: "Original status update",
+              replyCount: 0,
+              reactions: [{ name: "eyes", count: 1, reactedByMe: true }],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+            },
+          ],
+        })}
+      />,
+    );
+
+    const toolbars = screen.getAllByRole("toolbar", { name: "Message actions" });
+    expect(toolbars).toHaveLength(2);
+
+    // 1. Quick reactions on Maya's message (✅ adds; Reply in thread opens thread).
+    const mayaCompleted = toolbars[0]!.querySelector('button[aria-label="Completed"]') as HTMLButtonElement;
+    await user.click(mayaCompleted);
+    expect(posted).toContainEqual({
+      op: "toggleReaction",
+      ts: "1765392100.000100",
+      name: "white_check_mark",
+      add: true,
+    });
+
+    const mayaReply = toolbars[0]!.querySelector('button[aria-label="Reply in thread"]') as HTMLButtonElement;
+    await user.click(mayaReply);
+    expect(posted).toContainEqual({
+      op: "openThread",
+      channelId: "C_ALERTS",
+      threadTs: "1765392100.000100",
+      split: true,
+    });
+
+    // 2. Other user's `⋮` menu has Copy link / Copy message, but NO Edit or Delete!
+    const mayaMore = toolbars[0]!.querySelector('button[aria-label="More actions"]') as HTMLButtonElement;
+    await user.click(mayaMore);
+    expect(screen.queryByRole("menuitem", { name: /Edit message/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: /Delete message/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: /Copy link/ }));
+    expect(posted).toContainEqual({
+      op: "copyText",
+      text: "https://microsoft-ai.enterprise.slack.com/archives/C_ALERTS/p1765392100000100",
+    });
+    expect(screen.getByText("Link copied")).toBeInTheDocument();
+
+    // 3. Clicking active quick reaction (👀) on own message toggles it OFF.
+    const ownEyes = toolbars[1]!.querySelector('button[aria-label="Taking a look"]') as HTMLButtonElement;
+    await user.click(ownEyes);
+    expect(posted).toContainEqual({
+      op: "toggleReaction",
+      ts: "1765392200.000200",
+      name: "eyes",
+      add: false,
+    });
+
+    // 4. Own message `⋮` menu supports Copy link (auto-built permalink), inline Edit message, and Delete confirmation!
+    await user.click(screen.getAllByRole("button", { name: "More actions" })[1]!);
+    await user.click(screen.getByRole("menuitem", { name: /Copy link/ }));
+    expect(posted).toContainEqual({
+      op: "copyText",
+      text: "https://microsoft-ai.enterprise.slack.com/archives/C_ALERTS/p1765392200000200",
+    });
+
+    await user.click(screen.getAllByRole("button", { name: "More actions" })[1]!);
+    await user.click(screen.getByRole("menuitem", { name: /Edit message/ }));
+    const editBox = screen.getByLabelText("Edit message");
+    expect(editBox).toHaveValue("Original status update");
+    await user.clear(editBox);
+    await user.type(editBox, "Updated status update");
+    await user.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(posted).toContainEqual({
+      op: "editMessage",
+      ts: "1765392200.000200",
+      text: "Updated status update",
+    });
+
+    await user.click(screen.getAllByRole("button", { name: "More actions" })[1]!);
+    await user.click(screen.getByRole("menuitem", { name: /Delete message/ }));
+    expect(screen.getByRole("alertdialog", { name: "Confirm delete message" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    expect(posted).toContainEqual({
+      op: "deleteMessage",
+      ts: "1765392200.000200",
+    });
+  });
 });

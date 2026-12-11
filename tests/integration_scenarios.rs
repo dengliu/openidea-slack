@@ -3760,3 +3760,158 @@ fn scenario_23_slack_and_datadog_oauth_token_expired_auto_refresh_and_reauth_fal
         "must preserve refresh token across failed attempts / older host builds"
     );
 }
+
+#[test]
+fn scenario_24_message_hover_actions_edit_delete_and_socket_message_deleted() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-edit-del");
+    host.set_secret("slack_app_token", "xapp-edit-del");
+
+    host.on_fetch(|req| {
+        if req.url.ends_with("/apps.connections.open") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "url": "wss://wss-primary.slack.com/link/?ticket=editdel"
+            })));
+        }
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_ENG", "name": "eng", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"ts": "1765990001.000100", "user": "U_ME", "text": "Initial draft"},
+                    {"ts": "1765990002.000200", "user": "U_ME", "text": "Will delete remotely"}
+                ]
+            })));
+        }
+        if req.url.ends_with("/chat.update") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            assert_eq!(body["channel"], "C_ENG");
+            assert_eq!(body["ts"], "1765990001.000100");
+            assert_eq!(body["text"], "Updated with fix in src/app.rs:42");
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "ts": "1765990001.000100",
+                "message": {
+                    "ts": "1765990001.000100",
+                    "user": "U_ME",
+                    "text": "Updated with fix in src/app.rs:42"
+                }
+            })));
+        }
+        if req.url.ends_with("/chat.delete") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            assert_eq!(body["channel"], "C_ENG");
+            assert_eq!(body["ts"], "1765990001.000100");
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_ENG"))
+        .unwrap();
+
+    // 1. Edit message calls `chat.update` and re-extracts code anchors in local cache.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_ENG",
+                serde_json::json!({
+                    "op": "editMessage",
+                    "ts": "1765990001.000100",
+                    "text": "Updated with fix in src/app.rs:42"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_ENG", false));
+    assert_eq!(snap.messages[0].text, "Updated with fix in src/app.rs:42");
+    assert_eq!(snap.messages[0].code_anchors[0].label, "src/app.rs:42");
+
+    // 2. Delete message calls `chat.delete` and removes message from cache immediately.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_ENG",
+                serde_json::json!({
+                    "op": "deleteMessage",
+                    "ts": "1765990001.000100"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let snap2 = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_ENG", false));
+    assert_eq!(snap2.messages.len(), 1);
+    assert_eq!(snap2.messages[0].ts, "1765990002.000200");
+
+    // 3. Socket Mode `message_deleted` event removes the remaining message live!
+    let ws_id = host.websockets()[0].id;
+    let del_env = serde_json::json!({
+        "envelope_id": "env-del-1",
+        "type": "events_api",
+        "payload": {
+            "event": {
+                "type": "message",
+                "subtype": "message_deleted",
+                "channel": "C_ENG",
+                "deleted_ts": "1765990002.000200"
+            }
+        }
+    });
+    host.push_websocket_message(ws_id, del_env.to_string().as_bytes())
+        .unwrap();
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "websocket-ready".into(),
+            data: "{}".into(),
+        }],
+        &inv,
+    );
+    let snap3 = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_ENG", false));
+    assert!(snap3.messages.is_empty());
+}

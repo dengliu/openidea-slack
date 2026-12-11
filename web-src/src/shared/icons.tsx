@@ -338,3 +338,42 @@ export function ParagraphIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function AddReactionIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M13.5 8.5A5.5 5.5 0 1 1 7.5 2.5" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+      <circle cx="6.2" cy="6.8" r="0.8" fill="currentColor" />
+      <circle cx="9.8" cy="6.8" r="0.8" fill="currentColor" />
+      <path d="M5.6 9.6a2.9 2.9 0 0 0 4.8 0" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+      <path d="M12.2 2v4M10.2 4h4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function MoreVerticalIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="3.5" r="1.2" fill="currentColor" />
+      <circle cx="8" cy="8" r="1.2" fill="currentColor" />
+      <circle cx="8" cy="12.5" r="1.2" fill="currentColor" />
+    </Svg>
+  );
+}
+
+export function PencilIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M11.3 2.3a1.4 1.4 0 0 1 2 2L5.6 12l-3.1.8.8-3.1 8-7.4Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+      <path d="M9.8 3.8l2.4 2.4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function CopyTextIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.2 3.8h9.6M8 3.8v9.2M5.8 13h4.4" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    </Svg>
+  );
+}

@@ -95,6 +95,13 @@ pub enum TabCommand {
         #[serde(default)]
         dismissed_urls: Vec<String>,
     },
+    EditMessage {
+        ts: String,
+        text: String,
+    },
+    DeleteMessage {
+        ts: String,
+    },
     SaveDraft {
         text: String,
         #[serde(default)]
