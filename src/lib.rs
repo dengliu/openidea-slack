@@ -2835,14 +2835,19 @@ impl SlackPlugin {
                 let _ = host::copy_to_clipboard(&text);
             }
             TabCommand::SetChatFontSize { font_size } => {
-                self.state.persisted.chat_font_size = font_size.map(|px| px.clamp(10, 24));
-                self.state.save();
-                let open_keys: Vec<String> = self.state.open_tabs.iter().cloned().collect();
-                for open_key in open_keys {
-                    if let Some(parsed) = ConversationKey::parse(&open_key) {
-                        self.push_tab_snapshot(&parsed);
+                match font_size {
+                    Some(px) => {
+                        self.state
+                            .persisted
+                            .tab_font_sizes
+                            .insert(key_str.clone(), px.clamp(10, 24));
+                    }
+                    None => {
+                        self.state.persisted.tab_font_sizes.remove(&key_str);
                     }
                 }
+                self.state.save();
+                self.push_tab_snapshot(key);
             }
             TabCommand::TogglePin => {
                 if !self.state.persisted.pinned_keys.remove(&key_str) {
@@ -4483,12 +4488,19 @@ impl SlackPlugin {
                 self.push_sidebar_snapshot();
             }
             FileTabCommand::SetCanvasFontSize { font_size } => {
-                self.state.persisted.canvas_font_size = font_size.map(|px| px.clamp(10, 28));
-                self.state.save();
-                let open_ids: Vec<String> = self.state.open_file_tabs.iter().cloned().collect();
-                for fid in open_ids {
-                    self.push_file_tab_snapshot(&fid);
+                match font_size {
+                    Some(px) => {
+                        self.state
+                            .persisted
+                            .tab_font_sizes
+                            .insert(tab_key.clone(), px.clamp(10, 28));
+                    }
+                    None => {
+                        self.state.persisted.tab_font_sizes.remove(&tab_key);
+                    }
                 }
+                self.state.save();
+                self.push_file_tab_snapshot(file_id);
             }
             FileTabCommand::CopyText { text } => {
                 let _ = host::copy_to_clipboard(&text);

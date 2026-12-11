@@ -98,6 +98,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   );
   const [fontZoomBadgeVisible, setFontZoomBadgeVisible] = useState(false);
   const fontZoomTimerRef = useRef<number | null>(null);
+  const tabVisibleRef = useRef(true);
   const [editing, setEditing] = useState(false);
   const [draftMd, setDraftMd] = useState("");
   const [saving, setSaving] = useState(false);
@@ -140,6 +141,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
     });
 
     window.openidea?.tab?.onChange((tabState) => {
+      tabVisibleRef.current = tabState.visible;
       if (tabState.visible) {
         send({ op: "ready" });
       }
@@ -214,7 +216,9 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
         };
         clearZoom();
         queueMicrotask(clearZoom);
-        stepCanvasFontSize(m.fontZoomDelta);
+        if (tabVisibleRef.current) {
+          stepCanvasFontSize(m.fontZoomDelta);
+        }
       }
     };
     window.addEventListener("message", onHostMessage);

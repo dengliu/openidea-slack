@@ -3058,10 +3058,7 @@ textarea:focus-visible {
 }
 
 @media (max-width: 680px) {
-  .canvas-outline-dock {
-    display: none;
-  }
   .canvas-doc {
-    padding: 18px 18px 40px;
+    padding: 18px 18px 40px 38px;
   }
 }

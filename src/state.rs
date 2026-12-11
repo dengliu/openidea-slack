@@ -53,12 +53,14 @@ pub struct PersistedState {
     /// Cached link preview metadata keyed by normalized URL (max 100 entries).
     #[serde(default)]
     pub link_preview_cache: BTreeMap<String, crate::model::LinkPreview>,
-    /// User-configured chat text font size in px (`10..=24`), shared across all Slack chat tabs.
+    /// Legacy global chat/canvas font sizes kept for serde backward compatibility; per-tab sizes live in `tab_font_sizes`.
     #[serde(default)]
     pub chat_font_size: Option<u8>,
-    /// User-configured Canvas/File font size in px (`10..=28`), shared across all Slack file tabs.
     #[serde(default)]
     pub canvas_font_size: Option<u8>,
+    /// Per-tab user-configured font sizes in px keyed by tab key (`ch:...`, `th:...`, `dm:...`, `file:...`).
+    #[serde(default)]
+    pub tab_font_sizes: BTreeMap<String, u8>,
     #[serde(default)]
     pub datadog_oauth: Option<crate::model::DatadogOAuthMeta>,
     /// Epoch seconds when the current rotating Slack OAuth access token expires (used for proactive refresh).
@@ -1494,8 +1496,10 @@ impl SlackState {
         } else {
             file.can_edit_by(current_uid)
         };
+        let tab_key = format!("file:{file_id}");
+        let canvas_font_size = self.persisted.tab_font_sizes.get(&tab_key).copied();
         FileTabSnapshot {
-            tab_key: format!("file:{file_id}"),
+            tab_key,
             can_edit,
             loading: cached.is_none_or(|c| !c.loaded),
             content_html: cached.and_then(|c| c.content_html.clone()),
@@ -1513,7 +1517,7 @@ impl SlackState {
             file,
             users,
             user_profiles,
-            canvas_font_size: self.persisted.canvas_font_size,
+            canvas_font_size,
             demo_mode: self.persisted.demo_mode,
         }
     }
@@ -1706,7 +1710,7 @@ impl SlackState {
             users,
             user_profiles,
             mention_candidates,
-            chat_font_size: self.persisted.chat_font_size,
+            chat_font_size: self.persisted.tab_font_sizes.get(&key_str).copied(),
             last_error: self.last_error.clone(),
             auth_expired: self.auth_expired,
         }

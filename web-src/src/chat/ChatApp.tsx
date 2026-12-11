@@ -202,6 +202,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   );
   const [fontZoomBadgeVisible, setFontZoomBadgeVisible] = useState(false);
   const fontZoomTimerRef = useRef<number | null>(null);
+  const tabVisibleRef = useRef(true);
 
   // Slack WYSIWYG composer UI state
   const [formattingOpen, setFormattingOpen] = useState(true);
@@ -554,6 +555,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     });
 
     window.openidea?.tab?.onChange((tabState) => {
+      tabVisibleRef.current = tabState.visible;
       if (tabState.visible) {
         send({ op: "ready" });
       }
@@ -686,7 +688,9 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         };
         clearZoom();
         queueMicrotask(clearZoom);
-        stepChatFontSize(m.fontZoomDelta);
+        if (tabVisibleRef.current) {
+          stepChatFontSize(m.fontZoomDelta);
+        }
       }
     };
     window.addEventListener("message", onHostMessage);

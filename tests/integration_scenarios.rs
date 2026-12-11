@@ -2143,7 +2143,7 @@ fn scenario_18_masked_hyperlink_og_thumbnail_survives_history_sync_and_timer_eve
 }
 
 #[test]
-fn scenario_19_chat_font_size_clamps_syncs_across_tabs_and_persists() {
+fn scenario_19_chat_font_size_clamps_per_tab_and_persists() {
     let host = slack_host();
     let mut plugin = demo_plugin(&host);
     let inv = host.invocation();
@@ -2155,7 +2155,7 @@ fn scenario_19_chat_font_size_clamps_syncs_across_tabs_and_persists() {
         .run_command("open-conversation", &inv, Some("dm:D_ALEX"))
         .unwrap();
 
-    // Out-of-range size clamps cleanly to 24px and broadcasts to every open tab.
+    // Out-of-range size clamps cleanly to 24px on ONLY the focused tab (does NOT affect other open tabs).
     plugin
         .handle(
             "channel",
@@ -2163,29 +2163,57 @@ fn scenario_19_chat_font_size_clamps_syncs_across_tabs_and_persists() {
             &inv,
         )
         .unwrap();
-    assert_eq!(plugin.state.persisted.chat_font_size, Some(24));
+    assert_eq!(
+        plugin
+            .state
+            .tab_snapshot(&ConversationKey::channel("C_ALERTS", false))
+            .chat_font_size,
+        Some(24)
+    );
     assert_eq!(
         plugin
             .state
             .tab_snapshot(&ConversationKey::dm("D_ALEX", false))
             .chat_font_size,
-        Some(24)
+        None
     );
 
-    // Persists across restart.
+    // Persists per tab across restart.
     let mut reloaded = SlackPlugin::default();
     reloaded.state.ensure_loaded();
-    assert_eq!(reloaded.state.persisted.chat_font_size, Some(24));
+    assert_eq!(
+        reloaded
+            .state
+            .tab_snapshot(&ConversationKey::channel("C_ALERTS", false))
+            .chat_font_size,
+        Some(24)
+    );
+    assert_eq!(
+        reloaded
+            .state
+            .tab_snapshot(&ConversationKey::dm("D_ALEX", false))
+            .chat_font_size,
+        None
+    );
 
-    // Resetting to null restores default.
+    // Resetting that tab to null restores default without touching other tabs.
     reloaded
         .handle(
-            "dm",
-            ViewEvent::from_tab_message("dm:D_ALEX", r#"{"op":"setChatFontSize","fontSize":null}"#),
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_ALERTS",
+                r#"{"op":"setChatFontSize","fontSize":null}"#,
+            ),
             &inv,
         )
         .unwrap();
-    assert_eq!(reloaded.state.persisted.chat_font_size, None);
+    assert_eq!(
+        reloaded
+            .state
+            .tab_snapshot(&ConversationKey::channel("C_ALERTS", false))
+            .chat_font_size,
+        None
+    );
 }
 
 #[test]
@@ -4171,6 +4199,14 @@ fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
     assert_eq!(
         plugin.state.file_tab_snapshot("F_RFC_99").canvas_font_size,
         Some(28)
+    );
+    // Font zoom on one Canvas tab must NOT affect other Canvas/File tabs.
+    assert_eq!(
+        plugin
+            .state
+            .file_tab_snapshot("F09DZULDCDV")
+            .canvas_font_size,
+        None
     );
 
     // 6. Fresh plugin instance (simulating restart / Wasm hot-reload) loads cached Canvas content
