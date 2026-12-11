@@ -102,7 +102,7 @@ description = "Optional Datadog Application key stored in OS Keychain."
 [[contributes.views]]
 id = "slack"
 title = "Slack"
-icon = "icons/slack.svg"
+icon = "icons/slack_rail.svg"
 location = "right"
 secondary = true
 web = "web/sidebar.html"
