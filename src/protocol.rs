@@ -218,7 +218,6 @@ pub enum FileTabCommand {
         #[serde(default)]
         split: bool,
     },
-    InvestigateInAgent,
     AuthorizeFilesScopes,
 }
 

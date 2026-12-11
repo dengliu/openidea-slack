@@ -81,7 +81,7 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     delete window.openidea;
   });
 
-  it("renders Canvas Markdown with left heading outline, Star, Copy link, Open in Agent, and inline Canvas editor", async () => {
+  it("renders Canvas Markdown with left heading outline, Star, Copy link, and inline Canvas editor", async () => {
     const user = userEvent.setup();
     const { posted } = installBridge();
     render(<FileApp initialSnapshot={demoCanvasSnapshot()} />);
@@ -102,10 +102,6 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
       op: "copyText",
       text: "https://microsoft-ai.enterprise.slack.com/docs/T1/F_RFC_1",
     });
-
-    // Open in Agent.
-    await user.click(screen.getByRole("button", { name: "Open in Agent" }));
-    expect(posted).toContainEqual({ op: "investigateInAgent" });
 
     // Edit Canvas -> modify Markdown -> Save sends `saveCanvas`.
     await user.click(screen.getByRole("button", { name: "Edit Canvas" }));

@@ -4510,34 +4510,6 @@ impl SlackPlugin {
                     let _ = host::open_url(&u);
                 }
             }
-            FileTabCommand::InvestigateInAgent => {
-                let snap = self.state.file_tab_snapshot(file_id);
-                let body = snap
-                    .content_markdown
-                    .or(snap.content_code)
-                    .or(snap.file.preview_text)
-                    .unwrap_or_default();
-                let excerpt: String = body.chars().take(6000).collect();
-                let prompt = format!(
-                    "Review this Slack {} ({}) and help investigate or implement the relevant changes in the current workspace:\n\n{}",
-                    snap.file.pretty_type, snap.file.title, excerpt
-                );
-                let task = NewTask {
-                    provider: self.state.settings.agent_provider.clone(),
-                    prompt,
-                    fork: None,
-                };
-                if let Err(err) = host::start_agent_task(&task) {
-                    let _ = host::post_tab_message(
-                        FILE_TAB_ID,
-                        &tab_key,
-                        &serde_json::to_string(&FileTabOutbound::Error {
-                            message: format!("Could not start agent task: {err:?}"),
-                        })
-                        .unwrap_or_default(),
-                    );
-                }
-            }
             FileTabCommand::AuthorizeFilesScopes => {
                 let extra = ["files:read", "canvases:read", "canvases:write"];
                 if self

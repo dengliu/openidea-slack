@@ -11,7 +11,6 @@ import {
   LockIcon,
   PencilIcon,
   RefreshIcon,
-  SparkIcon,
   StarFilledIcon,
   StarIcon,
 } from "../shared/icons";
@@ -402,15 +401,6 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
               View only
             </span>
           ) : null}
-          <button
-            type="button"
-            className="btn"
-            title="Start a Coding Agent task preloaded with this Canvas / File"
-            onClick={() => send({ op: "investigateInAgent" })}
-          >
-            <SparkIcon size={13} />
-            <span>Open in Agent</span>
-          </button>
           {file.permalink && (
             <button
               type="button"
