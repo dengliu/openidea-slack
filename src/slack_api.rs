@@ -1226,6 +1226,24 @@ pub fn search_files(
     Ok(out)
 }
 
+/// Resolves a Slack channel's display name (`conversations.info`) for `#C...` Canvas mentions.
+pub fn fetch_channel_name(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+) -> Result<String, SlackApiError> {
+    let v = get_query(
+        workspace_host,
+        "conversations.info",
+        SECRET_USER_TOKEN,
+        &[("channel", channel_id)],
+    )?;
+    v["channel"]["name"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| SlackApiError::Api("channel_not_found".into()))
+}
+
 /// Fetches detailed metadata for a single Slack File or Canvas (`files.info`).
 pub fn fetch_file_info(
     workspace_host: Option<&str>,

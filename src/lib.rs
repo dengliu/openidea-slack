@@ -4126,6 +4126,28 @@ impl SlackPlugin {
                             stored.author_name = author.display_name.clone();
                         }
 
+                        // Resolve `#C...` channel mentions via `conversations.info` (capped at 10 calls).
+                        let mut fetched_channels = 0usize;
+                        for cid in slack_files::extract_canvas_channel_ids(&clean_html) {
+                            if self.state.persisted.conversations.contains_key(&cid)
+                                || content.resolved_channels.contains_key(&cid)
+                            {
+                                continue;
+                            }
+                            if fetched_channels >= 10 {
+                                break;
+                            }
+                            fetched_channels += 1;
+                            match slack_api::fetch_channel_name(ws_host.as_deref(), &cid) {
+                                Ok(name) => {
+                                    content.resolved_channels.insert(cid, name);
+                                }
+                                Err(SlackApiError::RateLimited { .. }) => break,
+                                Err(err) if err.is_auth_expired() => break,
+                                Err(_) => {}
+                            }
+                        }
+
                         // Hydrate inline `<img>` assets from Slack hosts into CSP-safe `data:` URLs (max 6).
                         for img_url in slack_files::extract_canvas_image_urls(&clean_html)
                             .into_iter()
@@ -4161,7 +4183,7 @@ impl SlackPlugin {
                             }
                             let mut fetched_emojis = 0usize;
                             for name in missing_emojis {
-                                if fetched_emojis >= 10 {
+                                if fetched_emojis >= 16 {
                                     break;
                                 }
                                 if let Some(url) = self.state.custom_emoji_urls.get(&name).cloned()

@@ -270,4 +270,61 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     // Bare `@U09E199MT9R` resolves to `@Jane Doe`!
     expect(screen.getByText("@Jane Doe")).toBeInTheDocument();
   });
+
+  it("renders side-by-side flexbox columns, intra-Canvas TOC section chips, #C channel pills, <lnk> links, and inline Slack emoji imgs", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <FileApp
+        initialSnapshot={demoCanvasSnapshot({
+          file: {
+            ...demoCanvasSnapshot().file,
+            id: "F09QHHRL2M8",
+            title: "Support Hub",
+          },
+          contentHtml: `
+            <h1>Support Hub</h1>
+            <div class="flexbox">
+              <div class="flexbox-column">
+                <p>Welcome <control data-remapped="true"><img src="https://slack-imgs.com/1f4ab.png" alt="dizzy" data-is-slack />:dizzy:</control></p>
+                <p>Read <lnk href="https://microsoft.ai/memo">MAI Philosophy Memo</lnk></p>
+              </div>
+              <div class="flexbox-column">
+                <h2>Table of Contents:</h2>
+                <p><control data-remapped="true"><a>F09QHHRL2M8</a></control></p>
+                <p><control data-remapped="true"><a>F09QHHRL2M8</a></control></p>
+                <p><control data-remapped="true"><a>#C0AA0FZNQ4X</a></control></p>
+              </div>
+            </div>
+            <div><h2>Slack Resources</h2></div>
+            <table><tr><td><h2>Table subheading ignored for TOC</h2></td><td>Detail</td></tr></table>
+            <div><h2>Linear Support Requests</h2></div>
+          `,
+          channels: { C0AA0FZNQ4X: "support-mai" },
+        })}
+      />,
+    );
+
+    // Side-by-side flexbox columns preserved.
+    expect(document.querySelector(".canvas-flexbox")).toBeInTheDocument();
+    expect(document.querySelectorAll(".canvas-flexbox-column").length).toBe(2);
+
+    // Standard emoji `<img data-is-slack alt="dizzy">` renders inline as 💫 (not a block image).
+    expect(screen.getByText("💫")).toBeInTheDocument();
+    expect(document.querySelector("img.canvas-inline-img")).toBeNull();
+
+    // Slack Quip `<lnk href="...">` renders as clickable hyperlink!
+    const lnk = screen.getByRole("link", { name: "MAI Philosophy Memo" });
+    expect(lnk).toHaveAttribute("href", "https://microsoft.ai/memo");
+    await user.click(lnk);
+    expect(posted).toContainEqual({ op: "openExternal", url: "https://microsoft.ai/memo" });
+
+    // Bare `#C0AA0FZNQ4X` resolves to `#support-mai` pill!
+    expect(screen.getByText("#support-mai")).toBeInTheDocument();
+
+    // Intra-Canvas TOC self-links resolve to clickable section jump chips matching top-level sections!
+    expect(screen.getByTitle("Jump to Slack Resources")).toHaveClass("canvas-section-chip");
+    expect(screen.getByTitle("Jump to Linear Support Requests")).toHaveClass("canvas-section-chip");
+    expect(screen.queryByText("F09QHHRL2M8")).not.toBeInTheDocument();
+  });
 });

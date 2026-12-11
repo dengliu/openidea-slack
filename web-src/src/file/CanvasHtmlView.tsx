@@ -19,6 +19,7 @@ export interface CanvasOutlineItem {
 
 export interface CanvasHtmlViewProps {
   html: string;
+  currentFileId?: string;
   users: Record<string, string>;
   channels?: Record<string, string>;
   linkedFiles?: Record<string, LinkedFileRef>;
@@ -27,6 +28,7 @@ export interface CanvasHtmlViewProps {
   workspaceHost?: string | null;
   onOpenUrl: (url: string) => void;
   onOpenFile: (fileId: string, url?: string) => void;
+  onJumpToHeading?: (outlineIndex: number) => void;
 }
 
 const SLACK_FILE_URL_RE =
@@ -211,6 +213,7 @@ function looksLikeDateText(text: string): boolean {
 
 export function CanvasHtmlView({
   html,
+  currentFileId,
   users,
   channels = {},
   linkedFiles = {},
@@ -219,12 +222,70 @@ export function CanvasHtmlView({
   workspaceHost = null,
   onOpenUrl,
   onOpenFile,
+  onJumpToHeading,
 }: CanvasHtmlViewProps) {
   if (typeof DOMParser === "undefined") {
     return null;
   }
   const doc = new DOMParser().parseFromString(html, "text/html");
+
+  // Pre-collect top-level document section headings (outside `<table>` and `.flexbox`) so
+  // intra-Canvas Table-of-Contents self-links (`<control><a>{currentFileId}</a></control>`,
+  // whose `#section_id` Slack strips in `url_private_download`) resolve to clickable section chips!
+  const topLevelSections: { outlineIndex: number; text: string }[] = [];
+  {
+    let scanOutlineIdx = 0;
+    const scanHeadings = (node: Node, insideTable: boolean, insideFlexbox: boolean) => {
+      if (node.nodeType !== Node.ELEMENT_NODE) return;
+      const el = node as Element;
+      const tag = el.tagName.toLowerCase();
+      const cls = (el.getAttribute("class") ?? "").toLowerCase();
+      if (tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4") {
+        const text = (el.textContent ?? "").replace(/\s+/g, " ").trim();
+        if (text) {
+          const curIdx = scanOutlineIdx++;
+          const isTocHeading = /^table of contents:?$/i.test(text);
+          if (curIdx > 0 && !insideTable && !insideFlexbox && !isTocHeading) {
+            topLevelSections.push({ outlineIndex: curIdx, text });
+          }
+        }
+        return;
+      }
+      const nextTable = insideTable || tag === "table";
+      const nextFlex = insideFlexbox || cls.includes("flexbox");
+      for (const child of Array.from(el.childNodes)) {
+        scanHeadings(child, nextTable, nextFlex);
+      }
+    };
+    scanHeadings(doc.body, false, false);
+  }
+  let selfLinkCursor = 0;
   let outlineIdx = 0;
+
+  const renderSectionJumpChip = (outlineIndex: number, title: string, key: string) => (
+    <button
+      key={key}
+      type="button"
+      className="canvas-file-chip canvas-section-chip"
+      title={`Jump to ${decodeHtmlEntities(title)}`}
+      onClick={() => onJumpToHeading?.(outlineIndex)}
+    >
+      <CanvasIcon size={13} />
+      <span className="canvas-file-chip-label">
+        <EmojiText text={title} customEmojis={customEmojis} />
+      </span>
+    </button>
+  );
+
+  const renderSelfOrFileChip = (fileId: string, fallbackUrl: string | undefined, key: string) => {
+    if (currentFileId && fileId === currentFileId && !fallbackUrl) {
+      const target = topLevelSections[selfLinkCursor++];
+      if (target) {
+        return renderSectionJumpChip(target.outlineIndex, target.text, key);
+      }
+    }
+    return renderFileChip(fileId, fallbackUrl, key);
+  };
 
   const renderFileChip = (fileId: string, fallbackUrl: string | undefined, key: string) => {
     const ref = linkedFiles[fileId];
@@ -247,9 +308,9 @@ export function CanvasHtmlView({
   };
 
   const renderRichTextString = (text: string, keyPrefix: string): ReactNode[] => {
-    // Match bare URLs, Slack `<@U...>` or bare `@U...` mentions, `<#C...|name>`, bare Slack file IDs, and `:emoji:`.
+    // Match bare URLs, Slack `<@U...>` / bare `@U...`, `<#C...|name>` / bare `#C...`, bare Slack file IDs, and `:emoji:`.
     const tokenRe =
-      /(https?:\/\/[^\s<)]+)|(<@[A-Z0-9_]+(?:\|[^>]+)?>)|(<#[A-Z0-9_]+\|[^>]+>)|(@U[A-Z0-9]{8,12}\b)|\b(F[A-Z0-9]{8,12})\b|(:[a-z0-9_+-]+(?:::skin-tone-\d)?:)/gi;
+      /(https?:\/\/[^\s<)]+)|(<@[A-Z0-9_]+(?:\|[^>]+)?>)|(<#[A-Z0-9_]+\|[^>]+>)|(@U[A-Z0-9]{8,12}\b)|(#[CG][A-Z0-9]{8,12}\b)|\b(F[A-Z0-9]{8,12})\b|(:[a-z0-9_+-]+(?:::skin-tone-\d)?:)/gi;
     const nodes: ReactNode[] = [];
     let last = 0;
     let idx = 0;
@@ -312,13 +373,23 @@ export function CanvasHtmlView({
           </span>,
         );
       } else if (m[5]) {
-        const fid = m[5];
-        if (linkedFiles[fid]) {
+        const cid = m[5].slice(1);
+        const label = channels[cid] || cid;
+        nodes.push(
+          <span key={key} className="md-channel-mention">
+            #{label.replace(/^#/, "")}
+          </span>,
+        );
+      } else if (m[6]) {
+        const fid = m[6];
+        if (currentFileId && fid === currentFileId) {
+          nodes.push(renderSelfOrFileChip(fid, undefined, key));
+        } else if (linkedFiles[fid]) {
           nodes.push(renderFileChip(fid, linkedFiles[fid]!.permalink ?? undefined, key));
         } else {
           nodes.push(fid);
         }
-      } else if (m[6]) {
+      } else if (m[7]) {
         const rawName = full.slice(1, -1).split("::")[0]!.toLowerCase();
         const customUrl = customEmojis[rawName];
         if (customUrl) {
@@ -469,15 +540,23 @@ export function CanvasHtmlView({
     }
 
     if (tag === "p") {
+      const cls = (el.getAttribute("class") ?? "").toLowerCase();
+      if (cls.includes("prettyprint")) {
+        return (
+          <pre key={key} className="canvas-pre">
+            <code>{el.textContent ?? ""}</code>
+          </pre>
+        );
+      }
       const rawText = (el.textContent ?? "").trim();
-      if (!rawText && !el.querySelector("img, a, control, object")) {
+      if (!rawText && !el.querySelector("img, a, lnk, control, object")) {
         return null;
       }
-      // If a paragraph holds ONLY a bare linked Canvas ID (`F09DZULDCDV`), render it cleanly as a chip!
-      if (BARE_FILE_ID_RE.test(rawText) && linkedFiles[rawText]) {
+      // If a paragraph holds ONLY a bare linked/self Canvas ID (`F09QHHRL2M8`), render it cleanly as a chip!
+      if (BARE_FILE_ID_RE.test(rawText) && (linkedFiles[rawText] || (currentFileId && rawText === currentFileId))) {
         return (
           <div key={key} className="canvas-chip-line">
-            {renderFileChip(rawText, linkedFiles[rawText]!.permalink ?? undefined, `${key}-chip`)}
+            {renderSelfOrFileChip(rawText, linkedFiles[rawText]?.permalink ?? undefined, `${key}-chip`)}
           </div>
         );
       }
@@ -527,7 +606,7 @@ export function CanvasHtmlView({
     }
 
     if (tag === "ul") {
-      const checklist = isChecklistContainer(el);
+      const checklist = inChecklist || isChecklistContainer(el);
       return (
         <ul key={key} className={checklist ? "canvas-checklist" : "canvas-ul"}>
           {renderChildren(el, key, checklist)}
@@ -596,8 +675,8 @@ export function CanvasHtmlView({
       );
     }
 
-    // Links, Canvas chips, and channel/user links.
-    if (tag === "a") {
+    // Links (`<a>` and Slack Quip's custom `<lnk href="...">`), Canvas chips, and channel/user links.
+    if (tag === "a" || tag === "lnk") {
       const rawHref =
         el.getAttribute("href") ??
         el.getAttribute("data-href") ??
@@ -609,8 +688,13 @@ export function CanvasHtmlView({
         el.getAttribute("data-file-id") ||
         extractFileIdFromHref(rawHref) ||
         (resolvedUrl ? extractFileIdFromHref(resolvedUrl) : null) ||
-        (BARE_FILE_ID_RE.test(rawText) && linkedFiles[rawText] ? rawText : null);
+        (BARE_FILE_ID_RE.test(rawText) && (linkedFiles[rawText] || (currentFileId && rawText === currentFileId))
+          ? rawText
+          : null);
 
+      if (fileId && !resolvedUrl && currentFileId && fileId === currentFileId) {
+        return renderSelfOrFileChip(fileId, undefined, key);
+      }
       if (fileId && (linkedFiles[fileId] || SLACK_FILE_URL_RE.test(resolvedUrl ?? "") || RELATIVE_SLACK_FILE_RE.test(rawHref))) {
         const chipLabel =
           linkedFiles[fileId]?.title || (rawText && rawText !== fileId ? rawText : fileId);
@@ -653,11 +737,26 @@ export function CanvasHtmlView({
       return <span key={key}>{renderChildren(el, key)}</span>;
     }
 
-    // Images — only render hydrated CSP-safe `data:` URLs (never external URLs).
+    // Images — distinguish Slack inline emoji `<img>` (`data-is-slack`, `emoji-assets`, `emoji.slack-edge.com`)
+    // from real block content images; only render hydrated CSP-safe `data:` URLs (never external URLs).
     if (tag === "img") {
       const src = el.getAttribute("src") ?? "";
       const rawAlt = (el.getAttribute("alt") ?? "").trim();
       const altName = rawAlt.replace(/^:+|:+$/g, "").toLowerCase();
+      const isSlackEmojiTag =
+        el.hasAttribute("data-is-slack") ||
+        (el.getAttribute("class") ?? "").toLowerCase().includes("emoji") ||
+        src.includes("production-standard-emoji-assets") ||
+        src.includes("emoji.slack-edge.com");
+
+      // Prefer native Unicode glyph for standard Slack emojis (crisp at every font zoom, inline).
+      if (isSlackEmojiTag && altName) {
+        const unicode = resolveSlackEmoji(altName);
+        if (unicode && !customEmojis[altName]) {
+          return <span key={key} className="canvas-unicode-emoji">{unicode}</span>;
+        }
+      }
+
       const dataUrl =
         (src.startsWith("data:image/") ? src : inlineImages[src]) ??
         (altName ? customEmojis[altName] : undefined);
@@ -667,10 +766,7 @@ export function CanvasHtmlView({
         }
         return null;
       }
-      const isEmoji =
-        (el.getAttribute("class") ?? "").toLowerCase().includes("emoji") ||
-        src.includes("emoji.slack-edge.com") ||
-        Boolean(altName && customEmojis[altName]);
+      const isEmoji = isSlackEmojiTag || Boolean(altName && customEmojis[altName]);
       return (
         <img
           key={key}
@@ -681,14 +777,20 @@ export function CanvasHtmlView({
       );
     }
 
-    // Slack/Quip date pills (`<time>`, `<control>`, or `<span class="date">`).
+    // Slack/Quip controls (`<time>`, `<control>`, `<object>`): emojis, section links, dates, mentions.
     if (tag === "time" || tag === "control" || tag === "object") {
       const rawText = (el.textContent ?? "").trim();
+      const emojiImg = el.querySelector("img[data-is-slack], img.emoji");
+      if (emojiImg && (!rawText || /^:[a-z0-9_+-]+:$/i.test(rawText))) {
+        return renderNode(emojiImg, `${key}-emoji`, false);
+      }
       const fileId =
         el.getAttribute("data-file-id") ||
-        (BARE_FILE_ID_RE.test(rawText) && linkedFiles[rawText] ? rawText : null);
+        (BARE_FILE_ID_RE.test(rawText) && (linkedFiles[rawText] || (currentFileId && rawText === currentFileId))
+          ? rawText
+          : null);
       if (fileId) {
-        return renderFileChip(fileId, linkedFiles[fileId]?.permalink ?? undefined, key);
+        return renderSelfOrFileChip(fileId, linkedFiles[fileId]?.permalink ?? undefined, key);
       }
       const controlHref = resolveHref(
         el.getAttribute("href") ?? el.getAttribute("data-href") ?? el.getAttribute("data-url"),
@@ -723,9 +825,24 @@ export function CanvasHtmlView({
       return <span key={key}>{renderChildren(el, key)}</span>;
     }
 
-    // Semantic wrapper divs (Quip uses `data-section-style` on container divs).
+    // Semantic wrapper divs (Quip uses `class="flexbox"`/`flexbox-column` and `data-section-style`).
     if (tag === "div" || tag === "section" || tag === "article" || tag === "main" || tag === "header") {
+      const cls = (el.getAttribute("class") ?? "").toLowerCase();
       const sectionStyle = el.getAttribute("data-section-style") ?? "";
+      if (cls.split(/\s+/).includes("flexbox")) {
+        return (
+          <div key={key} className="canvas-flexbox">
+            {renderChildren(el, key, inChecklist)}
+          </div>
+        );
+      }
+      if (cls.split(/\s+/).includes("flexbox-column")) {
+        return (
+          <div key={key} className="canvas-flexbox-column">
+            {renderChildren(el, key, inChecklist)}
+          </div>
+        );
+      }
       if (sectionStyle === "7") {
         // Quip checklist wrapper div — mark descendants as checklist if not already inside <ul>.
         const hasUl = !!el.querySelector(":scope > ul");

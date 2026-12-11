@@ -486,6 +486,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
                 {snapshot.contentHtml ? (
                   <CanvasHtmlView
                     html={snapshot.contentHtml}
+                    currentFileId={file.id}
                     users={snapshot.users}
                     channels={snapshot.channels}
                     linkedFiles={snapshot.linkedFiles}
@@ -496,6 +497,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
                     onOpenFile={(targetId, url) =>
                       send({ op: "openFile", fileId: targetId, url: url ?? null, split: false })
                     }
+                    onJumpToHeading={jumpToHeading}
                   />
                 ) : (
                   <SlackMarkdown

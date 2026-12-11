@@ -102,6 +102,8 @@ pub struct CachedFileContent {
     #[serde(default)]
     pub linked_files: BTreeMap<String, crate::model::LinkedFileRef>,
     #[serde(default)]
+    pub resolved_channels: BTreeMap<String, String>,
+    #[serde(default)]
     pub custom_emojis: BTreeMap<String, String>,
     #[serde(default)]
     pub missing_scope: Option<String>,
@@ -1444,12 +1446,17 @@ impl SlackState {
         {
             user_profiles.insert(file.user_id.clone(), view);
         }
-        let channels = self
+        let mut channels: BTreeMap<String, String> = self
             .persisted
             .conversations
             .iter()
             .map(|(id, c)| (id.clone(), c.name.clone()))
             .collect();
+        if let Some(c) = cached {
+            for (cid, cname) in &c.resolved_channels {
+                channels.entry(cid.clone()).or_insert_with(|| cname.clone());
+            }
+        }
         let workspace_host = self
             .persisted
             .workspace

@@ -481,6 +481,7 @@ pub fn extract_canvas_image_urls(html: &str) -> Vec<String> {
             if tag_name == "img"
                 && let Some(src) = extract_html_attr(body, "src")
                 && src.starts_with("https://")
+                && !src.contains("production-standard-emoji-assets")
                 && !out.iter().any(|u| u == &src)
             {
                 out.push(src);
@@ -488,6 +489,48 @@ pub fn extract_canvas_image_urls(html: &str) -> Vec<String> {
         } else {
             i = html[i..].find('<').map(|o| i + o).unwrap_or(len);
         }
+    }
+    out
+}
+
+/// Extracts distinct Slack channel IDs (`#C[A-Z0-9]{8,12}` or `/archives/C...`) referenced in Canvas HTML.
+pub fn extract_canvas_channel_ids(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let start = if bytes[i] == b'#' && i + 10 <= len && matches!(bytes[i + 1], b'C' | b'G') {
+            Some(i + 1)
+        } else if bytes[i..].starts_with(b"/archives/")
+            && i + 19 <= len
+            && matches!(bytes[i + 10], b'C' | b'G')
+        {
+            Some(i + 10)
+        } else {
+            None
+        };
+        if let Some(s) = start {
+            let mut j = s + 1;
+            let mut digits = 0usize;
+            while j < len && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit()) {
+                if bytes[j].is_ascii_digit() {
+                    digits += 1;
+                }
+                j += 1;
+            }
+            let tok_len = j - s;
+            let right_boundary = j == len || !bytes[j].is_ascii_alphanumeric();
+            if right_boundary && (9..=13).contains(&tok_len) && digits >= 2 {
+                let cid = &html[s..j];
+                if !out.iter().any(|existing| existing == cid) {
+                    out.push(cid.to_owned());
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
     }
     out
 }
@@ -1028,7 +1071,7 @@ pub fn canvas_html_to_markdown(html: &str) -> String {
                         }
                     }
                 }
-                ("a", false) => {
+                ("a" | "lnk", false) => {
                     let href = extract_html_attr(body, "href");
                     if href
                         .as_deref()
@@ -1040,7 +1083,7 @@ pub fn canvas_html_to_markdown(html: &str) -> String {
                         link_stack.push(None);
                     }
                 }
-                ("a", true) => {
+                ("a" | "lnk", true) => {
                     if let Some(Some(href)) = link_stack.pop() {
                         out.push_str(&format!("]({href})"));
                     }
@@ -1286,6 +1329,10 @@ mod tests {
         assert_eq!(
             extract_canvas_user_ids(html),
             vec!["U09E199MT9R", "U0B5Z9KFHR6", "U01234567AB"]
+        );
+        assert_eq!(
+            extract_canvas_channel_ids("<p>See #C0AA0FZNQ4X — and /archives/C07H0H1RD5F</p>"),
+            vec!["C0AA0FZNQ4X", "C07H0H1RD5F"]
         );
         assert_eq!(
             extract_canvas_file_ids("Docs — “linked” 🚀 F09DZULDCDV", "F0000000001"),

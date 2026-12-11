@@ -2596,6 +2596,30 @@ textarea:focus-visible {
   margin-bottom: 5px;
 }
 
+/* Native Slack Canvas side-by-side column layouts (<div class="flexbox"><div class="flexbox-column">) */
+.canvas-flexbox {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 28px;
+  align-items: flex-start;
+  margin: 10px 0 14px;
+}
+
+.canvas-flexbox-column {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.canvas-flexbox-column > :first-child {
+  margin-top: 0;
+}
+
+.canvas-unicode-emoji {
+  display: inline;
+  font-size: 1.05em;
+  line-height: 1;
+}
+
 /* Native Slack Canvas tables & 2-column section layout tables */
 .canvas-table-wrap {
   width: 100%;
