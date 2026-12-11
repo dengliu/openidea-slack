@@ -200,6 +200,10 @@ pub enum FileTabCommand {
     SaveCanvas {
         markdown: String,
     },
+    SetCanvasFontSize {
+        #[serde(default)]
+        font_size: Option<u8>,
+    },
     CopyText {
         text: String,
     },

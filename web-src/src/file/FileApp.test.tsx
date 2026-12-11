@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { FileTabSnapshot } from "../shared/types";
@@ -209,5 +209,65 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
       url: "https://microsoft-ai.enterprise.slack.com/docs/T1/F09DZULDCDV",
       split: false,
     });
+  });
+
+  it("supports Cmd+=, Cmd+-, and Cmd+0 to adjust and reset Canvas font size", () => {
+    const { posted } = installBridge();
+    const { container } = render(<FileApp initialSnapshot={demoCanvasSnapshot()} />);
+    const root = container.querySelector(".file-tab") as HTMLElement;
+    expect(root.style.getPropertyValue("--canvas-font-size")).toBe("14px");
+
+    fireEvent.keyDown(window, { key: "=", metaKey: true });
+    expect(root.style.getPropertyValue("--canvas-font-size")).toBe("15px");
+    expect(screen.getByRole("status")).toHaveTextContent("15px");
+    expect(posted).toContainEqual({ op: "setCanvasFontSize", fontSize: 15 });
+
+    fireEvent.keyDown(window, { key: "-", metaKey: true });
+    fireEvent.keyDown(window, { key: "-", metaKey: true });
+    expect(root.style.getPropertyValue("--canvas-font-size")).toBe("13px");
+    expect(posted).toContainEqual({ op: "setCanvasFontSize", fontSize: 13 });
+
+    fireEvent.keyDown(window, { key: "0", metaKey: true });
+    expect(root.style.getPropertyValue("--canvas-font-size")).toBe("14px");
+    expect(posted).toContainEqual({ op: "setCanvasFontSize", fontSize: null });
+  });
+
+  it("deduplicates custom emoji img + fallback shortcode, decodes HTML entities in title, and resolves bare @U mentions", () => {
+    installBridge();
+    render(
+      <FileApp
+        initialSnapshot={demoCanvasSnapshot({
+          file: {
+            ...demoCanvasSnapshot().file,
+            title: ":slack: Slack, :linear: Linear &amp; :claude: Claude Support Hub",
+          },
+          contentHtml: `
+            <h1><span class="emoji"><img class="emoji" src="https://emoji.slack-edge.com/T1/slack/1.png" alt=":slack:" />:slack:</span> Slack, <img class="emoji" src="https://emoji.slack-edge.com/T1/linear/1.png" alt="linear" />:linear: Linear &amp; :claude: Claude</h1>
+            <p>Owner: @U09E199MT9R</p>
+          `,
+          users: { U09E199MT9R: "Jane Doe" },
+          customEmojis: {
+            slack: "data:image/png;base64,iVBORw0KGgo=",
+            linear: "data:image/png;base64,iVBORw0KGgo=",
+            claude: "data:image/png;base64,iVBORw0KGgo=",
+          },
+          inlineImages: {
+            "https://emoji.slack-edge.com/T1/slack/1.png": "data:image/png;base64,iVBORw0KGgo=",
+            "https://emoji.slack-edge.com/T1/linear/1.png": "data:image/png;base64,iVBORw0KGgo=",
+          },
+        })}
+      />,
+    );
+
+    // Header title and H1 both decode `&amp;` -> `&`.
+    expect(screen.getAllByText(/Linear &/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText(/&amp;/)).not.toBeInTheDocument();
+
+    // H1 must contain EXACTLY 3 custom emoji icons (never doubled to 6!).
+    const h1 = screen.getByRole("heading", { level: 1 });
+    expect(h1.querySelectorAll("img.canvas-custom-emoji").length).toBe(3);
+
+    // Bare `@U09E199MT9R` resolves to `@Jane Doe`!
+    expect(screen.getByText("@Jane Doe")).toBeInTheDocument();
   });
 });

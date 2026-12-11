@@ -184,6 +184,7 @@ export interface SidebarSnapshot {
   files?: SlackFile[];
   recentFileIds?: string[];
   filesMissingScope?: string | null;
+  customEmojis?: Record<string, string>;
 }
 
 export type SlackFileKind = "canvas" | "pdf" | "image" | "code" | "document" | "other";
@@ -239,6 +240,7 @@ export interface FileTabSnapshot {
   lastError?: string | null;
   users: Record<string, string>;
   userProfiles?: Record<string, UserView>;
+  canvasFontSize?: number | null;
   demoMode: boolean;
 }
 

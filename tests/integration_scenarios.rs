@@ -4125,4 +4125,34 @@ fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
         )
         .unwrap();
     assert!(plugin.state.file_tab_snapshot("F_RFC_99").file.is_starred);
+
+    // 5. Canvas font zoom (`Cmd+=` / `Cmd+-` / `Cmd+0`) clamps to `10..=28`, persists, and updates snapshot.
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_RFC_99",
+                r#"{"op":"setCanvasFontSize","fontSize":18}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        plugin.state.file_tab_snapshot("F_RFC_99").canvas_font_size,
+        Some(18)
+    );
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_RFC_99",
+                r#"{"op":"setCanvasFontSize","fontSize":99}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        plugin.state.file_tab_snapshot("F_RFC_99").canvas_font_size,
+        Some(28)
+    );
 }

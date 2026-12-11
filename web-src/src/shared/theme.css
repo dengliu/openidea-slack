@@ -2553,12 +2553,12 @@ textarea:focus-visible {
   max-width: 920px;
   margin: 0 auto;
   padding: 28px 36px 56px;
-  font-size: 14px;
+  font-size: var(--canvas-font-size, 14px);
   line-height: 1.6;
 }
 
 .canvas-doc h1 {
-  font-size: 26px;
+  font-size: 1.85em;
   font-weight: 700;
   line-height: 1.25;
   margin: 0 0 14px;
@@ -2570,14 +2570,14 @@ textarea:focus-visible {
 }
 
 .canvas-doc h2 {
-  font-size: 18px;
+  font-size: 1.3em;
   font-weight: 650;
   margin: 22px 0 10px;
   color: var(--fg-strong);
 }
 
 .canvas-doc h3 {
-  font-size: 15.5px;
+  font-size: 1.12em;
   font-weight: 600;
   margin: 16px 0 8px;
   color: var(--fg-strong);
@@ -2610,7 +2610,7 @@ textarea:focus-visible {
   width: 100%;
   border-collapse: collapse;
   table-layout: auto;
-  font-size: 13.5px;
+  font-size: 0.96em;
   line-height: 1.55;
 }
 
@@ -2665,7 +2665,7 @@ textarea:focus-visible {
 .canvas-layout-table td h2,
 .canvas-layout-table td h3,
 .canvas-layout-table td h4 {
-  font-size: 15px;
+  font-size: 1.07em;
   font-weight: 650;
   margin: 0 0 6px;
   padding: 0;
@@ -2739,7 +2739,7 @@ textarea:focus-visible {
   border-radius: var(--radius-sm);
   background: color-mix(in srgb, var(--link) 12%, transparent);
   color: var(--link);
-  font-size: 13.5px;
+  font-size: 0.96em;
   font-weight: 500;
   line-height: 1.45;
   cursor: pointer;
@@ -2784,7 +2784,7 @@ textarea:focus-visible {
   border-radius: var(--radius-sm);
   background: var(--bg-elevated);
   border: 1px solid var(--border);
-  font-size: 12.5px;
+  font-size: 0.9em;
   font-weight: 500;
   color: var(--fg);
   vertical-align: baseline;
@@ -2815,7 +2815,7 @@ textarea:focus-visible {
   background: var(--bg-elevated);
   overflow-x: auto;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 0.9em;
 }
 
 .canvas-doc hr {
@@ -2844,7 +2844,7 @@ textarea:focus-visible {
   background: var(--bg-elevated);
   color: var(--fg);
   font-family: var(--font-mono);
-  font-size: 13px;
+  font-size: max(11px, calc(var(--canvas-font-size, 14px) - 1px));
   line-height: 1.55;
 }
 
@@ -2904,7 +2904,7 @@ textarea:focus-visible {
   border: 1px solid var(--border);
   background: var(--bg-elevated);
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: max(10px, calc(var(--canvas-font-size, 14px) - 1px));
   line-height: 1.55;
   white-space: pre;
   overflow-x: auto;

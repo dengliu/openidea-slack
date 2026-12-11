@@ -82,7 +82,8 @@ impl SlackPlugin {
         }
 
         let snap = self.state.tab_snapshot(key);
-        let mut tab = WebTab::new(key.tab_id(), &key_str, &snap.title);
+        let tab_title = slack_files::format_tab_title(&snap.title);
+        let mut tab = WebTab::new(key.tab_id(), &key_str, &tab_title);
         tab.params = Some(
             serde_json::json!({
                 "tabKey": key_str,
@@ -3496,6 +3497,55 @@ impl SlackPlugin {
         if !collected.is_empty() {
             self.state.upsert_files(collected);
         }
+
+        // Lazily resolve unknown file author user IDs so the Files hub shows real display names.
+        let author_ids: Vec<String> = self
+            .state
+            .persisted
+            .files
+            .values()
+            .map(|f| f.user_id.clone())
+            .filter(|uid| !uid.is_empty() && !self.state.persisted.users.contains_key(uid))
+            .collect();
+        let mut resolved_authors = 0usize;
+        for uid in author_ids {
+            if self.state.persisted.users.contains_key(&uid) || resolved_authors >= 15 {
+                continue;
+            }
+            resolved_authors += 1;
+            if let Ok(profile) = slack_api::fetch_user_info(ws_host.as_deref(), &uid) {
+                self.state.persisted.users.insert(uid, profile);
+            }
+        }
+
+        // Hydrate custom workspace emojis referenced in file titles (e.g. `:slack:`, `:linear:`, `:claude:`, `:mai:`).
+        let mut title_blob = String::new();
+        for f in self.state.persisted.files.values() {
+            title_blob.push_str(&f.title);
+            title_blob.push(' ');
+        }
+        let title_emojis = slack_files::extract_custom_emoji_names(&title_blob);
+        if !title_emojis.is_empty() {
+            if !self.state.custom_emojis_fetched {
+                self.state.custom_emojis_fetched = true;
+                if let Ok(map) = slack_api::list_custom_emojis(ws_host.as_deref()) {
+                    self.state.custom_emoji_urls = map;
+                }
+            }
+            let mut fetched = 0usize;
+            for name in title_emojis {
+                if self.state.custom_emoji_data_urls.contains_key(&name) || fetched >= 16 {
+                    continue;
+                }
+                if let Some(url) = self.state.custom_emoji_urls.get(&name).cloned() {
+                    fetched += 1;
+                    if let Some(data_url) = slack_api::fetch_slack_asset_data_url(&url) {
+                        self.state.custom_emoji_data_urls.insert(name, data_url);
+                    }
+                }
+            }
+        }
+
         self.state.save();
     }
 
@@ -3675,13 +3725,15 @@ impl SlackPlugin {
         self.state.save();
 
         let tab_key = format!("file:{fid}");
-        let initial_title = self
-            .state
-            .persisted
-            .files
-            .get(fid)
-            .map(|f| f.title.clone())
-            .unwrap_or_else(|| format!("Slack File {fid}"));
+        let initial_title = slack_files::format_tab_title(
+            &self
+                .state
+                .persisted
+                .files
+                .get(fid)
+                .map(|f| f.title.clone())
+                .unwrap_or_else(|| format!("Slack File {fid}")),
+        );
         let mut tab = WebTab::new(FILE_TAB_ID, &tab_key, &initial_title);
         tab.params = Some(
             serde_json::json!({
@@ -3700,17 +3752,18 @@ impl SlackPlugin {
         self.state.open_file_tabs.insert(fid.to_owned());
 
         self.load_file_content(fid, false);
-        if let Some(updated_title) = self.state.persisted.files.get(fid).map(|f| f.title.clone())
-            && updated_title != initial_title
-        {
-            let _ = host::update_web_tab(
-                FILE_TAB_ID,
-                &tab_key,
-                &WebTabPatch {
-                    title: Some(updated_title),
-                    ..WebTabPatch::default()
-                },
-            );
+        if let Some(updated_raw) = self.state.persisted.files.get(fid).map(|f| f.title.clone()) {
+            let updated_title = slack_files::format_tab_title(&updated_raw);
+            if updated_title != initial_title {
+                let _ = host::update_web_tab(
+                    FILE_TAB_ID,
+                    &tab_key,
+                    &WebTabPatch {
+                        title: Some(updated_title),
+                        ..WebTabPatch::default()
+                    },
+                );
+            }
         }
         self.push_file_tab_snapshot(fid);
         self.push_sidebar_snapshot();
@@ -3853,6 +3906,33 @@ impl SlackPlugin {
                             && let Some(data_url) = slack_api::fetch_slack_asset_data_url(cover_url)
                         {
                             content.cover_image_data_url = Some(data_url);
+                        }
+
+                        // Resolve Canvas author + `@U...` mentions via `users.info` so owners render as real names.
+                        let mut mention_uids = slack_files::extract_canvas_user_ids(&clean_html);
+                        if !file.user_id.is_empty()
+                            && !mention_uids.iter().any(|u| u == &file.user_id)
+                        {
+                            mention_uids.insert(0, file.user_id.clone());
+                        }
+                        let mut fetched_users = 0usize;
+                        for uid in mention_uids {
+                            if self.state.persisted.users.contains_key(&uid) || fetched_users >= 15
+                            {
+                                continue;
+                            }
+                            fetched_users += 1;
+                            if let Ok(profile) =
+                                slack_api::fetch_user_info(ws_host.as_deref(), &uid)
+                            {
+                                self.state.persisted.users.insert(uid, profile);
+                            }
+                        }
+                        if !file.user_id.is_empty()
+                            && let Some(author) = self.state.persisted.users.get(&file.user_id)
+                            && let Some(stored) = self.state.persisted.files.get_mut(file_id)
+                        {
+                            stored.author_name = author.display_name.clone();
                         }
 
                         // Hydrate inline `<img>` assets from Slack hosts into CSP-safe `data:` URLs.
@@ -4099,6 +4179,22 @@ impl SlackPlugin {
             }
             FileTabCommand::Refresh => {
                 self.load_file_content(file_id, true);
+                if let Some(raw_title) = self
+                    .state
+                    .persisted
+                    .files
+                    .get(file_id)
+                    .map(|f| f.title.clone())
+                {
+                    let _ = host::update_web_tab(
+                        FILE_TAB_ID,
+                        &tab_key,
+                        &WebTabPatch {
+                            title: Some(slack_files::format_tab_title(&raw_title)),
+                            ..WebTabPatch::default()
+                        },
+                    );
+                }
                 self.push_file_tab_snapshot(file_id);
                 self.push_sidebar_snapshot();
             }
@@ -4156,6 +4252,14 @@ impl SlackPlugin {
                 );
                 self.push_file_tab_snapshot(file_id);
                 self.push_sidebar_snapshot();
+            }
+            FileTabCommand::SetCanvasFontSize { font_size } => {
+                self.state.persisted.canvas_font_size = font_size.map(|px| px.clamp(10, 28));
+                self.state.save();
+                let open_ids: Vec<String> = self.state.open_file_tabs.iter().cloned().collect();
+                for fid in open_ids {
+                    self.push_file_tab_snapshot(&fid);
+                }
             }
             FileTabCommand::CopyText { text } => {
                 let _ = host::copy_to_clipboard(&text);

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   CanvasIcon,
   CheckIcon,
@@ -84,8 +84,21 @@ export interface FileAppProps {
   initialSnapshot?: FileTabSnapshot | null;
 }
 
+const DEFAULT_CANVAS_FONT_SIZE = 14;
+const MIN_CANVAS_FONT_SIZE = 10;
+const MAX_CANVAS_FONT_SIZE = 28;
+
+function clampCanvasFontSize(px: number): number {
+  return Math.max(MIN_CANVAS_FONT_SIZE, Math.min(MAX_CANVAS_FONT_SIZE, Math.round(px)));
+}
+
 export function FileApp({ initialSnapshot = null }: FileAppProps) {
   const [snapshot, setSnapshot] = useState<FileTabSnapshot | null>(initialSnapshot);
+  const [canvasFontSize, setCanvasFontSize] = useState<number>(() =>
+    clampCanvasFontSize(initialSnapshot?.canvasFontSize ?? DEFAULT_CANVAS_FONT_SIZE),
+  );
+  const [fontZoomBadgeVisible, setFontZoomBadgeVisible] = useState(false);
+  const fontZoomTimerRef = useRef<number | null>(null);
   const [editing, setEditing] = useState(false);
   const [draftMd, setDraftMd] = useState("");
   const [saving, setSaving] = useState(false);
@@ -104,6 +117,11 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
           setErrorMsg(msg.snapshot.lastError ?? null);
+          if (msg.snapshot.canvasFontSize !== undefined) {
+            setCanvasFontSize(
+              clampCanvasFontSize(msg.snapshot.canvasFontSize ?? DEFAULT_CANVAS_FONT_SIZE),
+            );
+          }
         } else if (msg.type === "saved") {
           setSaving(false);
           setEditing(false);
@@ -125,6 +143,80 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
     });
     send({ op: "ready" });
   }, []);
+
+  const stepCanvasFontSize = useCallback((delta: -1 | 0 | 1) => {
+    setCanvasFontSize((prev) => {
+      const next = delta === 0 ? DEFAULT_CANVAS_FONT_SIZE : clampCanvasFontSize(prev + delta);
+      send({
+        op: "setCanvasFontSize",
+        fontSize: next === DEFAULT_CANVAS_FONT_SIZE ? null : next,
+      });
+      return next;
+    });
+    setFontZoomBadgeVisible(true);
+    if (fontZoomTimerRef.current !== null) {
+      window.clearTimeout(fontZoomTimerRef.current);
+    }
+    fontZoomTimerRef.current = window.setTimeout(() => {
+      setFontZoomBadgeVisible(false);
+      fontZoomTimerRef.current = null;
+    }, 1800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (fontZoomTimerRef.current !== null) {
+        window.clearTimeout(fontZoomTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Keyboard shortcuts: Cmd/Ctrl + `=` / `+`, `-` / `_`, `0` zoom Canvas/File font size.
+  useEffect(() => {
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey) {
+        if (e.key === "=" || e.key === "+" || e.code === "Equal" || e.code === "NumpadAdd") {
+          e.preventDefault();
+          e.stopPropagation();
+          stepCanvasFontSize(1);
+          return;
+        }
+        if (e.key === "-" || e.key === "_" || e.code === "Minus" || e.code === "NumpadSubtract") {
+          e.preventDefault();
+          e.stopPropagation();
+          stepCanvasFontSize(-1);
+          return;
+        }
+        if (e.key === "0" || e.code === "Digit0" || e.code === "Numpad0") {
+          e.preventDefault();
+          e.stopPropagation();
+          stepCanvasFontSize(0);
+          return;
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [stepCanvasFontSize]);
+
+  // Also intercept host-initiated View -> Zoom (`fontZoomDelta`) so toolbar/outline stay crisp.
+  useEffect(() => {
+    const onHostMessage = (e: MessageEvent) => {
+      const m = e.data as { tag?: string; fontZoomDelta?: number } | null;
+      if (!m || m.tag !== "openidea-view") return;
+      if (m.fontZoomDelta === -1 || m.fontZoomDelta === 0 || m.fontZoomDelta === 1) {
+        const clearZoom = () => {
+          document.documentElement.style.zoom = "";
+          document.documentElement.style.removeProperty("zoom");
+        };
+        clearZoom();
+        queueMicrotask(clearZoom);
+        stepCanvasFontSize(m.fontZoomDelta);
+      }
+    };
+    window.addEventListener("message", onHostMessage);
+    return () => window.removeEventListener("message", onHostMessage);
+  }, [stepCanvasFontSize]);
 
   const outline = useMemo(() => {
     if (snapshot?.contentHtml) return extractHtmlOutline(snapshot.contentHtml);
@@ -173,7 +265,24 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   };
 
   return (
-    <div className="file-tab">
+    <div
+      className="file-tab"
+      style={{ "--canvas-font-size": `${canvasFontSize}px` } as CSSProperties}
+    >
+      {fontZoomBadgeVisible && (
+        <div className="font-zoom-pill" role="status" aria-live="polite">
+          <span>{canvasFontSize}px</span>
+          {canvasFontSize !== DEFAULT_CANVAS_FONT_SIZE && (
+            <button
+              type="button"
+              className="font-zoom-reset"
+              onClick={() => stepCanvasFontSize(0)}
+            >
+              Reset
+            </button>
+          )}
+        </div>
+      )}
       <header className="file-header">
         <div className="file-header-main">
           <button

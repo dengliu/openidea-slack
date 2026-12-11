@@ -584,6 +584,8 @@ pub struct SidebarSnapshot {
     pub recent_file_ids: Vec<String>,
     #[serde(default)]
     pub files_missing_scope: Option<String>,
+    #[serde(default)]
+    pub custom_emojis: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -681,6 +683,8 @@ pub struct FileTabSnapshot {
     pub last_error: Option<String>,
     pub users: BTreeMap<String, String>,
     pub user_profiles: BTreeMap<String, UserView>,
+    #[serde(default)]
+    pub canvas_font_size: Option<u8>,
     pub demo_mode: bool,
 }
 

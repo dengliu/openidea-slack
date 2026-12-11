@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Avatar } from "../shared/Avatar";
 import { resolveSlackEmoji } from "../shared/emoji";
 import {
@@ -160,6 +160,45 @@ function formatFileEditedAgo(epochSec: number): string {
   if (days === 1) return "yesterday";
   if (days < 30) return `${days}d ago`;
   return new Date(epochSec * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function renderFileTitleWithEmojis(
+  raw: string,
+  customEmojis: Record<string, string> = {},
+): ReactNode[] {
+  const decoded = raw
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&apos;", "'");
+  const re = /:([a-z0-9_+-]+(?:::skin-tone-\d)?):/gi;
+  const out: ReactNode[] = [];
+  let last = 0;
+  let idx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(decoded)) !== null) {
+    if (m.index > last) out.push(decoded.slice(last, m.index));
+    const name = m[1]!.split("::")[0]!.toLowerCase();
+    const customUrl = customEmojis[name];
+    if (customUrl) {
+      out.push(
+        <img
+          key={`fe-${idx++}`}
+          className="canvas-custom-emoji"
+          src={customUrl}
+          alt={`:${name}:`}
+          title={`:${name}:`}
+        />,
+      );
+    } else {
+      out.push(resolveSlackEmoji(m[0]) ?? m[0]);
+    }
+    last = m.index + m[0].length;
+  }
+  if (last < decoded.length) out.push(decoded.slice(last));
+  return out;
 }
 
 function SidebarFileGlyph({ file }: { file: SlackFile }) {
@@ -716,7 +755,9 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                     <SidebarFileGlyph file={f} />
                   </span>
                   <div className="file-row-main">
-                    <div className="file-row-title">{f.title}</div>
+                    <div className="file-row-title">
+                      {renderFileTitleWithEmojis(f.title, snapshot.customEmojis)}
+                    </div>
                     <div className="file-row-meta">
                       <span>{f.isCanvas ? "Canvas" : f.prettyType}</span>
                       {f.authorName && <span>· {f.authorName}</span>}

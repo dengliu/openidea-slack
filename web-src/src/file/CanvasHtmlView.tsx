@@ -57,7 +57,17 @@ function resolveHref(raw: string | null | undefined, workspaceHost?: string | nu
   return null;
 }
 
-/** Renders a plain text string with resolved standard Unicode emojis and custom workspace emoji images. */
+function decodeHtmlEntities(text: string): string {
+  return text
+    .replaceAll("&amp;", "&")
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"')
+    .replaceAll("&#39;", "'")
+    .replaceAll("&apos;", "'");
+}
+
+/** Renders a plain text string with decoded HTML entities, standard Unicode emojis, and custom workspace emoji images. */
 export function EmojiText({
   text,
   customEmojis = {},
@@ -65,7 +75,7 @@ export function EmojiText({
   text: string;
   customEmojis?: Record<string, string>;
 }) {
-  return <>{renderEmojiTokens(text, customEmojis, "et")}</>;
+  return <>{renderEmojiTokens(decodeHtmlEntities(text), customEmojis, "et")}</>;
 }
 
 function renderEmojiTokens(
@@ -237,9 +247,9 @@ export function CanvasHtmlView({
   };
 
   const renderRichTextString = (text: string, keyPrefix: string): ReactNode[] => {
-    // Match bare URLs, Slack user/channel mentions, bare Slack file IDs, and :emoji: shortcodes.
+    // Match bare URLs, Slack `<@U...>` or bare `@U...` mentions, `<#C...|name>`, bare Slack file IDs, and `:emoji:`.
     const tokenRe =
-      /(https?:\/\/[^\s<)]+)|(<@[A-Z0-9_]+(?:\|[^>]+)?>)|(<#[A-Z0-9_]+\|[^>]+>)|\b(F[A-Z0-9]{8,12})\b|(:[a-z0-9_+-]+(?:::skin-tone-\d)?:)/gi;
+      /(https?:\/\/[^\s<)]+)|(<@[A-Z0-9_]+(?:\|[^>]+)?>)|(<#[A-Z0-9_]+\|[^>]+>)|(@U[A-Z0-9]{8,12}\b)|\b(F[A-Z0-9]{8,12})\b|(:[a-z0-9_+-]+(?:::skin-tone-\d)?:)/gi;
     const nodes: ReactNode[] = [];
     let last = 0;
     let idx = 0;
@@ -294,13 +304,21 @@ export function CanvasHtmlView({
           </span>,
         );
       } else if (m[4]) {
-        const fid = m[4];
+        const uid = m[4].slice(1);
+        const label = users[uid] || uid;
+        nodes.push(
+          <span key={key} className="md-mention">
+            @{label}
+          </span>,
+        );
+      } else if (m[5]) {
+        const fid = m[5];
         if (linkedFiles[fid]) {
           nodes.push(renderFileChip(fid, linkedFiles[fid]!.permalink ?? undefined, key));
         } else {
           nodes.push(fid);
         }
-      } else if (m[5]) {
+      } else if (m[6]) {
         const rawName = full.slice(1, -1).split("::")[0]!.toLowerCase();
         const customUrl = customEmojis[rawName];
         if (customUrl) {
@@ -327,6 +345,26 @@ export function CanvasHtmlView({
     return nodes;
   };
 
+  const extractEmojiAltFromElement = (node: Node): string | null => {
+    if (node.nodeType !== Node.ELEMENT_NODE) return null;
+    const el = node as Element;
+    const tag = el.tagName.toLowerCase();
+    if (tag === "img") {
+      const alt = (el.getAttribute("alt") ?? "").trim().replace(/^:+|:+$/g, "");
+      if (alt && /^[a-z0-9_+-]+$/i.test(alt)) return `:${alt.toLowerCase()}:`;
+      const src = el.getAttribute("src") ?? "";
+      const m = /emoji\.slack-edge\.com\/[^/]+\/([^/]+)\//i.exec(src);
+      if (m) return `:${m[1]!.toLowerCase()}:`;
+    }
+    if (tag === "span" || tag === "control") {
+      const img = el.querySelector("img");
+      if (img) return extractEmojiAltFromElement(img);
+      const raw = (el.textContent ?? "").trim();
+      if (/^:[a-z0-9_+-]+:$/i.test(raw)) return raw.toLowerCase();
+    }
+    return null;
+  };
+
   const renderChildren = (
     parent: Node,
     keyPrefix: string,
@@ -335,13 +373,48 @@ export function CanvasHtmlView({
   ): ReactNode[] => {
     const out: ReactNode[] = [];
     let childIdx = 0;
-    for (const child of Array.from(parent.childNodes)) {
+    let lastEmojiToken: string | null = null;
+    const children = Array.from(parent.childNodes);
+    for (let idx = 0; idx < children.length; idx++) {
+      const child = children[idx]!;
       if (stripWhitespaceText && child.nodeType === Node.TEXT_NODE && !(child.textContent ?? "").trim()) {
+        continue;
+      }
+      // Deduplicate `[emoji element]` immediately followed by `:shortcode:` text node.
+      if (child.nodeType === Node.TEXT_NODE && lastEmojiToken) {
+        const text = child.textContent ?? "";
+        const trimmedStart = text.trimStart();
+        if (trimmedStart.toLowerCase().startsWith(lastEmojiToken)) {
+          const remainder = trimmedStart.slice(lastEmojiToken.length);
+          lastEmojiToken = null;
+          if (remainder) {
+            out.push(
+              <Fragment key={`${keyPrefix}-${childIdx++}`}>
+                {renderRichTextString(remainder, `${keyPrefix}-rem-${childIdx}`)}
+              </Fragment>,
+            );
+          }
+          continue;
+        }
+      }
+      // Deduplicate `:shortcode:` text node immediately followed by `[emoji element]` for the same shortcode.
+      const curEmoji = extractEmojiAltFromElement(child);
+      if (curEmoji && lastEmojiToken === curEmoji) {
+        lastEmojiToken = null;
         continue;
       }
       const rendered = renderNode(child, `${keyPrefix}-${childIdx++}`, inChecklist);
       if (rendered !== null && rendered !== undefined && rendered !== false) {
         out.push(rendered);
+        if (curEmoji) {
+          lastEmojiToken = curEmoji;
+        } else if (child.nodeType === Node.TEXT_NODE) {
+          const tail = (child.textContent ?? "").trimEnd();
+          const m = /(:[a-z0-9_+-]+:)$/i.exec(tail);
+          lastEmojiToken = m ? m[1]!.toLowerCase() : null;
+        } else {
+          lastEmojiToken = null;
+        }
       }
     }
     return out;
@@ -583,23 +656,27 @@ export function CanvasHtmlView({
     // Images — only render hydrated CSP-safe `data:` URLs (never external URLs).
     if (tag === "img") {
       const src = el.getAttribute("src") ?? "";
-      const dataUrl = src.startsWith("data:image/") ? src : inlineImages[src];
+      const rawAlt = (el.getAttribute("alt") ?? "").trim();
+      const altName = rawAlt.replace(/^:+|:+$/g, "").toLowerCase();
+      const dataUrl =
+        (src.startsWith("data:image/") ? src : inlineImages[src]) ??
+        (altName ? customEmojis[altName] : undefined);
       if (!dataUrl) {
-        const alt = el.getAttribute("alt")?.trim();
-        if (alt && /^:[a-z0-9_+-]+:$/.test(alt)) {
-          return <span key={key}>{renderEmojiTokens(alt, customEmojis, key)}</span>;
+        if (altName && /^[a-z0-9_+-]+$/i.test(altName)) {
+          return <span key={key}>{renderEmojiTokens(`:${altName}:`, customEmojis, key)}</span>;
         }
         return null;
       }
       const isEmoji =
         (el.getAttribute("class") ?? "").toLowerCase().includes("emoji") ||
-        src.includes("emoji.slack-edge.com");
+        src.includes("emoji.slack-edge.com") ||
+        Boolean(altName && customEmojis[altName]);
       return (
         <img
           key={key}
           className={isEmoji ? "canvas-custom-emoji" : "canvas-inline-img"}
           src={dataUrl}
-          alt={el.getAttribute("alt") ?? ""}
+          alt={rawAlt || (altName ? `:${altName}:` : "")}
         />
       );
     }
@@ -691,8 +768,14 @@ export function CanvasHtmlView({
           </span>
         );
       }
-      if (cls.includes("emoji") && rawText) {
-        return <span key={key}>{renderEmojiTokens(rawText, customEmojis, key)}</span>;
+      if (cls.includes("emoji")) {
+        const img = el.querySelector("img");
+        if (img && (!rawText || /^:[a-z0-9_+-]+:$/i.test(rawText))) {
+          return renderNode(img, `${key}-img`, false);
+        }
+        if (rawText) {
+          return <span key={key}>{renderEmojiTokens(rawText, customEmojis, key)}</span>;
+        }
       }
       return <span key={key}>{renderChildren(el, key, inChecklist)}</span>;
     }

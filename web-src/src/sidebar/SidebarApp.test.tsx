@@ -369,7 +369,7 @@ describe("SidebarApp", () => {
           files: [
             {
               id: "F_RFC",
-              title: "[RFC] Tachyon CI/CD",
+              title: ":slack: Slack &amp; :robot_face: Tachyon CI/CD",
               name: "rfc.canvas",
               filetype: "quip",
               prettyType: "Canvas",
@@ -406,6 +406,7 @@ describe("SidebarApp", () => {
             },
           ],
           recentFileIds: ["F_RFC"],
+          customEmojis: { slack: "data:image/png;base64,iVBORw0KGgo=" },
         })}
       />,
     );
@@ -413,16 +414,17 @@ describe("SidebarApp", () => {
     // Switch to Files hub tab.
     await user.click(screen.getByRole("tab", { name: /Files/ }));
     expect(screen.getByText("Recently viewed")).toBeInTheDocument();
-    expect(screen.getAllByText("[RFC] Tachyon CI/CD").length).toBeGreaterThan(0);
+    expect(screen.getAllByAltText(":slack:").length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/Slack & 🤖 Tachyon CI\/CD/).length).toBeGreaterThan(0);
     expect(screen.getByText("Architecture Spec.pdf")).toBeInTheDocument();
 
     // Filter to Canvases only.
     await user.click(screen.getByRole("button", { name: "Canvases" }));
-    expect(screen.getByText("[RFC] Tachyon CI/CD")).toBeInTheDocument();
+    expect(screen.getByText(/Slack & 🤖 Tachyon CI\/CD/)).toBeInTheDocument();
     expect(screen.queryByText("Architecture Spec.pdf")).not.toBeInTheDocument();
 
     // Click Canvas row opens it in an OpenIDEA editor tab!
-    await user.click(screen.getByText("[RFC] Tachyon CI/CD"));
+    await user.click(screen.getByText(/Slack & 🤖 Tachyon CI\/CD/));
     expect(posted).toContainEqual({
       op: "openFile",
       fileId: "F_RFC",

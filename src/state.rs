@@ -52,6 +52,9 @@ pub struct PersistedState {
     /// User-configured chat text font size in px (`10..=24`), shared across all Slack chat tabs.
     #[serde(default)]
     pub chat_font_size: Option<u8>,
+    /// User-configured Canvas/File font size in px (`10..=28`), shared across all Slack file tabs.
+    #[serde(default)]
+    pub canvas_font_size: Option<u8>,
     #[serde(default)]
     pub datadog_oauth: Option<crate::model::DatadogOAuthMeta>,
     /// Epoch seconds when the current rotating Slack OAuth access token expires (used for proactive refresh).
@@ -1190,6 +1193,7 @@ impl SlackState {
             files: self.sorted_files(),
             recent_file_ids: self.persisted.recent_file_ids.clone(),
             files_missing_scope: self.persisted.files_missing_scope.clone(),
+            custom_emojis: self.custom_emoji_data_urls.clone(),
         }
     }
 
@@ -1269,6 +1273,11 @@ impl SlackState {
             .cloned()
             .map(|mut f| {
                 f.is_starred = f.is_starred || self.persisted.starred_file_ids.contains(&f.id);
+                if !f.user_id.is_empty()
+                    && let Some(u) = self.persisted.users.get(&f.user_id)
+                {
+                    f.author_name = u.display_name.clone();
+                }
                 f
             })
             .collect();
@@ -1344,6 +1353,7 @@ impl SlackState {
             file,
             users,
             user_profiles,
+            canvas_font_size: self.persisted.canvas_font_size,
             demo_mode: self.persisted.demo_mode,
         }
     }

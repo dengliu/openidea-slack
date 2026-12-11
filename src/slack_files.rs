@@ -180,12 +180,12 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
     let mode = v["mode"].as_str().unwrap_or_default();
     let kind = classify_file_kind(&filetype, &mimetype, mode);
     let is_canvas = kind == SlackFileKind::Canvas;
-    let name = v["name"].as_str().unwrap_or_default().to_owned();
+    let name = decode_html_entities(v["name"].as_str().unwrap_or_default());
     let title = v["title"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(decode_html_entities)
         .or_else(|| (!name.is_empty()).then(|| name.clone()))
         .unwrap_or_else(|| {
             if is_canvas {
@@ -490,6 +490,281 @@ pub fn extract_canvas_image_urls(html: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Extracts distinct Slack user IDs (`@U[A-Z0-9]{8,12}`, `<@U...`, or `/team/U...`) referenced in Canvas HTML.
+pub fn extract_canvas_user_ids(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        let preceded_by_marker = (bytes[i] == b'@' && i + 10 <= len && bytes[i + 1] == b'U')
+            || (html[i..].starts_with("/team/U") && i + 15 <= len);
+        if preceded_by_marker {
+            let start = if bytes[i] == b'@' { i + 1 } else { i + 6 };
+            let mut j = start + 1;
+            let mut digits = 0usize;
+            while j < len && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit()) {
+                if bytes[j].is_ascii_digit() {
+                    digits += 1;
+                }
+                j += 1;
+            }
+            let tok_len = j - start;
+            let right_boundary = j == len || !bytes[j].is_ascii_alphanumeric();
+            if right_boundary && (9..=13).contains(&tok_len) && digits >= 2 {
+                let uid = &html[start..j];
+                if !out.iter().any(|existing| existing == uid) {
+                    out.push(uid.to_owned());
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Resolves standard Slack `:shortcode:` tokens (and common workspace tool icons) to Unicode
+/// emojis for plain-text surfaces like OpenIDEA's native editor tab strip and tooltips.
+pub fn resolve_slack_emoji_unicode(raw_name: &str) -> Option<&'static str> {
+    let name = raw_name
+        .trim()
+        .trim_matches(':')
+        .split("::")
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let emoji = match name.as_str() {
+        // Common reactions & faces
+        "+1" | "thumbsup" => "👍",
+        "-1" | "thumbsdown" => "👎",
+        "eyes" => "👀",
+        "white_check_mark" => "✅",
+        "heavy_check_mark" => "✔️",
+        "ballot_box_with_check" => "☑️",
+        "x" => "❌",
+        "tada" | "party_popper" => "🎉",
+        "rocket" => "🚀",
+        "fire" => "🔥",
+        "heart" => "❤️",
+        "orange_heart" => "🧡",
+        "blue_heart" => "💙",
+        "green_heart" => "💚",
+        "purple_heart" => "💜",
+        "pray" | "folded_hands" => "🙏",
+        "raised_hands" => "🙌",
+        "100" => "💯",
+        "thinking_face" => "🤔",
+        "joy" => "😂",
+        "rofl" => "🤣",
+        "sparkles" => "✨",
+        "clap" => "👏",
+        "wave" => "👋",
+        "smile" => "😄",
+        "grinning" => "😀",
+        "slightly_smiling_face" => "🙂",
+        "wink" => "😉",
+        "blush" => "😊",
+        "sunglasses" => "😎",
+        "star_struck" => "🤩",
+        "partying_face" => "🥳",
+        "mind_blown" | "exploding_head" => "🤯",
+        "saluting_face" => "🫡",
+        "robot_face" | "robot" | "copilot" => "🤖",
+        "brain" => "🧠",
+        "handshake" => "🤝",
+        "muscle" => "💪",
+        "ok_hand" => "👌",
+        "point_right" => "👉",
+        "busts_in_silhouette" => "👥",
+        "bust_in_silhouette" => "👤",
+        // Work, dev, docs & status
+        "computer" | "laptop" => "💻",
+        "desktop_computer" => "🖥️",
+        "keyboard" => "⌨️",
+        "wrench" => "🔧",
+        "hammer" => "🔨",
+        "hammer_and_wrench" => "🛠️",
+        "gear" => "⚙️",
+        "bug" => "🐛",
+        "mag" => "🔍",
+        "bulb" => "💡",
+        "memo" | "pencil" => "📝",
+        "pencil2" => "✏️",
+        "books" => "📚",
+        "book" | "open_book" => "📖",
+        "notebook" => "📓",
+        "bookmark" => "🔖",
+        "pushpin" => "📌",
+        "round_pushpin" => "📍",
+        "paperclip" => "📎",
+        "link" => "🔗",
+        "page_facing_up" => "📄",
+        "clipboard" => "📋",
+        "file_folder" => "📁",
+        "open_file_folder" => "📂",
+        "chart_with_upwards_trend" => "📈",
+        "chart_with_downwards_trend" => "📉",
+        "bar_chart" => "📊",
+        "package" => "📦",
+        "ship" => "🚢",
+        "lock" => "🔒",
+        "unlock" => "🔓",
+        "key" => "🔑",
+        "shield" => "🛡️",
+        "trophy" => "🏆",
+        "dart" | "direct_hit" => "🎯",
+        "calendar" | "date" | "in_a_meeting" => "📅",
+        "spiral_calendar_pad" => "🗓️",
+        "speech_balloon" => "💬",
+        "thought_balloon" => "💭",
+        "megaphone" | "mega" => "📣",
+        "loudspeaker" => "📢",
+        "bell" => "🔔",
+        "alarm_clock" => "⏰",
+        "stopwatch" => "⏱️",
+        "hourglass" => "⌛",
+        "hourglass_flowing_sand" => "⏳",
+        "warning" => "⚠️",
+        "rotating_light" => "🚨",
+        "construction" => "🚧",
+        "no_entry" | "busy" => "⛔",
+        "no_entry_sign" => "🚫",
+        "zap" => "⚡",
+        "star" => "⭐",
+        "star2" | "glowing_star" => "🌟",
+        "large_green_circle" | "green_circle" => "🟢",
+        "large_yellow_circle" | "yellow_circle" => "🟡",
+        "red_circle" => "🔴",
+        "large_blue_circle" | "blue_circle" => "🔵",
+        "purple_circle" => "🟣",
+        "orange_circle" => "🟠",
+        "globe_with_meridians" => "🌐",
+        "earth_americas" => "🌎",
+        "world_map" => "🗺️",
+        "compass" => "🧭",
+        "checkered_flag" => "🏁",
+        "triangular_flag_on_post" => "🚩",
+        "information_source" => "ℹ️",
+        "question" => "❓",
+        "exclamation" => "❗",
+        "envelope" | "email" | "e_mail" => "✉️",
+        "inbox_tray" => "📥",
+        "outbox_tray" => "📤",
+        "gem" => "💎",
+        "crown" => "👑",
+        "gift" => "🎁",
+        "jigsaw" => "🧩",
+        "art" => "🎨",
+        "microscope" => "🔬",
+        "telescope" => "🔭",
+        "test_tube" => "🧪",
+        "satellite" => "📡",
+        "toolbox" => "🧰",
+        // Nature, food & travel
+        "candy" => "🍬",
+        "herb" => "🌿",
+        "seedling" => "🌱",
+        "leaves" => "🍃",
+        "four_leaf_clover" => "🍀",
+        "coffee" => "☕",
+        "tea" => "🍵",
+        "pizza" => "🍕",
+        "cake" => "🍰",
+        "birthday" => "🎂",
+        "house" => "🏠",
+        "house_with_garden" | "wfh" => "🏡",
+        "office" => "🏢",
+        "palm_tree" | "ooo" | "pto" => "🌴",
+        "airplane" => "✈️",
+        "sunny" => "☀️",
+        "rainbow" => "🌈",
+        "ocean" => "🌊",
+        "mountain" => "⛰️",
+        "headphones" | "focus" => "🎧",
+        "zzz" => "💤",
+        // Popular custom workspace / tool icon fallbacks for plain-text tab strips
+        "slack" => "💬",
+        "linear" => "🟣",
+        "claude" => "✴️",
+        "anthropic" => "✴️",
+        "openai" | "chatgpt" => "✨",
+        "github" => "🐙",
+        "datadog" | "dd" => "🐶",
+        "jira" => "🔷",
+        "confluence" => "📘",
+        "notion" => "📓",
+        "figma" => "🎨",
+        "pagerduty" => "📟",
+        "aws" | "azure" | "gcp" => "☁️",
+        "kubernetes" | "k8s" => "☸️",
+        "docker" => "🐳",
+        "python" => "🐍",
+        "rust" => "🦀",
+        "mai" => "🌿",
+        _ => return None,
+    };
+    Some(emoji)
+}
+
+/// Formats a Slack file/canvas/channel title for OpenIDEA's native plain-text tab strip:
+/// decodes HTML entities (`&amp;` -> `&`) and replaces Slack `:shortcode:` tokens with
+/// Unicode emojis.
+pub fn format_tab_title(raw: &str) -> String {
+    let decoded = decode_html_entities(raw);
+    let mut out = String::with_capacity(decoded.len());
+    let bytes = decoded.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b':' {
+            let mut j = i + 1;
+            while j < len
+                && (bytes[j].is_ascii_lowercase()
+                    || bytes[j].is_ascii_digit()
+                    || matches!(bytes[j], b'_' | b'-' | b'+'))
+            {
+                j += 1;
+            }
+            // Handle optional Slack skin-tone modifier (`:thumbsup::skin-tone-3:`)
+            if j + 1 < len && bytes[j] == b':' && decoded[j..].starts_with("::skin-tone-") {
+                let mut k = j + "::skin-tone-".len();
+                while k < len && bytes[k].is_ascii_digit() {
+                    k += 1;
+                }
+                if k < len
+                    && bytes[k] == b':'
+                    && let Some(emoji) = resolve_slack_emoji_unicode(&decoded[i + 1..j])
+                {
+                    out.push_str(emoji);
+                    i = k + 1;
+                    continue;
+                }
+            }
+            if j > i + 1
+                && j - (i + 1) <= 48
+                && j < len
+                && bytes[j] == b':'
+                && let Some(emoji) = resolve_slack_emoji_unicode(&decoded[i + 1..j])
+            {
+                out.push_str(emoji);
+                i = j + 1;
+                continue;
+            }
+        }
+        let ch = decoded[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    let normalized = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        raw.trim().to_owned()
+    } else {
+        normalized
+    }
 }
 
 /// Extracts distinct `:shortcode:` emoji names present in a title or Canvas body.
@@ -1000,5 +1275,31 @@ mod tests {
 
         let emojis = extract_custom_emoji_names(&clean);
         assert_eq!(emojis, vec!["mai", "candy", "herb"]);
+    }
+
+    #[test]
+    fn formats_tab_titles_with_unicode_emojis_and_decoded_entities() {
+        assert_eq!(
+            format_tab_title(":slack: Slack, :linear: Linear &amp; :claude: Claude Support Hub"),
+            "💬 Slack, 🟣 Linear & ✴️ Claude Support Hub"
+        );
+        assert_eq!(
+            format_tab_title(":mai: MAI Onboarding guide"),
+            "🌿 MAI Onboarding guide"
+        );
+        assert_eq!(
+            format_tab_title(":robot_face: Bot &lt;v2&gt;"),
+            "🤖 Bot <v2>"
+        );
+    }
+
+    #[test]
+    fn extracts_canvas_user_ids_from_mentions() {
+        let html =
+            "<p>Owner: @U09E199MT9R @U0B5Z9KFHR6 and <a href=\"/team/U01234567AB\">Alex</a></p>";
+        assert_eq!(
+            extract_canvas_user_ids(html),
+            vec!["U09E199MT9R", "U0B5Z9KFHR6", "U01234567AB"]
+        );
     }
 }
