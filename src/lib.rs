@@ -38,7 +38,8 @@ use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarg
 use openidea_plugin::views::{TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch};
 use openidea_plugin::{
     ContentDiff, Context, Error, Event, EventKind, Invocation, McpProvider, NewTask,
-    NotificationLevel, PickItem, Plugin, StatusItem, StatusMenuEntry, host, register_plugin,
+    NotificationAction, NotificationLevel, PickItem, Plugin, StatusItem, StatusMenuEntry, host,
+    register_plugin,
 };
 use serde_json::Value;
 
@@ -132,7 +133,9 @@ impl SlackPlugin {
         let _ = host::set_view_badge(SIDEBAR_VIEW_ID, badge.as_deref());
 
         let (mentions, unread) = self.state.totals();
-        let text = if self.state.persisted.dnd_enabled {
+        let text = if self.state.auth_expired {
+            "Slack (Expired)".to_owned()
+        } else if self.state.persisted.dnd_enabled {
             "Slack (DND)".to_owned()
         } else if !self.state.is_authenticated() {
             "Slack".to_owned()
@@ -143,19 +146,34 @@ impl SlackPlugin {
         } else {
             "Slack".to_owned()
         };
-        let sync_label = match self.state.sync_mode {
-            SyncMode::SocketMode => "Realtime Socket Mode",
-            SyncMode::Polling => "Adaptive Polling",
-            SyncMode::Demo => "Demo Workspace",
-            SyncMode::Disconnected => "Not connected",
+        let sync_label = if self.state.auth_expired {
+            "Session Expired"
+        } else {
+            match self.state.sync_mode {
+                SyncMode::SocketMode => "Realtime Socket Mode",
+                SyncMode::Polling => "Adaptive Polling",
+                SyncMode::Demo => "Demo Workspace",
+                SyncMode::Disconnected => "Not connected",
+            }
         };
         let status = StatusItem {
             text,
             tooltip: Some(format!("Slack — {sync_label}")),
             command: Some("open-sidebar".into()),
         };
-        let menu = vec![
-            StatusMenuEntry::Header(format!("Slack ({sync_label})")),
+        let reauth_cmd = if !self.state.settings.oauth_client_id.is_empty()
+            && !host::secret_is_set(SECRET_COOKIE_D)
+        {
+            "sign-in-oauth"
+        } else {
+            "sign-in-session"
+        };
+        let mut menu = vec![StatusMenuEntry::Header(format!("Slack ({sync_label})"))];
+        if self.state.auth_expired {
+            menu.push(StatusMenuEntry::action("Re-sign In to Slack…", reauth_cmd));
+            menu.push(StatusMenuEntry::Separator);
+        }
+        menu.extend([
             StatusMenuEntry::action("Open Slack Sidebar", "open-sidebar"),
             StatusMenuEntry::action("Quick Switch Channel / Thread / DM…", "open-conversation"),
             StatusMenuEntry::Separator,
@@ -171,7 +189,7 @@ impl SlackPlugin {
             StatusMenuEntry::action("Mark All Read", "mark-all-read"),
             StatusMenuEntry::Separator,
             StatusMenuEntry::action("Sign Out of Slack", "sign-out"),
-        ];
+        ]);
         if host::set_status_item_menu(STATUS_ITEM_ID, &status, &menu).is_err() {
             host::set_status_item(STATUS_ITEM_ID, &status);
         }
@@ -881,6 +899,26 @@ impl SlackPlugin {
         let _ = host::schedule(TIMER_BG_POLL, bg_ms);
     }
 
+    fn notify_auth_expired(&self) {
+        let cmd = if !self.state.settings.oauth_client_id.is_empty()
+            && !host::secret_is_set(SECRET_COOKIE_D)
+        {
+            "sign-in-oauth"
+        } else {
+            "sign-in-session"
+        };
+        let _ = host::notify_with_actions(
+            NotificationLevel::Warning,
+            "Slack Session Expired",
+            "Your Slack token expired. Sign in again to resume syncing.",
+            &[NotificationAction {
+                label: "Re-sign In".into(),
+                command: cmd.into(),
+                argument: None,
+            }],
+        );
+    }
+
     fn handle_api_error(&mut self, err: SlackApiError) {
         match err {
             SlackApiError::RateLimited { retry_after_sec } => {
@@ -894,12 +932,17 @@ impl SlackPlugin {
                 let _ = host::schedule(TIMER_BG_POLL, backoff_ms.max(30_000));
             }
             other if other.is_auth_expired() => {
+                let first = !self.state.auth_expired;
                 self.state.auth_expired = true;
                 self.state.last_error =
                     Some("Slack session expired — click Re-sign In to reconnect.".into());
                 host::cancel_schedule(TIMER_ACTIVE_POLL);
                 host::cancel_schedule(TIMER_BG_POLL);
+                self.refresh_chrome();
                 self.push_all_open_tab_snapshots();
+                if first {
+                    self.notify_auth_expired();
+                }
             }
             other => {
                 self.state.last_error = Some(other.message());
@@ -1830,8 +1873,13 @@ impl SlackPlugin {
                 self.schedule_polls();
             }
             SidebarCommand::Refresh => {
+                let was_expired = self.state.auth_expired;
                 if let Err(err) = self.sync_workspace() {
+                    let is_exp = err.is_auth_expired();
                     self.handle_api_error(err);
+                    if was_expired && is_exp {
+                        self.notify_auth_expired();
+                    }
                 } else {
                     self.push_all_open_tab_snapshots();
                     self.schedule_polls();
