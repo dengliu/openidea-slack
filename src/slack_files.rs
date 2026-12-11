@@ -843,8 +843,7 @@ pub fn extract_custom_emoji_names(text: &str) -> Vec<String> {
         if bytes[i] == b':' {
             let mut j = i + 1;
             while j < len
-                && (bytes[j].is_ascii_alphanumeric()
-                    || matches!(bytes[j], b'_' | b'-' | b'+'))
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-' | b'+'))
             {
                 j += 1;
             }

@@ -196,21 +196,15 @@ impl SlackPlugin {
                     .and_then(|list| list.iter().find(|m| m.ts == ts))
                     .cloned()
                 {
-                    self.state.merge_messages_preserving_ts(
-                        &parent_key,
-                        vec![root_msg],
-                        Some(ts),
-                    );
+                    self.state
+                        .merge_messages_preserving_ts(&parent_key, vec![root_msg], Some(ts));
                     has_target = true;
                 }
             }
 
             // If still missing (or we want surrounding channel context for an older thread),
             // fetch a small history window ending at `ts` (`inclusive=true`).
-            if !has_target
-                && !self.state.persisted.demo_mode
-                && self.state.is_authenticated()
-            {
+            if !has_target && !self.state.persisted.demo_mode && self.state.is_authenticated() {
                 let effective_host = self.workspace_host().map(str::to_owned);
                 let current_user = self
                     .state
@@ -245,11 +239,10 @@ impl SlackPlugin {
                     self.hydrate_avatars(&uids, 8);
                     let emoji_names = self.state.collect_emoji_names_for_messages(&window_msgs);
                     self.hydrate_custom_emojis(emoji_names, 12);
-                    if self.state.merge_messages_preserving_ts(
-                        &parent_key,
-                        window_msgs,
-                        Some(ts),
-                    ) {
+                    if self
+                        .state
+                        .merge_messages_preserving_ts(&parent_key, window_msgs, Some(ts))
+                    {
                         self.state.save();
                     }
                 }
@@ -270,9 +263,9 @@ impl SlackPlugin {
         // Also send an explicit ScrollToMessage command so an already-mounted channel tab
         // scrolls & flashes immediately even when `TabCommand::Ready` does not re-fire.
         if let Some(ts) = message_ts.filter(|s| !s.trim().is_empty()) {
-            if let Ok(json) = serde_json::to_string(&TabOutbound::ScrollToMessage {
-                ts: ts.to_owned(),
-            }) {
+            if let Ok(json) =
+                serde_json::to_string(&TabOutbound::ScrollToMessage { ts: ts.to_owned() })
+            {
                 let _ = host::post_tab_message(parent_key.tab_id(), &parent_key_str, &json);
             }
             if already_visible {

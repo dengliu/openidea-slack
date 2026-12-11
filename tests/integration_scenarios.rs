@@ -4467,7 +4467,8 @@ fn scenario_28_thread_jump_to_parent_channel_and_scroll_to_message() {
                 "channels": [{"id": "C_STOR", "name": "storage-internal", "is_channel": true}]
             })));
         }
-        if req.url.contains("/conversations.history") && req.url.contains("latest=1765000001.000100")
+        if req.url.contains("/conversations.history")
+            && req.url.contains("latest=1765000001.000100")
         {
             assert!(req.url.contains("inclusive=true"), "{}", req.url);
             fetched_window_c.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -4536,7 +4537,10 @@ fn scenario_28_thread_jump_to_parent_channel_and_scroll_to_message() {
     assert_eq!(snap.scroll_to_ts.as_deref(), Some("1765000001.000100"));
 
     // 2. Parent channel tab was opened and sent a ScrollToMessage envelope.
-    assert!(host.web_tabs().contains_key(&("channel".into(), "ch:C_STOR".into())));
+    assert!(
+        host.web_tabs()
+            .contains_key(&("channel".into(), "ch:C_STOR".into()))
+    );
     let tab_msgs = host.tab_messages();
     assert!(tab_msgs.iter().any(|(tid, k, payload)| {
         tid == "channel"
