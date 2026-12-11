@@ -2751,7 +2751,22 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         Some("Cluster node-42 exceeded threshold")
     );
 
-    // 2. Pasting either a Datadog /s/ shortlink or /monitors/ URL without keys emits inline Connect Datadog card.
+    // 2. Even if an older stale Datadog Share Link fallback was cached, pasting a Datadog /s/ shortlink
+    // or /monitors/ URL without keys must emit the inline Connect Datadog card.
+    plugin.state.persisted.link_preview_cache.insert(
+        "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/2h7-85e-asn".into(),
+        openidea_plugin_dengliu_slack::model::LinkPreview {
+            url: "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/2h7-85e-asn"
+                .into(),
+            site_name: Some("Datadog".into()),
+            title: Some("Datadog Share Link (msi.datadoghq.com)".into()),
+            text: Some(
+                "Datadog /s/ shortlinks require browser SSO; paste a /monitors/ or /dashboard/ URL or post in a channel with the Datadog Slack app."
+                    .into(),
+            ),
+            ..Default::default()
+        },
+    );
     plugin
         .handle(
             "channel",

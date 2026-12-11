@@ -206,7 +206,10 @@ impl SlackState {
     }
 
     pub fn cache_link_preview(&mut self, mut preview: crate::model::LinkPreview) {
-        if preview.auth_provider.is_some() || preview.needs_permission {
+        if preview.auth_provider.is_some()
+            || preview.needs_permission
+            || is_stale_provider_placeholder(&preview)
+        {
             return;
         }
         let key = normalize_preview_url(&preview.url);
@@ -236,7 +239,7 @@ impl SlackState {
             return None;
         }
         if let Some(cached) = self.persisted.link_preview_cache.get(&needle)
-            && !is_stale_github_placeholder(cached)
+            && !is_stale_provider_placeholder(cached)
             && cached.auth_provider.is_none()
         {
             let mut out = cached.clone();
@@ -252,7 +255,7 @@ impl SlackState {
         for msgs in self.persisted.messages.values() {
             for m in msgs.iter().rev() {
                 for att in &m.attachments {
-                    if is_stale_github_placeholder(att) || att.auth_provider.is_some() {
+                    if is_stale_provider_placeholder(att) || att.auth_provider.is_some() {
                         continue;
                     }
                     let exact = normalize_preview_url(&att.url) == needle;
@@ -1679,13 +1682,23 @@ impl SlackState {
     }
 }
 
-pub fn is_stale_github_placeholder(att: &crate::model::LinkPreview) -> bool {
-    att.image_url
+pub fn is_stale_provider_placeholder(att: &crate::model::LinkPreview) -> bool {
+    let stale_github = att
+        .image_url
         .as_deref()
         .is_some_and(|u| u.starts_with("https://opengraph.githubassets.com/"))
         && att.author_name.is_none()
         && att.badge.is_none()
-        && att.text.is_none()
+        && att.text.is_none();
+    let stale_datadog = att
+        .title
+        .as_deref()
+        .is_some_and(|t| t.starts_with("Datadog Share Link ("))
+        && att
+            .text
+            .as_deref()
+            .is_some_and(|t| t.contains("shortlinks require browser SSO"));
+    stale_github || stale_datadog
 }
 
 fn normalize_preview_url(url: &str) -> String {
@@ -1704,7 +1717,7 @@ fn normalize_preview_url(url: &str) -> String {
 fn attachments_richness(list: &[crate::model::LinkPreview]) -> usize {
     list.iter()
         .map(|a| {
-            if is_stale_github_placeholder(a) {
+            if is_stale_provider_placeholder(a) {
                 return 0usize;
             }
             if a.auth_provider.is_some() {

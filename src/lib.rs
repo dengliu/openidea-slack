@@ -639,7 +639,7 @@ impl SlackPlugin {
             }
             let needs_enrichment = msg.attachments.is_empty()
                 || msg.attachments.iter().all(|a| {
-                    crate::state::is_stale_github_placeholder(a)
+                    crate::state::is_stale_provider_placeholder(a)
                         || a.auth_provider.is_some()
                         || (a.text.is_none()
                             && a.author_name.is_none()
@@ -1886,7 +1886,7 @@ impl SlackPlugin {
                     let has_upgradeable_provider = msgs.iter().rev().take(6).any(|m| {
                         let upgradeable = m.attachments.is_empty()
                             || m.attachments.iter().all(|a| {
-                                crate::state::is_stale_github_placeholder(a)
+                                crate::state::is_stale_provider_placeholder(a)
                                     || a.auth_provider.is_some()
                             });
                         upgradeable
