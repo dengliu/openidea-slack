@@ -802,7 +802,7 @@ describe("ChatApp", () => {
       url: "https://msi.datadoghq.com/oauth2/v1/authorize?client_id=dd-dcr",
     });
 
-    // Connected card never shows a bogus Load thumbnail button.
+    // Connected Datadog widget chart renders full-width chart preview in the composer without bogus Load thumbnail button.
     emit({
       type: "providerAuth",
       state: { provider: "datadog", status: "connected", url: ddUrl },
@@ -812,11 +812,18 @@ describe("ChatApp", () => {
       preview: {
         url: ddUrl,
         siteName: "Datadog",
-        title: "Datadog Share Link (msi.datadoghq.com)",
-        badge: "Connected",
+        title: "Active pv-cleanup Jobs",
+        badge: "Timeseries",
+        fields: ["Latest 42", "Max 42", "30d"],
         color: "#632ca6",
+        imageUrl: "datadog-chart://dash-vdq-4501",
+        imageDataUrl: "data:image/svg+xml;base64,PHN2Zy8+",
       },
     });
     expect(screen.queryByRole("button", { name: "Load thumbnail" })).not.toBeInTheDocument();
+    expect(screen.getByAltText("Active pv-cleanup Jobs")).toHaveAttribute(
+      "src",
+      "data:image/svg+xml;base64,PHN2Zy8+",
+    );
   });
 });

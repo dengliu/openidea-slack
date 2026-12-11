@@ -152,9 +152,19 @@ export function LinkPreviewCard({
 
   // Native Slack Desktop composer link card: bordered rounded box with floating top-right `×` badge.
   if (compact) {
-    const thumbSrc = preview.thumbDataUrl || preview.imageDataUrl || null;
+    const isWideChart =
+      Boolean(preview.imageDataUrl) &&
+      !preview.thumbDataUrl &&
+      (preview.siteName === "Datadog" ||
+        preview.imageDataUrl?.startsWith("data:image/svg+xml") ||
+        preview.imageUrl?.startsWith("datadog-chart://"));
+    const thumbSrc = isWideChart ? null : preview.thumbDataUrl || preview.imageDataUrl || null;
     return (
-      <div className="composer-unfurl-card" role="region" aria-label="Link preview">
+      <div
+        className={`composer-unfurl-card ${isWideChart ? "has-chart" : ""}`}
+        role="region"
+        aria-label="Link preview"
+      >
         {onDismiss && (
           <button
             type="button"
@@ -207,7 +217,7 @@ export function LinkPreviewCard({
 
             {preview.fields && preview.fields.length > 0 ? (
               <div className="unfurl-fields">
-                {preview.fields.slice(0, 3).map((field, idx) => (
+                {preview.fields.slice(0, 4).map((field, idx) => (
                   <span key={idx} className="unfurl-field-chip">
                     {field}
                   </span>
@@ -242,6 +252,22 @@ export function LinkPreviewCard({
             </button>
           )}
         </div>
+
+        {isWideChart && preview.imageDataUrl && (
+          <button
+            type="button"
+            className="composer-unfurl-chart-btn"
+            title={`Open ${preview.url || "chart"}`}
+            onClick={open}
+          >
+            <img
+              className="composer-unfurl-chart"
+              src={preview.imageDataUrl}
+              alt={preview.title || "Datadog widget chart"}
+              draggable={false}
+            />
+          </button>
+        )}
       </div>
     );
   }

@@ -2,6 +2,7 @@
 //! Agents-inspired right-hand sidebar managing channels, active threads and 1:1/group DMs,
 //! with each conversation opening as a keyed, splittable editor tab (`[[contributes.webTabs]]`, API 1.23).
 pub mod code_links;
+pub mod datadog_chart;
 pub mod link_preview;
 pub mod mcp;
 pub mod model;
@@ -719,10 +720,20 @@ impl SlackPlugin {
         let mut urls: Vec<String> = Vec::new();
         for msg in msgs.iter().rev() {
             for att in &msg.attachments {
+                if let (Some(img_key), Some(img_data)) = (&att.image_url, &att.image_data_url)
+                    && (img_key.starts_with("datadog-chart://") || img_key.starts_with("https://"))
+                    && !self.state.thumb_cache.contains_key(img_key)
+                {
+                    self.state
+                        .insert_thumb_data_url(img_key.clone(), img_data.clone());
+                }
                 for u in [&att.image_url, &att.thumb_url, &att.service_icon_url]
                     .into_iter()
                     .flatten()
                 {
+                    if u.starts_with("datadog-chart://") {
+                        continue;
+                    }
                     if !self.state.thumb_cache.contains_key(u)
                         && !urls.iter().any(|e| e == u)
                         && self.can_fetch_preview_host(u, allow_prompt)
@@ -2223,6 +2234,20 @@ impl SlackPlugin {
             }
         };
 
+        // Persist any inline pre-rendered thumbnails (e.g. Datadog SVG charts) directly into thumb_cache.
+        if let (Some(img_key), Some(img_data)) = (&preview.image_url, &preview.image_data_url)
+            && img_key.starts_with("datadog-chart://")
+        {
+            self.state
+                .insert_thumb_data_url(img_key.clone(), img_data.clone());
+        }
+        if let (Some(img_key), Some(img_data)) = (&preview.image_url, &preview.image_data_url)
+            && img_key.starts_with("https://")
+            && !self.state.thumb_cache.contains_key(img_key)
+        {
+            self.state
+                .insert_thumb_data_url(img_key.clone(), img_data.clone());
+        }
         for media_url in [
             preview.image_url.clone(),
             preview.thumb_url.clone(),
@@ -2231,6 +2256,9 @@ impl SlackPlugin {
         .into_iter()
         .flatten()
         {
+            if media_url.starts_with("datadog-chart://") {
+                continue;
+            }
             if !self.state.thumb_cache.contains_key(&media_url) {
                 match link_preview::fetch_thumbnail_data_url(&media_url) {
                     Ok(data_url) => {

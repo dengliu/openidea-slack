@@ -1,0 +1,1332 @@
+//! Datadog Dashboard / Monitor widget extraction, live MCP metric argument synthesis,
+//! timeseries parsing, and pure-Rust high-DPI SVG chart thumbnail rendering.
+use crate::model::LinkPreview;
+use crate::slack_api::base64_standard_encode;
+use serde_json::Value;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartSeries {
+    pub label: String,
+    pub points: Vec<(f64, f64)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChartMarker {
+    pub value: f64,
+    pub label: Option<String>,
+    pub color: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetSpec {
+    pub id: Option<String>,
+    pub title: String,
+    pub widget_type: String,
+    pub display_type: String,
+    pub palette: Option<String>,
+    pub data_source: String,
+    pub queries: Vec<String>,
+    pub markers: Vec<ChartMarker>,
+    pub from_sec: i64,
+    pub to_sec: i64,
+    pub unit_hint: Option<String>,
+}
+
+/// Finds the focused widget (via `tile_focus=<id>`) or first chartable widget inside a
+/// Datadog dashboard JSON payload, resolving `$template_var` placeholders from the URL and defaults.
+pub fn extract_dashboard_widget(url: &str, dashboard: &Value) -> Option<WidgetSpec> {
+    let tile_focus = extract_query_param(url, "tile_focus");
+    let widgets = dashboard["widgets"].as_array()?;
+    let chosen = if let Some(ref focus_id) = tile_focus {
+        find_widget_by_id(widgets, focus_id).or_else(|| find_first_chart_widget(widgets))
+    } else {
+        find_first_chart_widget(widgets)
+    }?;
+
+    let def = chosen.get("definition").unwrap_or(chosen);
+    let widget_type = def["type"]
+        .as_str()
+        .unwrap_or("timeseries")
+        .to_ascii_lowercase();
+    let title = def["title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            dashboard["title"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Datadog Widget".into());
+    let id = widget_id_string(chosen);
+
+    let (from_sec, to_sec) = extract_time_range_sec(url);
+    let tpl_vars = collect_template_vars(url, dashboard);
+
+    let mut queries = Vec::new();
+    let mut display_type = default_display_for_widget(&widget_type).to_owned();
+    let mut palette: Option<String> = None;
+    let mut data_source = "metrics".to_owned();
+
+    if let Some(reqs) = def["requests"].as_array() {
+        for req in reqs {
+            if let Some(dt) = req["display_type"].as_str()
+                && !dt.is_empty()
+            {
+                display_type = dt.to_ascii_lowercase();
+            }
+            if palette.is_none()
+                && let Some(p) = req["style"]["palette"].as_str()
+                && !p.is_empty()
+            {
+                palette = Some(p.to_ascii_lowercase());
+            }
+            // Modern v2 `requests[].queries[]` format.
+            if let Some(qs) = req["queries"].as_array() {
+                for qobj in qs {
+                    if let Some(ds) = qobj["data_source"].as_str() {
+                        data_source = ds.to_ascii_lowercase();
+                    }
+                    if let Some(q) = qobj["query"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        queries.push(resolve_template_vars(q, &tpl_vars));
+                    } else if let Some(q) = qobj["search"]["query"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        queries.push(resolve_template_vars(q, &tpl_vars));
+                    }
+                }
+            }
+            // Legacy v1 `requests[].q` format.
+            if let Some(q) = req["q"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                queries.push(resolve_template_vars(q, &tpl_vars));
+            }
+            if let Some(lq) = req["log_query"]["search"]["query"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                data_source = "logs".into();
+                queries.push(resolve_template_vars(lq, &tpl_vars));
+            }
+        }
+    }
+
+    let mut markers = Vec::new();
+    if let Some(ms) = def["markers"].as_array() {
+        for m in ms {
+            if let Some(val_str) = m["value"].as_str()
+                && let Some(val) = parse_marker_value(val_str)
+            {
+                let dt = m["display_type"].as_str().unwrap_or("");
+                let color = if dt.contains("error") {
+                    "#dc2626"
+                } else if dt.contains("warning") {
+                    "#d97706"
+                } else if dt.contains("ok") {
+                    "#16a34a"
+                } else {
+                    "#632ca6"
+                };
+                markers.push(ChartMarker {
+                    value: val,
+                    label: m["label"].as_str().map(str::to_owned),
+                    color: color.into(),
+                });
+            }
+        }
+    }
+
+    let unit_hint = def["yaxis"]["label"]
+        .as_str()
+        .or_else(|| def["custom_unit"].as_str())
+        .map(str::to_owned);
+
+    Some(WidgetSpec {
+        id,
+        title,
+        widget_type,
+        display_type,
+        palette,
+        data_source,
+        queries,
+        markers,
+        from_sec,
+        to_sec,
+        unit_hint,
+    })
+}
+
+/// Extracts a chartable `WidgetSpec` from a Datadog Monitor JSON payload (including threshold marker).
+pub fn extract_monitor_widget(monitor: &Value, fallback_now_sec: i64) -> Option<WidgetSpec> {
+    let raw_query = monitor["query"].as_str()?.trim();
+    if raw_query.is_empty() {
+        return None;
+    }
+    let title = monitor["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Datadog Monitor")
+        .to_owned();
+
+    // Strip monitor window prefix like `avg(last_15m):` and trailing comparator like `> 90`.
+    let after_prefix = if let Some(idx) = raw_query.find("):") {
+        raw_query[idx + 2..].trim()
+    } else {
+        raw_query
+    };
+    let mut metric_q = after_prefix.to_owned();
+    let mut markers = Vec::new();
+    for op in [">=", "<=", "==", "!=", ">", "<"] {
+        if let Some((lhs, rhs)) = after_prefix.rsplit_once(op) {
+            metric_q = lhs.trim().to_owned();
+            if let Ok(thresh) = rhs.trim().parse::<f64>() {
+                markers.push(ChartMarker {
+                    value: thresh,
+                    label: Some(format!("Alert {op} {thresh}")),
+                    color: "#dc2626".into(),
+                });
+            }
+            break;
+        }
+    }
+    if let Some(crit) = monitor["options"]["thresholds"]["critical"].as_f64()
+        && markers.is_empty()
+    {
+        markers.push(ChartMarker {
+            value: crit,
+            label: Some(format!("Critical {crit}")),
+            color: "#dc2626".into(),
+        });
+    }
+    if let Some(warn) = monitor["options"]["thresholds"]["warning"].as_f64() {
+        markers.push(ChartMarker {
+            value: warn,
+            label: Some(format!("Warn {warn}")),
+            color: "#d97706".into(),
+        });
+    }
+
+    let to_sec = fallback_now_sec;
+    let from_sec = to_sec - 4 * 3600;
+    Some(WidgetSpec {
+        id: monitor["id"].as_u64().map(|n| n.to_string()),
+        title,
+        widget_type: "timeseries".into(),
+        display_type: "area".into(),
+        palette: Some("warm".into()),
+        data_source: "metrics".into(),
+        queries: vec![metric_q],
+        markers,
+        from_sec,
+        to_sec,
+        unit_hint: None,
+    })
+}
+
+fn default_display_for_widget(widget_type: &str) -> &'static str {
+    match widget_type {
+        "toplist" => "toplist",
+        "query_value" => "query_value",
+        "distribution" | "histogram" => "bars",
+        _ => "area",
+    }
+}
+
+fn widget_id_string(w: &Value) -> Option<String> {
+    w.get("id").and_then(|v| {
+        v.as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| v.as_i64().map(|n| n.to_string()))
+            .or_else(|| v.as_str().map(str::to_owned))
+    })
+}
+
+fn find_widget_by_id<'a>(widgets: &'a [Value], target_id: &str) -> Option<&'a Value> {
+    for w in widgets {
+        if widget_id_string(w).as_deref() == Some(target_id) {
+            return Some(w);
+        }
+        if let Some(nested) = w["definition"]["widgets"].as_array()
+            && let Some(found) = find_widget_by_id(nested, target_id)
+        {
+            return Some(found);
+        }
+        if let Some(nested) = w["widgets"].as_array()
+            && let Some(found) = find_widget_by_id(nested, target_id)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_first_chart_widget(widgets: &[Value]) -> Option<&Value> {
+    for w in widgets {
+        let def = w.get("definition").unwrap_or(w);
+        let t = def["type"].as_str().unwrap_or("");
+        if matches!(
+            t,
+            "timeseries" | "query_value" | "toplist" | "change" | "distribution" | "bar" | "bars"
+        ) {
+            return Some(w);
+        }
+        if let Some(nested) = def["widgets"].as_array()
+            && let Some(found) = find_first_chart_widget(nested)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn collect_template_vars(url: &str, dashboard: &Value) -> Vec<(String, String, Option<String>)> {
+    let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
+    if let Some(arr) = dashboard["template_variables"].as_array() {
+        for tv in arr {
+            if let Some(name) = tv["name"].as_str().filter(|s| !s.is_empty()) {
+                let prefix = tv["prefix"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let url_override = extract_query_param(url, &format!("tpl_var_{name}"));
+                let val = url_override
+                    .or_else(|| {
+                        tv["default"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| {
+                        tv["defaults"]
+                            .as_array()
+                            .and_then(|d| d.first())
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "*".into());
+                vars.push((name.to_owned(), val, prefix));
+            }
+        }
+    }
+    // Also pick up URL `tpl_var_<name>=<val>` params even if omitted from dashboard JSON.
+    if let Some((_, query)) = url.split_once('?') {
+        let q = query.split('#').next().unwrap_or(query);
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && let Some(name) = k.strip_prefix("tpl_var_")
+                && !name.is_empty()
+                && !vars.iter().any(|(n, _, _)| n == name)
+            {
+                let decoded = percent_decode(v);
+                if !decoded.is_empty() {
+                    vars.push((name.to_owned(), decoded, None));
+                }
+            }
+        }
+    }
+    vars
+}
+
+fn resolve_template_vars(query: &str, vars: &[(String, String, Option<String>)]) -> String {
+    let mut out = query.to_owned();
+    for (name, val, prefix) in vars {
+        let raw_token = format!("${name}.value");
+        out = out.replace(&raw_token, val);
+        let token = format!("${name}");
+        let replacement = match prefix {
+            Some(p) if !val.contains(':') => format!("{p}:{val}"),
+            _ => val.clone(),
+        };
+        out = out.replace(&token, &replacement);
+    }
+    // Replace any remaining unresolved `$foo` placeholders with `*` so Datadog still evaluates the query.
+    let bytes = out.as_bytes();
+    let mut cleaned = String::with_capacity(out.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphabetic() {
+            i += 1;
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'.'))
+            {
+                i += 1;
+            }
+            cleaned.push('*');
+        } else {
+            cleaned.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    cleaned
+        .replace("{*,", "{")
+        .replace(",*}", "}")
+        .replace(",*,", ",")
+        .replace("{,", "{")
+        .replace(",}", "}")
+}
+
+fn parse_marker_value(s: &str) -> Option<f64> {
+    let rhs = s.rsplit(['=', '<', '>']).next()?.trim();
+    rhs.parse::<f64>().ok()
+}
+
+pub fn extract_time_range_sec(url: &str) -> (i64, i64) {
+    let to_raw = extract_query_param(url, "to_ts").and_then(|s| s.parse::<i64>().ok());
+    let from_raw = extract_query_param(url, "from_ts").and_then(|s| s.parse::<i64>().ok());
+    let norm = |ts: i64| -> i64 { if ts > 100_000_000_000 { ts / 1000 } else { ts } };
+    match (from_raw, to_raw) {
+        (Some(f), Some(t)) => {
+            let fs = norm(f);
+            let ts = norm(t);
+            if ts > fs { (fs, ts) } else { (ts - 3600, ts) }
+        }
+        _ => (0, 0),
+    }
+}
+
+/// Builds exact `get_datadog_metric` MCP tool arguments by inspecting the tool's live JSON Schema
+/// returned by `tools/list`, supporting integer epoch seconds/ms, ISO-8601 strings, and `query`/`queries`.
+pub fn build_metric_tool_args(
+    tool_schema: Option<&Value>,
+    query: &str,
+    from_sec: i64,
+    to_sec: i64,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    let props = tool_schema
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.as_object());
+
+    if let Some(props) = props {
+        // 1. Query field
+        if let Some((qk, qprop)) = props.iter().find(|(k, _)| {
+            matches!(
+                k.as_str(),
+                "query" | "metric_query" | "queries" | "q" | "formula"
+            )
+        }) {
+            let is_array = qprop["type"].as_str() == Some("array");
+            if is_array {
+                map.insert(qk.clone(), serde_json::json!([query]));
+            } else {
+                map.insert(qk.clone(), Value::String(query.to_owned()));
+            }
+        } else {
+            map.insert("query".into(), Value::String(query.to_owned()));
+        }
+
+        // 2. Time range fields (only when we have valid timestamps)
+        if from_sec > 0 && to_sec > from_sec {
+            for (k, prop) in props {
+                let kl = k.to_ascii_lowercase();
+                let is_from = matches!(
+                    kl.as_str(),
+                    "from" | "from_ts" | "from_time" | "start" | "start_time" | "start_ts"
+                );
+                let is_to = matches!(
+                    kl.as_str(),
+                    "to" | "to_ts" | "to_time" | "end" | "end_time" | "end_ts"
+                );
+                if !is_from && !is_to {
+                    continue;
+                }
+                let ts_sec = if is_from { from_sec } else { to_sec };
+                let ptype = prop["type"].as_str().unwrap_or("");
+                let desc = prop["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ptype == "string" {
+                    map.insert(k.clone(), Value::String(format_iso8601_utc(ts_sec)));
+                } else {
+                    let use_ms =
+                        kl.ends_with("_ms") || desc.contains("millisecond") || desc.contains(" ms");
+                    let val = if use_ms { ts_sec * 1000 } else { ts_sec };
+                    map.insert(k.clone(), Value::Number(val.into()));
+                }
+            }
+        }
+        return Value::Object(map);
+    }
+
+    // Sensible default when schema wasn't fetched.
+    map.insert("query".into(), Value::String(query.to_owned()));
+    if from_sec > 0 && to_sec > from_sec {
+        map.insert("from".into(), Value::Number(from_sec.into()));
+        map.insert("to".into(), Value::Number(to_sec.into()));
+    }
+    Value::Object(map)
+}
+
+/// Parses timeseries data from a Datadog MCP `get_datadog_metric` JSON-RPC result
+/// (supports Datadog v1 `series[].pointlist`, v2 `data.attributes.{times,values}`, and generic JSON arrays).
+pub fn parse_metric_series(rpc: &Value) -> Vec<ChartSeries> {
+    let result = match rpc.get("result") {
+        Some(r) if r["isError"].as_bool() != Some(true) => r,
+        _ => return Vec::new(),
+    };
+    if let Some(sc) = result.get("structuredContent")
+        && !sc.is_null()
+    {
+        let series = parse_series_from_json(sc);
+        if !series.is_empty() {
+            return series;
+        }
+    }
+    if let Some(arr) = result["content"].as_array() {
+        let mut combined = String::new();
+        for item in arr {
+            if let Some(t) = item["text"].as_str() {
+                if !combined.is_empty() {
+                    combined.push('\n');
+                }
+                combined.push_str(t);
+            }
+        }
+        let trimmed = combined.trim();
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            let series = parse_series_from_json(&v);
+            if !series.is_empty() {
+                return series;
+            }
+        }
+        // Embedded JSON inside markdown code fence or prose.
+        if let Some(start) = trimmed.find('{')
+            && let Some(end) = trimmed.rfind('}')
+            && end > start
+            && let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end])
+        {
+            let series = parse_series_from_json(&v);
+            if !series.is_empty() {
+                return series;
+            }
+        }
+        return parse_series_from_text(trimmed);
+    }
+    Vec::new()
+}
+
+fn parse_series_from_json(v: &Value) -> Vec<ChartSeries> {
+    let mut out = Vec::new();
+
+    // Format 1: Datadog v1 `series: [{ display_name / metric / scope / tag_set, pointlist: [[t, v], ...] }]`
+    let series_arr = v["series"]
+        .as_array()
+        .or_else(|| v["data"]["series"].as_array())
+        .or_else(|| v["result"]["series"].as_array());
+    if let Some(arr) = series_arr {
+        for s in arr {
+            let label = series_label_from_obj(s);
+            let pts_raw = s["pointlist"]
+                .as_array()
+                .or_else(|| s["points"].as_array())
+                .or_else(|| s["values"].as_array());
+            if let Some(pts) = pts_raw {
+                let mut points = Vec::new();
+                for (idx, p) in pts.iter().enumerate() {
+                    if let Some(pair) = p.as_array()
+                        && pair.len() >= 2
+                        && let (Some(t), Some(val)) = (pair[0].as_f64(), pair[1].as_f64())
+                        && val.is_finite()
+                    {
+                        points.push((normalize_ts_sec_f64(t), val));
+                    } else if let Some(obj) = p.as_object()
+                        && let Some(val) = obj
+                            .get("value")
+                            .or_else(|| obj.get("val"))
+                            .or_else(|| obj.get("y"))
+                            .and_then(|x| x.as_f64())
+                        && val.is_finite()
+                    {
+                        let t = obj
+                            .get("timestamp")
+                            .or_else(|| obj.get("ts"))
+                            .or_else(|| obj.get("time"))
+                            .or_else(|| obj.get("x"))
+                            .and_then(|x| x.as_f64())
+                            .map(normalize_ts_sec_f64)
+                            .unwrap_or(idx as f64);
+                        points.push((t, val));
+                    } else if let Some(val) = p.as_f64()
+                        && val.is_finite()
+                    {
+                        points.push((idx as f64, val));
+                    }
+                }
+                if !points.is_empty() {
+                    out.push(ChartSeries { label, points });
+                }
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // Format 2: Datadog v2 `data.attributes.{times: [ms...], values: [[v...]], series: [{group_tags: [...]}]}`
+    let attrs = v
+        .get("data")
+        .and_then(|d| d.get("attributes"))
+        .or_else(|| v.get("attributes"))
+        .unwrap_or(v);
+    if let (Some(times), Some(values)) = (attrs["times"].as_array(), attrs["values"].as_array()) {
+        let meta_series = attrs["series"].as_array();
+        for (s_idx, row) in values.iter().enumerate() {
+            let Some(vals) = row.as_array() else { continue };
+            let label = meta_series
+                .and_then(|ms| ms.get(s_idx))
+                .map(series_label_from_obj)
+                .unwrap_or_else(|| format!("Series {}", s_idx + 1));
+            let mut points = Vec::new();
+            for (i, v_item) in vals.iter().enumerate() {
+                if let (Some(t), Some(val)) =
+                    (times.get(i).and_then(|x| x.as_f64()), v_item.as_f64())
+                    && val.is_finite()
+                {
+                    points.push((normalize_ts_sec_f64(t), val));
+                }
+            }
+            if !points.is_empty() {
+                out.push(ChartSeries { label, points });
+            }
+        }
+    }
+
+    out
+}
+
+fn series_label_from_obj(s: &Value) -> String {
+    if let Some(tags) = s["group_tags"]
+        .as_array()
+        .or_else(|| s["tag_set"].as_array())
+    {
+        let joined: Vec<&str> = tags.iter().filter_map(|t| t.as_str()).take(2).collect();
+        if !joined.is_empty() {
+            return joined.join(", ");
+        }
+    }
+    if let Some(scope) = s["scope"].as_str().filter(|x| !x.is_empty() && *x != "*") {
+        return scope.to_owned();
+    }
+    s["display_name"]
+        .as_str()
+        .or_else(|| s["metric"].as_str())
+        .or_else(|| s["name"].as_str())
+        .or_else(|| s["expression"].as_str())
+        .unwrap_or("Metric")
+        .to_owned()
+}
+
+fn normalize_ts_sec_f64(t: f64) -> f64 {
+    if t > 100_000_000_000.0 { t / 1000.0 } else { t }
+}
+
+/// Fallback text parser for tabular / bullet timeseries responses (`<iso-or-epoch> : <val>`).
+fn parse_series_from_text(text: &str) -> Vec<ChartSeries> {
+    let mut points = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim().trim_matches('|').trim();
+        let parts: Vec<&str> = trimmed
+            .split(['|', '\t', ','])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() >= 2
+            && let Ok(val) = parts[parts.len() - 1].replace(',', "").parse::<f64>()
+            && val.is_finite()
+        {
+            let ts = parts[0]
+                .parse::<f64>()
+                .map(normalize_ts_sec_f64)
+                .unwrap_or(idx as f64);
+            points.push((ts, val));
+        }
+    }
+    if points.len() >= 2 {
+        vec![ChartSeries {
+            label: "Series".into(),
+            points,
+        }]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Renders a crisp Datadog-style SVG graph thumbnail and returns a `data:image/svg+xml;base64,...` URL
+/// suitable for `<img src="...">` inside sandboxed webviews with strict CSP.
+pub fn render_widget_svg_data_url(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
+    let svg = render_widget_svg(spec, series);
+    format!(
+        "data:image/svg+xml;base64,{}",
+        base64_standard_encode(svg.as_bytes())
+    )
+}
+
+/// Renders the raw SVG markup for a Datadog widget (timeseries/area/bars/query_value/toplist).
+pub fn render_widget_svg(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
+    let width = 560.0_f64;
+    let height = 216.0_f64;
+    let palette = choose_palette(spec.palette.as_deref());
+
+    let mut svg = String::with_capacity(4096);
+    svg.push_str(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" width="{width}" height="{height}" role="img" aria-label="{}">"#,
+        xml_escape(&spec.title)
+    ));
+    svg.push_str(
+        r#"<defs><style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}</style></defs>"#,
+    );
+    // Clean Datadog widget surface
+    svg.push_str(&format!(
+        r##"<rect x="0.5" y="0.5" width="{}" height="{}" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>"##,
+        width - 1.0,
+        height - 1.0
+    ));
+
+    // Top title strip
+    let range_pill = format_range_badge(spec.from_sec, spec.to_sec);
+    let title_short = truncate_chars(&spec.title, 54);
+    svg.push_str(r##"<circle cx="18" cy="20" r="4" fill="#632ca6"/>"##);
+    svg.push_str(&format!(
+        r##"<text x="28" y="24" font-size="12" font-weight="600" fill="#0f172a">{}</text>"##,
+        xml_escape(&title_short)
+    ));
+    if !range_pill.is_empty() {
+        let pill_w = (range_pill.len() as f64 * 6.5 + 14.0).max(40.0);
+        let pill_x = width - pill_w - 12.0;
+        svg.push_str(&format!(
+            r##"<rect x="{pill_x:.1}" y="10" width="{pill_w:.1}" height="18" rx="9" fill="#f3e8ff" stroke="#d8b4fe" stroke-width="0.8"/>"##
+        ));
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="22.5" font-size="10" font-weight="600" fill="#632ca6" text-anchor="middle">{}</text>"##,
+            pill_x + pill_w / 2.0,
+            xml_escape(&range_pill)
+        ));
+    }
+
+    // Dispatch by widget type / data availability
+    let non_empty: Vec<&ChartSeries> = series.iter().filter(|s| !s.points.is_empty()).collect();
+    if non_empty.is_empty() {
+        render_empty_widget_body(&mut svg, spec, width, height);
+        svg.push_str("</svg>");
+        return svg;
+    }
+
+    if spec.widget_type == "query_value" {
+        render_query_value_body(&mut svg, spec, &non_empty, palette[0], width, height);
+        svg.push_str("</svg>");
+        return svg;
+    }
+
+    if spec.widget_type == "toplist" {
+        render_toplist_body(&mut svg, &non_empty, &palette, width, height);
+        svg.push_str("</svg>");
+        return svg;
+    }
+
+    // Timeseries / Area / Bars plot
+    let plot_x = 50.0_f64;
+    let plot_y = 38.0_f64;
+    let plot_w = width - plot_x - 16.0;
+    let plot_h = 132.0_f64;
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for s in non_empty.iter().take(5) {
+        for &(x, y) in &s.points {
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+        }
+    }
+    for m in &spec.markers {
+        min_y = min_y.min(m.value);
+        max_y = max_y.max(m.value);
+    }
+    // Anchor Y axis to 0 when all points are non-negative (Datadog default).
+    if min_y > 0.0 {
+        min_y = 0.0;
+    }
+    if (max_y - min_y).abs() < 1e-9 {
+        max_y = min_y + 1.0;
+    } else {
+        max_y += (max_y - min_y) * 0.08;
+    }
+    if (max_x - min_x).abs() < 1e-9 {
+        max_x = min_x + 1.0;
+    }
+
+    // Horizontal gridlines & Y-axis labels (4 ticks)
+    for i in 0..=3 {
+        let frac = i as f64 / 3.0;
+        let y = plot_y + plot_h * (1.0 - frac);
+        let val = min_y + (max_y - min_y) * frac;
+        let stroke = if i == 0 { "#cbd5e1" } else { "#f1f5f9" };
+        svg.push_str(&format!(
+            r##"<line x1="{plot_x:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="{stroke}" stroke-width="1"/>"##,
+            plot_x + plot_w
+        ));
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="{:.1}" font-size="9.5" fill="#64748b" text-anchor="end">{}</text>"##,
+            plot_x - 6.0,
+            y + 3.0,
+            xml_escape(&format_compact_number(val))
+        ));
+    }
+
+    let map_x = |x: f64| plot_x + ((x - min_x) / (max_x - min_x)) * plot_w;
+    let map_y = |y: f64| plot_y + plot_h - ((y - min_y) / (max_y - min_y)) * plot_h;
+    let base_y = map_y(min_y.max(0.0).min(max_y));
+
+    let is_bars = spec.display_type == "bars" || spec.display_type == "bar";
+    let is_area = spec.display_type == "area" || non_empty.len() == 1;
+
+    for (idx, s) in non_empty.iter().take(5).enumerate() {
+        let color = palette[idx % palette.len()];
+        let sampled = downsample_points(&s.points, 120);
+        if is_bars {
+            let bar_w = (plot_w / (sampled.len().max(1) as f64) * 0.72).clamp(2.0, 14.0);
+            for &(x, y) in &sampled {
+                let px = map_x(x) - bar_w / 2.0;
+                let py = map_y(y);
+                let bh = (base_y - py).abs().max(1.0);
+                svg.push_str(&format!(
+                    r#"<rect x="{px:.1}" y="{:.1}" width="{bar_w:.1}" height="{bh:.1}" fill="{color}" fill-opacity="0.82" rx="1"/>"#,
+                    py.min(base_y)
+                ));
+            }
+        } else {
+            let mut poly = String::new();
+            for (pi, &(x, y)) in sampled.iter().enumerate() {
+                if pi > 0 {
+                    poly.push(' ');
+                }
+                poly.push_str(&format!("{:.1},{:.1}", map_x(x), map_y(y)));
+            }
+            if is_area && sampled.len() >= 2 {
+                let first_x = map_x(sampled[0].0);
+                let last_x = map_x(sampled[sampled.len() - 1].0);
+                let opacity = if non_empty.len() == 1 { "0.78" } else { "0.22" };
+                svg.push_str(&format!(
+                    r#"<polygon points="{first_x:.1},{base_y:.1} {poly} {last_x:.1},{base_y:.1}" fill="{color}" fill-opacity="{opacity}"/>"#
+                ));
+            }
+            svg.push_str(&format!(
+                r#"<polyline points="{poly}" fill="none" stroke="{color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>"#
+            ));
+        }
+    }
+
+    // Threshold markers (e.g. monitor alert / warning lines)
+    for m in spec.markers.iter().take(2) {
+        let my = map_y(m.value);
+        if my >= plot_y && my <= plot_y + plot_h {
+            svg.push_str(&format!(
+                r#"<line x1="{plot_x:.1}" y1="{my:.1}" x2="{:.1}" y2="{my:.1}" stroke="{}" stroke-width="1.2" stroke-dasharray="4 3"/>"#,
+                plot_x + plot_w,
+                m.color
+            ));
+        }
+    }
+
+    // X-axis time ticks (3 ticks: start, middle, end)
+    let x_y = plot_y + plot_h + 13.0;
+    if max_x > 1_000_000_000.0 {
+        for (ti, frac) in [(0, 0.0), (1, 0.5), (2, 1.0)] {
+            let ts = (min_x + (max_x - min_x) * frac) as i64;
+            let tx = plot_x + plot_w * frac;
+            let anchor = match ti {
+                0 => "start",
+                2 => "end",
+                _ => "middle",
+            };
+            let span_sec = (max_x - min_x) as i64;
+            let lbl = format_axis_time(ts, span_sec);
+            svg.push_str(&format!(
+                r##"<text x="{tx:.1}" y="{x_y:.1}" font-size="9.5" fill="#64748b" text-anchor="{anchor}">{}</text>"##,
+                xml_escape(&lbl)
+            ));
+        }
+    }
+
+    // Bottom legend with color swatches and latest values
+    let legend_y = height - 11.0;
+    let mut lx = plot_x;
+    for (idx, s) in non_empty.iter().take(3).enumerate() {
+        let color = palette[idx % palette.len()];
+        let latest = s.points.last().map(|p| p.1).unwrap_or(0.0);
+        let item_txt = format!(
+            "{} ({})",
+            truncate_chars(&s.label, 20),
+            format_compact_number(latest)
+        );
+        if lx + 120.0 > width - 12.0 && idx > 0 {
+            break;
+        }
+        svg.push_str(&format!(
+            r#"<rect x="{lx:.1}" y="{:.1}" width="8" height="8" rx="2" fill="{color}"/>"#,
+            legend_y - 7.5
+        ));
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="{legend_y:.1}" font-size="9.5" fill="#334155">{}</text>"##,
+            lx + 11.0,
+            xml_escape(&item_txt)
+        ));
+        lx += (item_txt.len() as f64) * 5.6 + 24.0;
+    }
+
+    svg.push_str("</svg>");
+    svg
+}
+
+fn render_query_value_body(
+    svg: &mut String,
+    spec: &WidgetSpec,
+    series: &[&ChartSeries],
+    color: &str,
+    width: f64,
+    height: f64,
+) {
+    let latest = series[0].points.last().map(|p| p.1).unwrap_or(0.0);
+    let val_str = format_compact_number(latest);
+    let unit = spec.unit_hint.as_deref().unwrap_or("");
+    let display = if unit.is_empty() {
+        val_str
+    } else {
+        format!("{val_str} {unit}")
+    };
+    svg.push_str(&format!(
+        r#"<text x="28" y="114" font-size="42" font-weight="700" fill="{color}">{}</text>"#,
+        xml_escape(&display)
+    ));
+    svg.push_str(&format!(
+        r##"<text x="28" y="142" font-size="11" fill="#64748b">{}</text>"##,
+        xml_escape(&truncate_chars(&series[0].label, 68))
+    ));
+    // Subtle mini sparkline on the right half
+    if series[0].points.len() >= 2 {
+        let sampled = downsample_points(&series[0].points, 60);
+        let sx = width * 0.56;
+        let sw = width - sx - 20.0;
+        let sy = 56.0;
+        let sh = height - 96.0;
+        let min_y = sampled.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+        let max_y = sampled
+            .iter()
+            .map(|p| p.1)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let span_y = (max_y - min_y).max(1.0);
+        let mut poly = String::new();
+        for (i, &(_, y)) in sampled.iter().enumerate() {
+            let px = sx + (i as f64 / (sampled.len() - 1).max(1) as f64) * sw;
+            let py = sy + sh - ((y - min_y) / span_y) * sh;
+            if i > 0 {
+                poly.push(' ');
+            }
+            poly.push_str(&format!("{px:.1},{py:.1}"));
+        }
+        svg.push_str(&format!(
+            r#"<polyline points="{poly}" fill="none" stroke="{color}" stroke-width="2" stroke-opacity="0.7"/>"#
+        ));
+    }
+}
+
+fn render_toplist_body(
+    svg: &mut String,
+    series: &[&ChartSeries],
+    palette: &[&str],
+    width: f64,
+    _height: f64,
+) {
+    let mut ranked: Vec<(&str, f64)> = series
+        .iter()
+        .filter_map(|s| s.points.last().map(|p| (s.label.as_str(), p.1)))
+        .collect();
+    ranked.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    let max_val = ranked.first().map(|x| x.1.abs()).unwrap_or(1.0).max(1e-9);
+    let bar_x = 18.0;
+    let bar_max_w = width - 92.0;
+    for (idx, (lbl, val)) in ranked.iter().take(5).enumerate() {
+        let y = 46.0 + idx as f64 * 31.0;
+        let bw = ((val.abs() / max_val) * bar_max_w).max(4.0);
+        let color = palette[idx % palette.len()];
+        svg.push_str(&format!(
+            r##"<text x="{bar_x:.1}" y="{:.1}" font-size="10.5" fill="#334155">{}</text>"##,
+            y,
+            xml_escape(&truncate_chars(lbl, 56))
+        ));
+        svg.push_str(&format!(
+            r#"<rect x="{bar_x:.1}" y="{:.1}" width="{bw:.1}" height="10" rx="3" fill="{color}" fill-opacity="0.85"/>"#,
+            y + 5.0
+        ));
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="{:.1}" font-size="10.5" font-weight="600" fill="#0f172a" text-anchor="end">{}</text>"##,
+            width - 16.0,
+            y + 13.5,
+            xml_escape(&format_compact_number(*val))
+        ));
+    }
+}
+
+fn render_empty_widget_body(svg: &mut String, spec: &WidgetSpec, width: f64, height: f64) {
+    svg.push_str(&format!(
+        r##"<rect x="16" y="42" width="{}" height="{}" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-dasharray="4 3"/>"##,
+        width - 32.0,
+        height - 60.0
+    ));
+    let query_preview = spec
+        .queries
+        .first()
+        .map(|q| truncate_chars(q, 66))
+        .unwrap_or_else(|| format!("Widget type: {}", spec.widget_type));
+    svg.push_str(&format!(
+        r##"<text x="{:.1}" y="106" font-size="12" font-weight="600" fill="#475569" text-anchor="middle">Datadog {} widget</text>"##,
+        width / 2.0,
+        xml_escape(&spec.widget_type)
+    ));
+    svg.push_str(&format!(
+        r##"<text x="{:.1}" y="128" font-size="10.5" fill="#64748b" text-anchor="middle">{}</text>"##,
+        width / 2.0,
+        xml_escape(&query_preview)
+    ));
+}
+
+/// Computes compact summary field chips for a live chart (Latest, Min/Max, Series count, Window).
+pub fn summarize_chart_fields(spec: &WidgetSpec, series: &[ChartSeries]) -> Vec<String> {
+    let mut fields = Vec::new();
+    let non_empty: Vec<&ChartSeries> = series.iter().filter(|s| !s.points.is_empty()).collect();
+    if let Some(first) = non_empty.first() {
+        if let Some(&(_, latest)) = first.points.last() {
+            fields.push(format!("Latest {}", format_compact_number(latest)));
+        }
+        let max_v = non_empty
+            .iter()
+            .flat_map(|s| s.points.iter().map(|p| p.1))
+            .fold(f64::NEG_INFINITY, f64::max);
+        if max_v.is_finite() {
+            fields.push(format!("Max {}", format_compact_number(max_v)));
+        }
+    }
+    if non_empty.len() > 1 {
+        fields.push(format!("{} series", non_empty.len()));
+    }
+    let rng = format_range_badge(spec.from_sec, spec.to_sec);
+    if !rng.is_empty() {
+        fields.push(rng);
+    }
+    fields
+}
+
+/// Applies extracted widget metadata + rendered SVG chart data URL onto a dashboard/monitor `LinkPreview`.
+pub fn attach_widget_preview(
+    card: &mut LinkPreview,
+    spec: &WidgetSpec,
+    series: &[ChartSeries],
+    cache_key: &str,
+) {
+    let data_url = render_widget_svg_data_url(spec, series);
+    let chart_fields = summarize_chart_fields(spec, series);
+    if !chart_fields.is_empty() {
+        card.fields = chart_fields;
+    }
+    card.image_url = Some(format!("datadog-chart://{cache_key}"));
+    card.image_data_url = Some(data_url);
+}
+
+fn choose_palette(name: Option<&str>) -> [&'static str; 6] {
+    match name {
+        Some("warm" | "red") => [
+            "#c8102e", "#e11d48", "#f97316", "#eab308", "#be123c", "#fb7185",
+        ],
+        Some("cool" | "blue") => [
+            "#2563eb", "#0ea5e9", "#06b6d4", "#6366f1", "#14b8a6", "#3b82f6",
+        ],
+        Some("green") => [
+            "#16a34a", "#10b981", "#22c55e", "#14b8a6", "#84cc16", "#059669",
+        ],
+        Some("purple") => [
+            "#632ca6", "#7c3aed", "#a855f7", "#c084fc", "#4f46e5", "#9333ea",
+        ],
+        _ => [
+            "#632ca6", "#2563eb", "#14b8a6", "#f59e0b", "#e11d48", "#10b981",
+        ],
+    }
+}
+
+fn downsample_points(pts: &[(f64, f64)], max_pts: usize) -> Vec<(f64, f64)> {
+    if pts.len() <= max_pts {
+        return pts.to_vec();
+    }
+    let step = (pts.len() - 1) as f64 / (max_pts - 1) as f64;
+    (0..max_pts)
+        .map(|i| pts[((i as f64) * step).round().min((pts.len() - 1) as f64) as usize])
+        .collect()
+}
+
+fn format_compact_number(v: f64) -> String {
+    let abs = v.abs();
+    if abs >= 1_000_000_000.0 {
+        format!("{:.1}B", v / 1_000_000_000.0)
+    } else if abs >= 1_000_000.0 {
+        format!("{:.1}M", v / 1_000_000.0)
+    } else if abs >= 1_000.0 {
+        format!("{:.1}K", v / 1_000.0)
+    } else if (v - v.round()).abs() < 1e-6 {
+        format!("{:.0}", v)
+    } else if abs >= 10.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+fn format_range_badge(from_sec: i64, to_sec: i64) -> String {
+    if from_sec <= 0 || to_sec <= from_sec {
+        return String::new();
+    }
+    let secs = to_sec - from_sec;
+    if secs >= 86_400 {
+        let days = (secs as f64 / 86_400.0).round() as i64;
+        format!("{days}d")
+    } else if secs >= 3600 {
+        let hrs = (secs as f64 / 3600.0).round() as i64;
+        format!("{hrs}h")
+    } else {
+        let mins = (secs / 60).max(1);
+        format!("{mins}m")
+    }
+}
+
+/// Pure-Rust epoch-seconds to ISO-8601 UTC string (`YYYY-MM-DDTHH:MM:SSZ`), Howard Hinnant algorithm.
+pub fn format_iso8601_utc(epoch_sec: i64) -> String {
+    let (y, m, d, hh, mm, ss) = split_utc(epoch_sec);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+fn format_axis_time(epoch_sec: i64, span_sec: i64) -> String {
+    let (_, m, d, hh, mm, _) = split_utc(epoch_sec);
+    let mon = match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        _ => "Dec",
+    };
+    if span_sec >= 2 * 86_400 {
+        format!("{mon} {d}")
+    } else {
+        format!("{hh:02}:{mm:02}")
+    }
+}
+
+fn split_utc(epoch_sec: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = epoch_sec.div_euclid(86_400);
+    let sod = epoch_sec.rem_euclid(86_400);
+    let hh = (sod / 3600) as u32;
+    let mm = ((sod % 3600) / 60) as u32;
+    let ss = (sod % 60) as u32;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m, d, hh, mm, ss)
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_query_param(url: &str, key: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_focused_widget_resolves_template_vars_and_renders_svg() {
+        let dash = serde_json::json!({
+            "title": "Local-Path PV Cleanup — Health",
+            "template_variables": [
+                { "name": "cluster", "prefix": "kube_cluster_name", "default": "*" }
+            ],
+            "widgets": [
+                {
+                    "id": 111,
+                    "definition": { "type": "note", "content": "Overview" }
+                },
+                {
+                    "id": 4501250880499831_u64,
+                    "definition": {
+                        "type": "timeseries",
+                        "title": "Active pv-cleanup Jobs",
+                        "requests": [{
+                            "display_type": "area",
+                            "style": { "palette": "warm" },
+                            "queries": [{
+                                "data_source": "metrics",
+                                "query": "sum:kubernetes_state.job.active{$cluster,kube_cronjob:*pv-cleanup*} by {kube_cluster_name}"
+                            }]
+                        }],
+                        "markers": [{ "value": "y = 50", "display_type": "error dashed" }]
+                    }
+                }
+            ]
+        });
+        let url = "https://msi.datadoghq.com/dashboard/vdq-ztf-xnj?tile_focus=4501250880499831&from_ts=1794378947325&to_ts=1796970947325&tpl_var_cluster=falcon-phx-ca";
+        let spec = extract_dashboard_widget(url, &dash).expect("should find focused widget");
+        assert_eq!(spec.title, "Active pv-cleanup Jobs");
+        assert_eq!(spec.display_type, "area");
+        assert_eq!(spec.palette.as_deref(), Some("warm"));
+        assert_eq!(
+            spec.queries,
+            vec![
+                "sum:kubernetes_state.job.active{kube_cluster_name:falcon-phx-ca,kube_cronjob:*pv-cleanup*} by {kube_cluster_name}"
+            ]
+        );
+        assert_eq!(spec.from_sec, 1_794_378_947);
+        assert_eq!(spec.to_sec, 1_796_970_947);
+        assert_eq!(spec.markers.len(), 1);
+
+        let rpc = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": serde_json::json!({
+                        "series": [{
+                            "metric": "kubernetes_state.job.active",
+                            "scope": "kube_cluster_name:falcon-phx-ca",
+                            "pointlist": [
+                                [1794378947000.0, 12.0],
+                                [1795674947000.0, 48.0],
+                                [1796970947000.0, 62.0]
+                            ]
+                        }]
+                    }).to_string()
+                }]
+            }
+        });
+        let series = parse_metric_series(&rpc);
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].points.len(), 3);
+
+        let svg = render_widget_svg(&spec, &series);
+        assert!(svg.contains("<svg "));
+        assert!(svg.contains("Active pv-cleanup Jobs"));
+        assert!(svg.contains("#c8102e")); // warm red palette!
+        assert!(svg.contains("30d"));
+        assert!(svg.contains("<polygon "));
+        assert!(svg.contains("stroke-dasharray=\"4 3\""));
+    }
+
+    #[test]
+    fn builds_metric_tool_args_from_live_mcp_schema() {
+        let schema_int = serde_json::json!({
+            "properties": {
+                "query": { "type": "string" },
+                "from": { "type": "integer", "description": "Start timestamp in seconds" },
+                "to": { "type": "integer", "description": "End timestamp in seconds" }
+            }
+        });
+        let args = build_metric_tool_args(Some(&schema_int), "avg:cpu{*}", 1700000000, 1700003600);
+        assert_eq!(args["query"], "avg:cpu{*}");
+        assert_eq!(args["from"], 1700000000);
+        assert_eq!(args["to"], 1700003600);
+
+        let schema_iso = serde_json::json!({
+            "properties": {
+                "metric_query": { "type": "string" },
+                "start_time": { "type": "string" },
+                "end_time": { "type": "string" }
+            }
+        });
+        let args2 = build_metric_tool_args(Some(&schema_iso), "avg:cpu{*}", 1700000000, 1700003600);
+        assert_eq!(args2["metric_query"], "avg:cpu{*}");
+        assert_eq!(args2["start_time"], "2023-11-14T22:13:20Z");
+        assert_eq!(args2["end_time"], "2023-11-14T23:13:20Z");
+    }
+}

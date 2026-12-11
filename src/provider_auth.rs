@@ -880,24 +880,69 @@ fn fetch_datadog_preview(
     match target {
         DatadogTarget::Monitor { host, id } => {
             let meta = effective_datadog_meta(host, configured_site, oauth_meta);
-            // 1. Direct REST API when API keys or OAuth Bearer are accepted.
+            // 1. Direct REST API when legacy API keys are configured.
             let api_url = format!("https://api.{}/api/v1/monitor/{id}", meta.site);
             if has_keys
                 && let Ok(json) = datadog_api_get_with_keys(&api_url)
-                && let Some(card) = parse_datadog_monitor(url, id, &json)
+                && let Some(mut card) = parse_datadog_monitor(url, id, &json)
             {
+                if let Some(spec) =
+                    crate::datadog_chart::extract_monitor_widget(&json, current_epoch_sec())
+                {
+                    enrich_datadog_widget_thumbnail(
+                        &mut card,
+                        None,
+                        &meta,
+                        true,
+                        &spec,
+                        &format!("mon-{id}"),
+                    );
+                }
                 return card;
             }
             // 2. Datadog OAuth 2.1 + MCP Server (`search_datadog_monitors`, zero API keys!).
             if has_oauth {
-                match call_datadog_mcp_tool(
-                    &meta,
-                    "search_datadog_monitors",
-                    serde_json::json!({ "query": format!("id:{id}") }),
-                ) {
-                    Ok(val) => {
-                        if let Some(card) = parse_datadog_mcp_monitor(url, id, &val) {
-                            return card;
+                match McpSession::connect(&meta) {
+                    Ok(mut sess) => {
+                        match sess.call_tool(
+                            "search_datadog_monitors",
+                            serde_json::json!({ "query": format!("id:{id}") }),
+                        ) {
+                            Ok(val) => {
+                                if let Some((mut card, raw_mon)) =
+                                    parse_datadog_mcp_monitor_with_raw(url, id, &val)
+                                {
+                                    if let Some(mon_json) = raw_mon
+                                        && let Some(spec) =
+                                            crate::datadog_chart::extract_monitor_widget(
+                                                &mon_json,
+                                                current_epoch_sec(),
+                                            )
+                                    {
+                                        enrich_datadog_widget_thumbnail(
+                                            &mut card,
+                                            Some(&mut sess),
+                                            &meta,
+                                            has_keys,
+                                            &spec,
+                                            &format!("mon-{id}"),
+                                        );
+                                    }
+                                    return card;
+                                }
+                            }
+                            Err(DatadogErr::Auth) => {
+                                return datadog_auth_card(
+                                    url,
+                                    host,
+                                    &format!("Monitor #{id}"),
+                                    true,
+                                );
+                            }
+                            Err(DatadogErr::Denied) => {
+                                return datadog_permission_card(url, &format!("Monitor #{id}"));
+                            }
+                            Err(DatadogErr::Other) => {}
                         }
                     }
                     Err(DatadogErr::Auth) => {
@@ -924,19 +969,60 @@ fn fetch_datadog_preview(
             let api_url = format!("https://api.{}/api/v1/dashboard/{id}", meta.site);
             if has_keys
                 && let Ok(json) = datadog_api_get_with_keys(&api_url)
-                && let Some(card) = parse_datadog_dashboard(url, id, &json)
+                && let Some(mut card) = parse_datadog_dashboard(url, id, &json)
             {
+                if let Some(spec) = crate::datadog_chart::extract_dashboard_widget(url, &json) {
+                    apply_focused_widget_metadata(&mut card, url, &spec);
+                    let cache_key = dashboard_chart_cache_key(id, &spec);
+                    enrich_datadog_widget_thumbnail(
+                        &mut card, None, &meta, true, &spec, &cache_key,
+                    );
+                }
                 return card;
             }
             if has_oauth {
-                match call_datadog_mcp_tool(
-                    &meta,
-                    "get_datadog_dashboard",
-                    serde_json::json!({ "dashboard_id": id }),
-                ) {
-                    Ok(val) => {
-                        if let Some(card) = parse_datadog_mcp_dashboard(url, id, &val) {
-                            return card;
+                match McpSession::connect(&meta) {
+                    Ok(mut sess) => {
+                        match sess.call_tool(
+                            "get_datadog_dashboard",
+                            serde_json::json!({ "dashboard_id": id }),
+                        ) {
+                            Ok(val) => {
+                                if let Some((mut card, raw_dash)) =
+                                    parse_datadog_mcp_dashboard_with_raw(url, id, &val)
+                                {
+                                    if let Some(dash_json) = raw_dash
+                                        && let Some(spec) =
+                                            crate::datadog_chart::extract_dashboard_widget(
+                                                url, &dash_json,
+                                            )
+                                    {
+                                        apply_focused_widget_metadata(&mut card, url, &spec);
+                                        let cache_key = dashboard_chart_cache_key(id, &spec);
+                                        enrich_datadog_widget_thumbnail(
+                                            &mut card,
+                                            Some(&mut sess),
+                                            &meta,
+                                            has_keys,
+                                            &spec,
+                                            &cache_key,
+                                        );
+                                    }
+                                    return card;
+                                }
+                            }
+                            Err(DatadogErr::Auth) => {
+                                return datadog_auth_card(
+                                    url,
+                                    host,
+                                    &format!("Dashboard {id}"),
+                                    true,
+                                );
+                            }
+                            Err(DatadogErr::Denied) => {
+                                return datadog_permission_card(url, &format!("Dashboard {id}"));
+                            }
+                            Err(DatadogErr::Other) => {}
                         }
                     }
                     Err(DatadogErr::Auth) => {
@@ -1181,39 +1267,75 @@ fn datadog_api_get_with_keys(api_url: &str) -> Result<Value, DatadogErr> {
     }
 }
 
-/// Calls a tool on Datadog's official remote MCP Server (Streamable HTTP JSON-RPC 2.0)
-/// using the OS Keychain OAuth 2.1 Bearer token.
-fn call_datadog_mcp_tool(
-    meta: &DatadogOAuthMeta,
-    tool_name: &str,
-    arguments: Value,
-) -> Result<Value, DatadogErr> {
-    if !is_trusted_datadog_https_url(&meta.mcp_endpoint) {
-        return Err(DatadogErr::Other);
-    }
-    call_datadog_mcp_tool_once(&meta.mcp_endpoint, tool_name, arguments)
+/// Reusable Streamable HTTP JSON-RPC 2.0 session against Datadog's remote MCP Server.
+struct McpSession {
+    endpoint: String,
+    session_id: Option<String>,
+    next_id: u64,
+    tools_cache: Option<Vec<Value>>,
 }
 
-fn call_datadog_mcp_tool_once(
-    mcp_endpoint: &str,
-    tool_name: &str,
-    arguments: Value,
-) -> Result<Value, DatadogErr> {
-    // MCP Streamable HTTP handshake (captures optional `Mcp-Session-Id`).
-    let init_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": { "name": "openidea-slack", "version": "0.1.0" }
+impl McpSession {
+    fn connect(meta: &DatadogOAuthMeta) -> Result<Self, DatadogErr> {
+        if !is_trusted_datadog_https_url(&meta.mcp_endpoint) {
+            return Err(DatadogErr::Other);
         }
-    });
-    let init_resp = host::fetch(&HttpRequest {
-        method: "POST".into(),
-        url: mcp_endpoint.to_owned(),
-        headers: vec![
+        let init_req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": { "name": "openidea-slack", "version": "0.1.0" }
+            }
+        });
+        let init_resp = host::fetch(&HttpRequest {
+            method: "POST".into(),
+            url: meta.mcp_endpoint.clone(),
+            headers: vec![
+                (
+                    "Authorization".into(),
+                    format!("Bearer {{{{secret:{SECRET_DATADOG_OAUTH_TOKEN}}}}}"),
+                ),
+                ("Content-Type".into(), "application/json".into()),
+                (
+                    "Accept".into(),
+                    "application/json, text/event-stream".into(),
+                ),
+                ("MCP-Protocol-Version".into(), "2025-03-26".into()),
+            ],
+            body: Some(init_req.to_string().into_bytes()),
+            timeout_ms: Some(8_000),
+        });
+        let session_id = match init_resp {
+            Ok(r) if matches!(r.status, 401 | 403) => return Err(DatadogErr::Auth),
+            Ok(r) if r.status < 300 => r
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
+                .map(|(_, v)| v.clone()),
+            Err(openidea_plugin::Error::Denied(_)) => return Err(DatadogErr::Denied),
+            _ => None,
+        };
+        Ok(Self {
+            endpoint: meta.mcp_endpoint.clone(),
+            session_id,
+            next_id: 2,
+            tools_cache: None,
+        })
+    }
+
+    fn post_rpc(&mut self, method: &str, params: Value) -> Result<Value, DatadogErr> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let mut headers = vec![
             (
                 "Authorization".into(),
                 format!("Bearer {{{{secret:{SECRET_DATADOG_OAUTH_TOKEN}}}}}"),
@@ -1224,59 +1346,259 @@ fn call_datadog_mcp_tool_once(
                 "application/json, text/event-stream".into(),
             ),
             ("MCP-Protocol-Version".into(), "2025-03-26".into()),
-        ],
-        body: Some(init_req.to_string().into_bytes()),
-        timeout_ms: Some(8_000),
-    });
-    let session_id = match init_resp {
-        Ok(r) if matches!(r.status, 401 | 403) => return Err(DatadogErr::Auth),
-        Ok(r) if r.status < 300 => r
-            .headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
-            .map(|(_, v)| v.clone()),
-        Err(openidea_plugin::Error::Denied(_)) => return Err(DatadogErr::Denied),
-        _ => None,
-    };
-
-    let call_req = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "tools/call",
-        "params": {
-            "name": tool_name,
-            "arguments": arguments,
+        ];
+        if let Some(sid) = &self.session_id {
+            headers.push(("Mcp-Session-Id".into(), sid.clone()));
         }
-    });
-    let mut headers = vec![
-        (
-            "Authorization".into(),
-            format!("Bearer {{{{secret:{SECRET_DATADOG_OAUTH_TOKEN}}}}}"),
-        ),
-        ("Content-Type".into(), "application/json".into()),
-        (
-            "Accept".into(),
-            "application/json, text/event-stream".into(),
-        ),
-        ("MCP-Protocol-Version".into(), "2025-03-26".into()),
-    ];
-    if let Some(sid) = session_id {
-        headers.push(("Mcp-Session-Id".into(), sid));
+        let resp = match host::fetch(&HttpRequest {
+            method: "POST".into(),
+            url: self.endpoint.clone(),
+            headers,
+            body: Some(req.to_string().into_bytes()),
+            timeout_ms: Some(10_000),
+        }) {
+            Ok(r) if matches!(r.status, 401 | 403) => return Err(DatadogErr::Auth),
+            Ok(r) if r.status < 300 => r,
+            Err(openidea_plugin::Error::Denied(_)) => return Err(DatadogErr::Denied),
+            _ => return Err(DatadogErr::Other),
+        };
+        parse_mcp_jsonrpc_body(&resp.body).ok_or(DatadogErr::Other)
     }
-    let resp = match host::fetch(&HttpRequest {
-        method: "POST".into(),
-        url: mcp_endpoint.to_owned(),
-        headers,
-        body: Some(call_req.to_string().into_bytes()),
-        timeout_ms: Some(10_000),
-    }) {
-        Ok(r) if matches!(r.status, 401 | 403) => return Err(DatadogErr::Auth),
-        Ok(r) if r.status < 300 => r,
-        Err(openidea_plugin::Error::Denied(_)) => return Err(DatadogErr::Denied),
-        _ => return Err(DatadogErr::Other),
-    };
 
-    parse_mcp_jsonrpc_body(&resp.body).ok_or(DatadogErr::Other)
+    fn call_tool(&mut self, tool_name: &str, arguments: Value) -> Result<Value, DatadogErr> {
+        self.post_rpc(
+            "tools/call",
+            serde_json::json!({
+                "name": tool_name,
+                "arguments": arguments,
+            }),
+        )
+    }
+
+    fn tool_schema(&mut self, tool_name: &str) -> Option<Value> {
+        if self.tools_cache.is_none() {
+            let list = self
+                .post_rpc("tools/list", serde_json::json!({}))
+                .ok()
+                .and_then(|v| v["result"]["tools"].as_array().cloned())
+                .unwrap_or_default();
+            self.tools_cache = Some(list);
+        }
+        self.tools_cache.as_ref().and_then(|tools| {
+            tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(tool_name))
+                .and_then(|t| t.get("inputSchema").cloned())
+        })
+    }
+
+    fn has_tool(&mut self, tool_name: &str) -> bool {
+        self.tool_schema(tool_name).is_some()
+    }
+}
+
+/// Calls a single tool on Datadog's official remote MCP Server using the OS Keychain OAuth 2.1 Bearer token.
+fn call_datadog_mcp_tool(
+    meta: &DatadogOAuthMeta,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, DatadogErr> {
+    let mut sess = McpSession::connect(meta)?;
+    sess.call_tool(tool_name, arguments)
+}
+
+fn current_epoch_sec() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(1_796_970_000)
+}
+
+fn dashboard_chart_cache_key(dash_id: &str, spec: &crate::datadog_chart::WidgetSpec) -> String {
+    let wid = spec.id.as_deref().unwrap_or("primary");
+    format!("dash-{dash_id}-{wid}-{}-{}", spec.from_sec, spec.to_sec)
+}
+
+fn apply_focused_widget_metadata(
+    card: &mut LinkPreview,
+    url: &str,
+    spec: &crate::datadog_chart::WidgetSpec,
+) {
+    if extract_url_query_param(url, "tile_focus").is_some() {
+        let dash_title = card.title.take();
+        card.title = Some(spec.title.clone());
+        if let Some(dt) = dash_title
+            && dt != spec.title
+        {
+            card.footer = Some(dt);
+        }
+        card.badge = Some(pretty_widget_badge(&spec.widget_type));
+    }
+}
+
+fn pretty_widget_badge(wt: &str) -> String {
+    match wt {
+        "timeseries" => "Timeseries".into(),
+        "query_value" => "Query Value".into(),
+        "toplist" => "Toplist".into(),
+        "change" => "Change".into(),
+        "distribution" => "Distribution".into(),
+        "heatmap" => "Heatmap".into(),
+        other if !other.is_empty() => {
+            let mut c = other.chars();
+            match c.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), c.as_str()),
+                None => "Widget".into(),
+            }
+        }
+        _ => "Widget".into(),
+    }
+}
+
+/// Enriches a Datadog dashboard/monitor `LinkPreview` with a chart thumbnail:
+/// 1) Prefers Datadog's official Graph Snapshot API (`GET /api/v1/graph/snapshot` via keys or
+///    Datadog MCP `execute_code` calling `SnapshotsApi.getGraphSnapshot`), returning Datadog's native PNG.
+/// 2) Seamlessly falls back to querying live timeseries via Datadog MCP `get_datadog_metric`
+///    (with dynamic `tools/list` schema matching) and rendering a crisp high-DPI Datadog SVG chart.
+fn enrich_datadog_widget_thumbnail(
+    card: &mut LinkPreview,
+    mut session: Option<&mut McpSession>,
+    meta: &DatadogOAuthMeta,
+    has_keys: bool,
+    spec: &crate::datadog_chart::WidgetSpec,
+    cache_key: &str,
+) {
+    let (start_sec, end_sec) = if spec.from_sec > 0 && spec.to_sec > spec.from_sec {
+        (spec.from_sec, spec.to_sec)
+    } else {
+        let now = current_epoch_sec();
+        (now - 4 * 3600, now)
+    };
+    let mut effective_spec = spec.clone();
+    effective_spec.from_sec = start_sec;
+    effective_spec.to_sec = end_sec;
+
+    // Tier 1: Official Datadog Graph Snapshot API (native Datadog server-rendered PNG).
+    if let Some(first_q) = effective_spec.queries.first() {
+        let mut snap_url: Option<String> = None;
+
+        // 1a. Direct `/api/v1/graph/snapshot` when API+App keys are configured.
+        if has_keys {
+            snap_url = fetch_graph_snapshot_via_keys(
+                &meta.site,
+                first_q,
+                start_sec,
+                end_sec,
+                &effective_spec.title,
+            );
+        }
+
+        // 1b. Datadog MCP `execute_code` calling `getGraphSnapshot` using the user's OAuth identity.
+        if snap_url.is_none()
+            && let Some(ref mut sess) = session
+            && sess.has_tool("execute_code")
+        {
+            snap_url = fetch_graph_snapshot_via_mcp_code(
+                sess,
+                first_q,
+                start_sec,
+                end_sec,
+                &effective_spec.title,
+            );
+        }
+
+        if let Some(url_str) = snap_url
+            && is_trusted_datadog_https_url(&url_str)
+            && let Ok(png_data_url) = crate::link_preview::fetch_thumbnail_data_url(&url_str)
+        {
+            card.image_url = Some(url_str);
+            card.image_data_url = Some(png_data_url);
+            return;
+        }
+    }
+
+    // Tier 2: Live Datadog MCP `get_datadog_metric` timeseries + high-DPI Datadog SVG chart thumbnail.
+    let mut all_series = Vec::new();
+    if let Some(ref mut sess) = session
+        && effective_spec.data_source == "metrics"
+        && !effective_spec.queries.is_empty()
+    {
+        let schema = sess.tool_schema("get_datadog_metric");
+        for q in effective_spec.queries.iter().take(2) {
+            let args = crate::datadog_chart::build_metric_tool_args(
+                schema.as_ref(),
+                q,
+                start_sec,
+                end_sec,
+            );
+            if let Ok(rpc) = sess.call_tool("get_datadog_metric", args) {
+                let parsed = crate::datadog_chart::parse_metric_series(&rpc);
+                all_series.extend(parsed);
+            }
+        }
+    }
+
+    crate::datadog_chart::attach_widget_preview(card, &effective_spec, &all_series, cache_key);
+}
+
+fn fetch_graph_snapshot_via_keys(
+    site: &str,
+    metric_query: &str,
+    start_sec: i64,
+    end_sec: i64,
+    title: &str,
+) -> Option<String> {
+    let url = format!(
+        "https://api.{site}/api/v1/graph/snapshot?metric_query={}&start={start_sec}&end={end_sec}&title={}&width=600&height=240",
+        crate::slack_api::url_encode(metric_query),
+        crate::slack_api::url_encode(title),
+    );
+    let json = datadog_api_get_with_keys(&url).ok()?;
+    json["snapshot_url"]
+        .as_str()
+        .filter(|u| is_trusted_datadog_https_url(u))
+        .map(str::to_owned)
+}
+
+fn fetch_graph_snapshot_via_mcp_code(
+    sess: &mut McpSession,
+    metric_query: &str,
+    start_sec: i64,
+    end_sec: i64,
+    title: &str,
+) -> Option<String> {
+    let q_json = serde_json::to_string(metric_query).ok()?;
+    let t_json = serde_json::to_string(title).ok()?;
+    let code = format!(
+        "const api = dd.snapshots || dd.v1?.snapshots;\n\
+         if (!api || typeof api.getGraphSnapshot !== 'function') return {{ snapshot_url: null }};\n\
+         const r = await api.getGraphSnapshot({{ metricQuery: {q_json}, start: {start_sec}, end: {end_sec}, title: {t_json}, width: 600, height: 240 }});\n\
+         return {{ snapshot_url: r?.snapshotUrl || r?.snapshot_url || null }};"
+    );
+    let schema = sess.tool_schema("execute_code");
+    let code_key = schema
+        .as_ref()
+        .and_then(|s| s["properties"].as_object())
+        .and_then(|props| {
+            props
+                .keys()
+                .find(|k| matches!(k.as_str(), "code" | "script" | "source"))
+                .cloned()
+        })
+        .unwrap_or_else(|| "code".into());
+    let mut args = serde_json::Map::new();
+    args.insert(code_key, Value::String(code));
+    let rpc = sess.call_tool("execute_code", Value::Object(args)).ok()?;
+    let (json, _) = extract_mcp_result_payload(&rpc)?;
+    json.as_ref()
+        .and_then(|v| {
+            v["snapshot_url"]
+                .as_str()
+                .or_else(|| v["snapshotUrl"].as_str())
+                .or_else(|| v["result"]["snapshot_url"].as_str())
+        })
+        .filter(|u| is_trusted_datadog_https_url(u))
+        .map(str::to_owned)
 }
 
 /// Parses an MCP Streamable HTTP response (either direct JSON-RPC or SSE `data: {...}` frames).
@@ -1324,6 +1646,14 @@ fn extract_mcp_result_payload(rpc: &Value) -> Option<(Option<Value>, Option<Stri
 }
 
 pub fn parse_datadog_mcp_monitor(url: &str, id: &str, rpc: &Value) -> Option<LinkPreview> {
+    parse_datadog_mcp_monitor_with_raw(url, id, rpc).map(|(card, _)| card)
+}
+
+fn parse_datadog_mcp_monitor_with_raw(
+    url: &str,
+    id: &str,
+    rpc: &Value,
+) -> Option<(LinkPreview, Option<Value>)> {
     let (json, raw_text) = extract_mcp_result_payload(rpc)?;
     if let Some(v) = json {
         let target_obj = v
@@ -1333,7 +1663,7 @@ pub fn parse_datadog_mcp_monitor(url: &str, id: &str, rpc: &Value) -> Option<Lin
             .or_else(|| v["data"].as_array().and_then(|arr| arr.first()))
             .unwrap_or(&v);
         if let Some(card) = parse_datadog_monitor(url, id, target_obj) {
-            return Some(card);
+            return Some((card, Some(target_obj.clone())));
         }
     }
     let text = raw_text?;
@@ -1344,24 +1674,35 @@ pub fn parse_datadog_mcp_monitor(url: &str, id: &str, rpc: &Value) -> Option<Lin
         .trim_start_matches('#')
         .trim()
         .to_owned();
-    Some(LinkPreview {
-        url: url.to_owned(),
-        title: Some(first_line),
-        text: clean_excerpt(Some(&text), 180),
-        site_name: Some("Datadog".into()),
-        badge: Some("Monitor".into()),
-        color: Some("#632ca6".into()),
-        footer: Some(format!("Monitor #{id}")),
-        ..LinkPreview::default()
-    })
+    Some((
+        LinkPreview {
+            url: url.to_owned(),
+            title: Some(first_line),
+            text: clean_excerpt(Some(&text), 180),
+            site_name: Some("Datadog".into()),
+            badge: Some("Monitor".into()),
+            color: Some("#632ca6".into()),
+            footer: Some(format!("Monitor #{id}")),
+            ..LinkPreview::default()
+        },
+        None,
+    ))
 }
 
 pub fn parse_datadog_mcp_dashboard(url: &str, id: &str, rpc: &Value) -> Option<LinkPreview> {
+    parse_datadog_mcp_dashboard_with_raw(url, id, rpc).map(|(card, _)| card)
+}
+
+fn parse_datadog_mcp_dashboard_with_raw(
+    url: &str,
+    id: &str,
+    rpc: &Value,
+) -> Option<(LinkPreview, Option<Value>)> {
     let (json, raw_text) = extract_mcp_result_payload(rpc)?;
     if let Some(v) = json
         && let Some(card) = parse_datadog_dashboard(url, id, &v)
     {
-        return Some(card);
+        return Some((card, Some(v)));
     }
     let text = raw_text?;
     let first_line = text
@@ -1371,16 +1712,19 @@ pub fn parse_datadog_mcp_dashboard(url: &str, id: &str, rpc: &Value) -> Option<L
         .trim_start_matches('#')
         .trim()
         .to_owned();
-    Some(LinkPreview {
-        url: url.to_owned(),
-        title: Some(first_line),
-        text: clean_excerpt(Some(&text), 180),
-        site_name: Some("Datadog".into()),
-        badge: Some("Dashboard".into()),
-        color: Some("#632ca6".into()),
-        footer: Some(format!("Dashboard {id}")),
-        ..LinkPreview::default()
-    })
+    Some((
+        LinkPreview {
+            url: url.to_owned(),
+            title: Some(first_line),
+            text: clean_excerpt(Some(&text), 180),
+            site_name: Some("Datadog".into()),
+            badge: Some("Dashboard".into()),
+            color: Some("#632ca6".into()),
+            footer: Some(format!("Dashboard {id}")),
+            ..LinkPreview::default()
+        },
+        None,
+    ))
 }
 
 fn parse_datadog_mcp_generic(url: &str, kind: &str, id: &str, rpc: &Value) -> Option<LinkPreview> {

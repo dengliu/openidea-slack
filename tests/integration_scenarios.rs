@@ -27,6 +27,7 @@ fn slack_host() -> MockHost {
         "net:us3.datadoghq.com",
         "net:mcp.us3.datadoghq.com",
         "net:msi.datadoghq.com",
+        "net:p.datadoghq.com",
         "fs.read:/mock/slack/IndexedDB",
         "fs.read:~/Library/Application Support/Slack/IndexedDB",
         "net:wss-primary.slack.com",
@@ -2754,21 +2755,51 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                         .into_bytes(),
                 });
             }
+            if method == "tools/list" {
+                return Ok(json_ok(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": {
+                        "tools": [
+                            {
+                                "name": "execute_code",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "code": { "type": "string" } }
+                                }
+                            },
+                            {
+                                "name": "get_datadog_metric",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "query": { "type": "string" },
+                                        "from": { "type": "integer", "description": "Start epoch seconds" },
+                                        "to": { "type": "integer", "description": "End epoch seconds" }
+                                    }
+                                }
+                            }
+                        ]
+                    }
+                })));
+            }
             if method == "tools/call" {
                 let name = rpc["params"]["name"].as_str().unwrap_or("");
                 if name == "search_datadog_monitors" {
-                    // Return SSE `data:` frame (Streamable HTTP) with Monitor JSON payload!
+                    // Return SSE `data:` frame (Streamable HTTP) with Monitor JSON payload including query!
                     let payload = serde_json::json!({
                         "jsonrpc": "2.0",
-                        "id": 2,
+                        "id": rpc["id"],
                         "result": {
                             "content": [{
                                 "type": "text",
                                 "text": serde_json::json!({
                                     "monitors": [{
+                                        "id": 29684902,
                                         "name": "[Cost] Log ingestion surge",
                                         "overall_state": "Alert",
                                         "type": "metric alert",
+                                        "query": "avg(last_15m):sum:logs.bytes{service:souschef-falcon} > 500",
                                         "message": "Log volume exceeded 5x baseline.",
                                         "tags": ["service:souschef-falcon"]
                                     }]
@@ -2782,10 +2813,36 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                         body: format!("event: message\ndata: {payload}\n\n").into_bytes(),
                     });
                 }
+                if name == "execute_code" {
+                    let code = rpc["params"]["arguments"]["code"].as_str().unwrap_or("");
+                    if code.contains("logs.bytes") {
+                        // Tier 1: official Datadog Graph Snapshot API succeeds with native PNG URL!
+                        return Ok(json_ok(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc["id"],
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": serde_json::json!({
+                                        "snapshot_url": "https://p.datadoghq.com/snapshot/view/live-snap.png"
+                                    }).to_string()
+                                }]
+                            }
+                        })));
+                    }
+                    // For dashboard tile_focus test, simulate snapshot unavailable -> triggers Tier 2 live SVG!
+                    return Ok(json_ok(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc["id"],
+                        "result": {
+                            "content": [{ "type": "text", "text": "{\"snapshot_url\": null}" }]
+                        }
+                    })));
+                }
                 if name == "get_datadog_dashboard" {
                     return Ok(json_ok(serde_json::json!({
                         "jsonrpc": "2.0",
-                        "id": 2,
+                        "id": rpc["id"],
                         "result": {
                             "content": [{
                                 "type": "text",
@@ -2794,13 +2851,65 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                                     "description": "Real-time GPU utilization & thermal metrics",
                                     "layout_type": "ordered",
                                     "author_handle": "dengliu@microsoft.com",
-                                    "widgets": [1, 2, 3, 4]
+                                    "widgets": [{
+                                        "id": 4501250880499831_u64,
+                                        "definition": {
+                                            "type": "timeseries",
+                                            "title": "Active pv-cleanup Jobs",
+                                            "requests": [{
+                                                "display_type": "area",
+                                                "style": { "palette": "warm" },
+                                                "queries": [{
+                                                    "data_source": "metrics",
+                                                    "query": "sum:kubernetes_state.job.active{kube_cronjob:*pv-cleanup*}"
+                                                }]
+                                            }]
+                                        }
+                                    }]
+                                }).to_string()
+                            }]
+                        }
+                    })));
+                }
+                if name == "get_datadog_metric" {
+                    assert_eq!(
+                        rpc["params"]["arguments"]["query"],
+                        "sum:kubernetes_state.job.active{kube_cronjob:*pv-cleanup*}"
+                    );
+                    assert_eq!(rpc["params"]["arguments"]["from"], 1794378947);
+                    assert_eq!(rpc["params"]["arguments"]["to"], 1796970947);
+                    return Ok(json_ok(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc["id"],
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::json!({
+                                    "series": [{
+                                        "metric": "kubernetes_state.job.active",
+                                        "scope": "kube_cluster_name:falcon-phx-ca",
+                                        "pointlist": [
+                                            [1794378947000.0, 4.0],
+                                            [1795674947000.0, 28.0],
+                                            [1796970947000.0, 42.0]
+                                        ]
+                                    }]
                                 }).to_string()
                             }]
                         }
                     })));
                 }
             }
+        }
+        if req.url == "https://p.datadoghq.com/snapshot/view/live-snap.png" {
+            let png_bytes: Vec<u8> = vec![
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+            ];
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: png_bytes,
+            });
         }
         if req.url.contains("/users.info") {
             return Ok(json_ok(serde_json::json!({
@@ -2898,8 +3007,15 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         .unwrap();
     assert_eq!(dd_card["preview"]["title"], "[Cost] Log ingestion surge");
     assert_eq!(dd_card["preview"]["badge"], "Alert");
+    assert!(
+        dd_card["preview"]["imageDataUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,")),
+        "expected Tier 1 official Datadog PNG snapshot on monitor card: {dd_card}"
+    );
 
-    // 4. Subsequent Dashboard preview reuses the saved Keychain OAuth token with zero prompts!
+    // 4. Subsequent Dashboard `tile_focus` preview reuses the saved Keychain OAuth token, focuses widget #4501250880499831,
+    // queries live timeseries via `get_datadog_metric`, and renders Tier 2 high-DPI Datadog SVG chart thumbnail!
     plugin
         .handle(
             "channel",
@@ -2907,7 +3023,7 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                 "ch:C_OPS",
                 serde_json::json!({
                     "op": "fetchLinkPreview",
-                    "url": "https://msi.datadoghq.com/dashboard/abc-def-123"
+                    "url": "https://msi.datadoghq.com/dashboard/abc-def-123?tile_focus=4501250880499831&from_ts=1794378947325&to_ts=1796970947325"
                 })
                 .to_string(),
             ),
@@ -2920,9 +3036,15 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
         .rfind(|v| v["type"] == "linkPreview")
         .unwrap();
-    assert_eq!(dash_card["preview"]["title"], "Falcon GPU Fleet Health");
-    assert_eq!(dash_card["preview"]["badge"], "Dashboard");
-    assert_eq!(dash_card["preview"]["authorName"], "dengliu@microsoft.com");
+    assert_eq!(dash_card["preview"]["title"], "Active pv-cleanup Jobs");
+    assert_eq!(dash_card["preview"]["badge"], "Timeseries");
+    assert_eq!(dash_card["preview"]["footer"], "Falcon GPU Fleet Health");
+    assert!(
+        dash_card["preview"]["imageDataUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,")),
+        "expected Tier 2 live Datadog SVG chart thumbnail on focused widget card: {dash_card}"
+    );
 
     // 5. Expired token (HTTP 401) cleanly surfaces the inline browser re-authorize card!
     plugin
