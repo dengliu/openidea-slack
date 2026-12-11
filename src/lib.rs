@@ -299,6 +299,88 @@ impl SlackPlugin {
         Ok(())
     }
 
+    /// Hydrates channel members via `conversations.members` + `users.info` + presence + avatars
+    /// when the user invokes `@` mention autocomplete in a conversation tab.
+    pub fn load_channel_mentions(&mut self, key: &ConversationKey) {
+        if self.state.persisted.demo_mode || !host::secret_is_set(SECRET_USER_TOKEN) {
+            return;
+        }
+        let effective_host = self.workspace_host().map(str::to_owned);
+        let task = host::begin_task("Loading channel members…", false);
+        let mut uids_to_hydrate: Vec<String> = Vec::new();
+
+        // Ensure current user profile is populated so `(you)` shows real name & avatar.
+        if let Some(my_uid) = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.clone())
+            .filter(|id| !id.is_empty())
+        {
+            if self
+                .state
+                .persisted
+                .users
+                .get(&my_uid)
+                .is_none_or(|u| !u.profile_enriched)
+                && let Ok(mut profile) =
+                    slack_api::fetch_user_info(effective_host.as_deref(), &my_uid)
+            {
+                profile.online = true;
+                self.state
+                    .persisted
+                    .users
+                    .insert(profile.id.clone(), profile);
+            }
+            uids_to_hydrate.push(my_uid);
+        }
+
+        if !self.state.channel_members.contains_key(&key.channel_id)
+            && !matches!(key.kind, ConversationKind::Dm)
+            && let Ok(members) =
+                slack_api::fetch_channel_members(effective_host.as_deref(), &key.channel_id, 60)
+        {
+            let mut info_lookups = 0usize;
+            let mut presence_lookups = 0usize;
+            for uid in &members {
+                let needs_info = self
+                    .state
+                    .persisted
+                    .users
+                    .get(uid)
+                    .is_none_or(|u| !u.profile_enriched);
+                if needs_info && info_lookups < 25 {
+                    info_lookups += 1;
+                    if let Ok(profile) = slack_api::fetch_user_info(effective_host.as_deref(), uid)
+                    {
+                        self.state
+                            .persisted
+                            .users
+                            .insert(profile.id.clone(), profile);
+                    }
+                }
+                if presence_lookups < 15
+                    && let Ok(online) =
+                        slack_api::fetch_user_presence(effective_host.as_deref(), uid)
+                {
+                    presence_lookups += 1;
+                    if let Some(u) = self.state.persisted.users.get_mut(uid) {
+                        u.online = online;
+                    }
+                }
+                uids_to_hydrate.push(uid.clone());
+            }
+            self.state
+                .channel_members
+                .insert(key.channel_id.clone(), members);
+        }
+
+        task.report(80, Some(100), Some("Caching member avatars"));
+        self.hydrate_avatars(&uids_to_hydrate, 20);
+        self.state.save();
+    }
+
     /// Downloads missing user profile images (`data:image/...;base64,...`) into the private
     /// plugin avatar cache (requires optional `net:*.slack-edge.com` / `net:secure.gravatar.com`).
     pub fn hydrate_avatars(&mut self, user_ids: &[String], max_fetches: usize) {
@@ -1657,6 +1739,10 @@ impl SlackPlugin {
             }
             TabCommand::AttachActiveSelection => {
                 self.attach_active_selection(key, ctx);
+            }
+            TabCommand::LoadMentions => {
+                self.load_channel_mentions(key);
+                self.push_tab_snapshot(key);
             }
             TabCommand::TogglePin => {
                 if !self.state.persisted.pinned_keys.remove(&key_str) {

@@ -96,7 +96,8 @@ describe("ChatApp", () => {
     render(<ChatApp initialSnapshot={channelSnapshot()} />);
 
     expect(screen.getByText("#backend-alerts")).toBeInTheDocument();
-    expect(screen.getByText(/@You Checkout 500/)).toBeInTheDocument();
+    expect(screen.getByText("@You")).toBeInTheDocument();
+    expect(screen.getByText(/Checkout 500/)).toBeInTheDocument();
 
     // Code anchor click -> openLocation
     await user.click(screen.getByRole("button", { name: "OrderService.java:142" }));
@@ -150,8 +151,9 @@ describe("ChatApp", () => {
     await user.click(screen.getByRole("button", { name: "Acknowledge" }));
     expect(posted).toContainEqual({ op: "clearAgentDraftFlag" });
 
-    // Attach active selection
-    await user.click(screen.getByRole("button", { name: "Attach @file:line" }));
+    // Attach active selection via `+` attach menu
+    await user.click(screen.getByRole("button", { name: "Attach or insert" }));
+    await user.click(screen.getByRole("menuitem", { name: "Attach @file:line" }));
     expect(posted).toContainEqual({ op: "attachActiveSelection" });
     emit({ type: "selectionAttached", snippet: "`OrderService.java:142`" });
 
@@ -286,5 +288,160 @@ describe("ChatApp", () => {
     expect(screen.getByLabelText("Status: On-call triage")).toHaveTextContent("🎧");
     expect(screen.getByAltText("Alex Rivera")).toHaveAttribute("src", "data:image/png;base64,ALEX_IMG");
     expect(screen.getByRole("button", { name: /:thumbsup: 1/ })).toHaveTextContent("👍");
+  });
+
+  it("supports native Slack @ mention popover with avatars, (you), Enter hint, and serializes to <@U...> on send", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          demoMode: false,
+          currentUserId: "U_ME",
+          mentionCandidates: [
+            {
+              id: "U_FARAZ",
+              username: "faraz",
+              displayName: "Faraz Shaikh",
+              online: true,
+              dndSnoozed: false,
+              isBot: false,
+              avatarDataUrl: "data:image/png;base64,FARAZ",
+            },
+            {
+              id: "U_ME",
+              username: "dengliu",
+              displayName: "Deng Liu",
+              online: true,
+              dndSnoozed: false,
+              isBot: false,
+            },
+          ],
+        })}
+      />,
+    );
+
+    const composer = screen.getByLabelText("Message composer");
+    await user.click(screen.getByRole("button", { name: "Mention someone" }));
+
+    expect(posted).toContainEqual({ op: "loadMentions" });
+    expect(screen.getByRole("listbox", { name: "Mention suggestions" })).toBeInTheDocument();
+    expect(screen.getByText("Faraz Shaikh")).toBeInTheDocument();
+    expect(screen.getByText("Deng Liu (you)")).toBeInTheDocument();
+    expect(screen.getByText("Enter")).toBeInTheDocument();
+
+    // Press Enter to pick highlighted Faraz Shaikh, then send message.
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(composer).toHaveValue("@Faraz Shaikh ");
+
+    await user.type(composer, "PTAL");
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect(posted).toContainEqual({
+      op: "sendMessage",
+      text: "<@U_FARAZ> PTAL",
+      replyBroadcast: false,
+    });
+  });
+
+  it("supports full Slack formatting toolbar (B/I/U/S/headings/link/lists/quote/code/divider), Aa toggle, emoji picker, and message reactions", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(<ChatApp initialSnapshot={channelSnapshot()} />);
+
+    const composer = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
+
+    // Formatting toolbar visible by default and toggled via Aa
+    expect(screen.getByRole("toolbar", { name: "Text formatting" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Toggle formatting toolbar" }));
+    expect(screen.queryByRole("toolbar", { name: "Text formatting" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Toggle formatting toolbar" }));
+    expect(screen.getByRole("toolbar", { name: "Text formatting" })).toBeInTheDocument();
+
+    // Bold wraps selected text
+    await user.type(composer, "hello");
+    composer.setSelectionRange(0, 5);
+    await user.click(screen.getByRole("button", { name: "Bold" }));
+    expect(composer).toHaveValue("*hello*");
+
+    // Bulleted list prefixes line
+    await user.click(screen.getByRole("button", { name: "Bulleted list" }));
+    expect(composer).toHaveValue("• *hello*");
+
+    // Link popover inserts <url|text>
+    await user.clear(composer);
+    await user.click(screen.getByRole("button", { name: "Link" }));
+    await user.type(screen.getByLabelText("Link text"), "PR 418");
+    await user.type(screen.getByLabelText("Link URL"), "https://github.com/org/repo/pull/418");
+    await user.click(screen.getByRole("button", { name: "Save link" }));
+    expect(composer).toHaveValue("<https://github.com/org/repo/pull/418|PR 418>");
+
+    // Emoji picker inserts emoji into composer
+    await user.click(screen.getByRole("button", { name: "Emoji" }));
+    await user.type(screen.getByLabelText("Search emoji"), "rocket");
+    await user.click(screen.getByRole("option", { name: ":rocket:" }));
+    expect(composer.value).toContain("🚀");
+
+    // Message add-reaction button opens EmojiPicker and sends toggleReaction
+    await user.click(screen.getByRole("button", { name: "Add reaction" }));
+    await user.click(screen.getByRole("option", { name: ":fire:" }));
+    expect(posted).toContainEqual({
+      op: "toggleReaction",
+      ts: "1765392100.000100",
+      name: "fire",
+      add: true,
+    });
+  });
+
+  it("renders full Markdown & Slack mrkdwn (headings, tables, lists, blockquotes, links, inline code, emojis)", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          messages: [
+            {
+              ts: "1765399999.000100",
+              channelId: "C_ALERTS",
+              threadTs: null,
+              userId: "U_MAYA",
+              authorName: "Maya Chen",
+              text: [
+                "## Rollout Plan :rocket:",
+                "",
+                "Please check **critical** `PR418`, _notes_, and ~~old~~ [Design Doc](https://example.com/doc).",
+                "",
+                "> Canary passed 100% SLO",
+                "",
+                "- [x] Build image",
+                "- [ ] Flip flag",
+                "",
+                "| Metric | Value |",
+                "| --- | --- |",
+                "| p99 | 12ms |",
+                "",
+                "---",
+              ].join("\n"),
+              replyCount: 0,
+              reactions: [],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+            },
+          ],
+        })}
+      />,
+    );
+
+    expect(screen.getByRole("heading", { level: 2 })).toHaveTextContent("Rollout Plan 🚀");
+    expect(screen.getByText("critical").tagName).toBe("STRONG");
+    expect(screen.getByText("PR418").tagName).toBe("CODE");
+    expect(screen.getByText("notes").tagName).toBe("EM");
+    expect(screen.getByText("old").tagName).toBe("DEL");
+    expect(screen.getByText("Canary passed 100% SLO")).toBeInTheDocument();
+    expect(screen.getByText("Build image")).toBeInTheDocument();
+    expect(screen.getByText("12ms")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("link", { name: "Design Doc" }));
+    expect(posted).toContainEqual({ op: "openInSlack", url: "https://example.com/doc" });
   });
 });

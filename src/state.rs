@@ -51,6 +51,8 @@ pub struct SlackState {
     /// User avatar `data:image/...;base64,...` cache persisted to `plugin_dir/avatars.json`.
     pub avatar_cache: BTreeMap<String, String>,
     pub avatar_cache_dirty: bool,
+    /// Cached channel member user IDs (`channel_id -> [user_id, ...]`) for `@` mention autocomplete.
+    pub channel_members: BTreeMap<String, Vec<String>>,
     pub settings: PluginSettings,
     pub sync_mode: SyncMode,
     pub open_tabs: BTreeSet<String>,
@@ -128,6 +130,7 @@ impl SlackState {
         let u = self.persisted.users.get(user_id)?;
         Some(UserView {
             id: u.id.clone(),
+            username: u.username.clone(),
             display_name: u.display_name.clone(),
             title: u.title.clone(),
             online: u.online,
@@ -999,6 +1002,70 @@ impl SlackState {
             }
         }
 
+        // Build prioritized `@` mention candidates:
+        // 1) Recent participants & channel members (online first)
+        // 2) Current user `(you)`
+        // 3) Remaining cached workspace & DM users
+        let mut seen_mentions: BTreeSet<String> = BTreeSet::new();
+        let mut primary_ids: Vec<String> = Vec::new();
+        for m in messages.iter().rev() {
+            if m.user_id != "unknown" && seen_mentions.insert(m.user_id.clone()) {
+                primary_ids.push(m.user_id.clone());
+            }
+            for ru in &m.reply_users {
+                if seen_mentions.insert(ru.clone()) {
+                    primary_ids.push(ru.clone());
+                }
+            }
+        }
+        if let Some(p) = &peer_profile
+            && seen_mentions.insert(p.id.clone())
+        {
+            primary_ids.push(p.id.clone());
+        }
+        if let Some(members) = self.channel_members.get(&key.channel_id) {
+            for uid in members {
+                if seen_mentions.insert(uid.clone()) {
+                    primary_ids.push(uid.clone());
+                }
+            }
+        }
+        if let Some(ws) = &self.persisted.workspace
+            && !ws.user_id.is_empty()
+            && seen_mentions.insert(ws.user_id.clone())
+        {
+            primary_ids.push(ws.user_id.clone());
+        }
+        let mut mention_candidates: Vec<UserView> = primary_ids
+            .iter()
+            .filter_map(|uid| self.user_view(uid))
+            .filter(|u| !u.is_bot)
+            .collect();
+        mention_candidates.sort_by(|a, b| {
+            b.online.cmp(&a.online).then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+        });
+        let mut secondary: Vec<UserView> = self
+            .persisted
+            .users
+            .keys()
+            .filter(|uid| seen_mentions.insert((*uid).clone()))
+            .filter_map(|uid| self.user_view(uid))
+            .filter(|u| !u.is_bot)
+            .collect();
+        secondary.sort_by(|a, b| {
+            b.online.cmp(&a.online).then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
+        });
+        mention_candidates.extend(secondary);
+        mention_candidates.truncate(80);
+
         TabSnapshot {
             tab_key: key_str.clone(),
             tab_id: key.tab_id().to_owned(),
@@ -1035,6 +1102,7 @@ impl SlackState {
                 .unwrap_or_default(),
             users,
             user_profiles,
+            mention_candidates,
             last_error: self.last_error.clone(),
         }
     }

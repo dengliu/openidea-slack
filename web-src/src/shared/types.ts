@@ -22,6 +22,7 @@ export interface WorkspaceInfo {
 
 export interface UserView {
   id: string;
+  username?: string;
   displayName: string;
   title?: string | null;
   online: boolean;
@@ -170,6 +171,7 @@ export interface TabSnapshot {
   draft: DraftEntry;
   users: Record<string, string>;
   userProfiles?: Record<string, UserView>;
+  mentionCandidates?: UserView[];
   lastError?: string | null;
 }
 

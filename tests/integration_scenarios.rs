@@ -1567,3 +1567,121 @@ fn scenario_15_slack_desktop_section_sync_and_section_management() {
             .any(|s| s.id == created_id)
     );
 }
+
+#[test]
+fn scenario_16_channel_mention_candidates_via_conversations_members() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-mentions-token");
+
+    host.on_fetch(|req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    {"id": "C_CLOUD", "name": "sq-pi-sc-cloud-foundations", "is_channel": true}
+                ]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "messages": []})));
+        }
+        if req.url.contains("/conversations.members") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "members": ["U_FARAZ", "U_PETER", "U_ME"]
+            })));
+        }
+        if req.url.contains("/users.info?user=U_FARAZ") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": "U_FARAZ",
+                    "name": "faraz",
+                    "profile": {"display_name": "Faraz Shaikh"}
+                }
+            })));
+        }
+        if req.url.contains("/users.info?user=U_PETER") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": "U_PETER",
+                    "name": "pzhang",
+                    "profile": {"display_name": "Peter Zhang"}
+                }
+            })));
+        }
+        if req.url.contains("/users.info?user=U_ME") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": "U_ME",
+                    "name": "dengliu",
+                    "profile": {"display_name": "Deng Liu"}
+                }
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "presence": "active",
+                "online": true
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_CLOUD"))
+        .unwrap();
+
+    // Trigger LoadMentions as the chat composer does when typing `@`.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message("ch:C_CLOUD", r#"{"op":"loadMentions"}"#),
+            &inv,
+        )
+        .unwrap();
+
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_CLOUD", false));
+    let names: Vec<&str> = snap
+        .mention_candidates
+        .iter()
+        .map(|u| u.display_name.as_str())
+        .collect();
+    assert!(names.contains(&"Faraz Shaikh"));
+    assert!(names.contains(&"Peter Zhang"));
+    assert!(names.contains(&"Deng Liu"));
+    assert_eq!(
+        snap.mention_candidates
+            .iter()
+            .find(|u| u.id == "U_PETER")
+            .unwrap()
+            .username,
+        "pzhang"
+    );
+}

@@ -120,6 +120,7 @@ pub enum TabCommand {
     },
     InvestigateInAgent,
     AttachActiveSelection,
+    LoadMentions,
     TogglePin,
     ToggleMute,
     MarkRead,

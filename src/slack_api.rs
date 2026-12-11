@@ -578,6 +578,29 @@ pub fn fetch_user_info(
     parse_user_profile(&v["user"]).ok_or_else(|| SlackApiError::Api("user_not_found".into()))
 }
 
+/// Lists member user IDs of a channel or group DM (`conversations.members`) for `@` mention autocomplete.
+pub fn fetch_channel_members(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+    limit: u32,
+) -> Result<Vec<String>, SlackApiError> {
+    let limit_str = limit.clamp(1, 200).to_string();
+    let v = get_query(
+        workspace_host,
+        "conversations.members",
+        SECRET_USER_TOKEN,
+        &[("channel", channel_id), ("limit", limit_str.as_str())],
+    )?;
+    Ok(v["members"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 fn parse_user_profile(m: &Value) -> Option<UserProfile> {
     let id = m["id"].as_str().filter(|s| !s.is_empty())?;
     let username = m["name"].as_str().unwrap_or(id).to_owned();

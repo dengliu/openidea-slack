@@ -156,6 +156,8 @@ pub struct UserProfile {
 #[serde(rename_all = "camelCase")]
 pub struct UserView {
     pub id: String,
+    #[serde(default)]
+    pub username: String,
     pub display_name: String,
     pub title: Option<String>,
     pub online: bool,
@@ -522,6 +524,8 @@ pub struct TabSnapshot {
     pub draft: DraftEntry,
     pub users: BTreeMap<String, String>,
     pub user_profiles: BTreeMap<String, UserView>,
+    #[serde(default)]
+    pub mention_candidates: Vec<UserView>,
     pub last_error: Option<String>,
 }
 

@@ -250,3 +250,87 @@ export function TrashIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function LinkIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M6.8 9.2l2.4-2.4M5.4 10.6l-1.3 1.3a2.1 2.1 0 0 1-3-3l1.3-1.3m8.2-2.2l1.3-1.3a2.1 2.1 0 0 1 3 3l-1.3 1.3" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+      <path d="M4.2 6.8a2.1 2.1 0 0 1 0-3l1.3-1.3a2.1 2.1 0 0 1 3 0M11.8 9.2a2.1 2.1 0 0 1 0 3l-1.3 1.3a2.1 2.1 0 0 1-3 0" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function OrderedListIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M6.2 4h7.3M6.2 8h7.3M6.2 12h7.3" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+      <path d="M2.6 4.7V2.8l-.7.5M2 8.9h1.6L2 7.2c.3-.4 1.3-.4 1.5.1M2 11.4c.5-.3 1.5-.1 1.4.5-.1.4-.7.6-1.1.6.6.1 1.2.4 1.1.9-.1.5-1 .6-1.5.3" stroke="currentColor" strokeWidth="1.05" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function BulletListIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M6 4h7.5M6 8h7.5M6 12h7.5" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+      <circle cx="3" cy="4" r="1" fill="currentColor" />
+      <circle cx="3" cy="8" r="1" fill="currentColor" />
+      <circle cx="3" cy="12" r="1" fill="currentColor" />
+    </Svg>
+  );
+}
+
+export function QuoteIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.8 3.2v9.6" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+      <path d="M6 4.5h7.2M6 8h6M6 11.5h7.2" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function CodeBlockIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.2" y="2.5" width="11.6" height="11" rx="1.6" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M6.4 6L4.6 8l1.8 2M9.6 6L11.4 8l-1.8 2" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function DividerIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.5 8h11" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <path d="M5 4h6M5 12h6" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" opacity="0.55" />
+    </Svg>
+  );
+}
+
+export function SmileIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.7" stroke="currentColor" strokeWidth="1.3" />
+      <circle cx="6" cy="6.7" r="0.85" fill="currentColor" />
+      <circle cx="10" cy="6.7" r="0.85" fill="currentColor" />
+      <path d="M5.4 9.6a3 3 0 0 0 5.2 0" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function AtIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="2.5" stroke="currentColor" strokeWidth="1.3" />
+      <path d="M10.5 8v.9a1.6 1.6 0 0 0 3.2 0V8a5.7 5.7 0 1 0-2 4.3" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function ParagraphIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8.5 13V3.2H6a2.6 2.6 0 0 0 0 5.2h2.5M11.2 13V3.2M8.5 3.2h4" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
