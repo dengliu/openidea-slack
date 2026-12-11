@@ -636,6 +636,54 @@ pub struct SlackFile {
     pub last_viewed_at: Option<i64>,
     #[serde(default)]
     pub header_image_url: Option<String>,
+    #[serde(default)]
+    pub editable: Option<bool>,
+    #[serde(default)]
+    pub non_owner_editable: Option<bool>,
+    #[serde(default)]
+    pub access: Option<String>,
+    #[serde(default)]
+    pub org_access: Option<String>,
+    #[serde(default)]
+    pub editors: Vec<String>,
+}
+
+impl SlackFile {
+    /// Returns whether `current_user_id` has write/edit permission on this Canvas according to
+    /// Slack's `files.info` access metadata (`editable`, `access`, `non_owner_editable`, `editors`,
+    /// and `org_or_workspace_access`). Defaults to `false` (View only) when unspecified.
+    pub fn can_edit_by(&self, current_user_id: &str) -> bool {
+        if !self.is_canvas {
+            return false;
+        }
+        if self.editable == Some(false) {
+            return false;
+        }
+        if let Some(acc) = self.access.as_deref() {
+            match acc.to_ascii_lowercase().as_str() {
+                "read" | "view" | "none" => return false,
+                "write" | "edit" | "owner" | "admin" => return true,
+                _ => {}
+            }
+        }
+        if !current_user_id.is_empty()
+            && (self.user_id == current_user_id
+                || self.editors.iter().any(|uid| uid == current_user_id))
+        {
+            return true;
+        }
+        if self.non_owner_editable == Some(false) {
+            return false;
+        }
+        if let Some(org_acc) = self.org_access.as_deref() {
+            match org_acc.to_ascii_lowercase().as_str() {
+                "write" | "edit" => return true,
+                "read" | "view" | "none" => return false,
+                _ => {}
+            }
+        }
+        self.editable == Some(true) && self.non_owner_editable == Some(true)
+    }
 }
 
 /// Lightweight metadata for a Slack Canvas / File referenced inside another Canvas.

@@ -392,12 +392,16 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
               <span>{toast}</span>
             </span>
           )}
-          {snapshot.canEdit && !editing && (
+          {snapshot.canEdit && !editing ? (
             <button type="button" className="btn" onClick={handleStartEdit}>
               <PencilIcon size={13} />
               <span>Edit Canvas</span>
             </button>
-          )}
+          ) : file.isCanvas && !editing ? (
+            <span className="pill view-only-pill" title="You have view-only access to this Slack Canvas">
+              View only
+            </span>
+          ) : null}
           <button
             type="button"
             className="btn"

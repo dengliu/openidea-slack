@@ -273,10 +273,41 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
     }
     let is_starred = v["is_starred"].as_bool().unwrap_or(false);
     let read_time_min = if is_canvas {
-        preview_text.as_deref().map(estimate_read_time_min)
+        v["canvas_readtime"]
+            .as_u64()
+            .filter(|&m| m > 0)
+            .map(|m| m.clamp(1, 99) as u32)
+            .or_else(|| preview_text.as_deref().map(estimate_read_time_min))
     } else {
         None
     };
+    let editable = v["editable"].as_bool();
+    let non_owner_editable = v["non_owner_editable"].as_bool();
+    let access = v["access"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let org_access = v["org_or_workspace_access"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut editors: Vec<String> = v["editors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()))
+        .map(str::to_owned)
+        .collect();
+    if let Some(creator) = v["canvas_creator_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && !editors.iter().any(|u| u == creator)
+    {
+        editors.push(creator.to_owned());
+    }
     let header_image_url = [
         v["headers"]["header_image"].as_str(),
         v["headers"]["image_url"].as_str(),
@@ -318,6 +349,11 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
         read_time_min,
         last_viewed_at: None,
         header_image_url,
+        editable,
+        non_owner_editable,
+        access,
+        org_access,
+        editors,
     })
 }
 
@@ -1346,5 +1382,56 @@ mod tests {
             format_tab_title(":slack: Support — “Hub” 🚀 &amp; :robot_face:"),
             "Support — “Hub” 🚀 & 🤖"
         );
+    }
+
+    #[test]
+    fn respects_view_only_canvas_permissions() {
+        let users = BTreeMap::new();
+        let ro = parse_slack_file(
+            &serde_json::json!({
+                "id": "F_RO",
+                "title": "Support Hub",
+                "filetype": "quip",
+                "mimetype": "application/vnd.slack-docs",
+                "user": "U_OTHER",
+                "editable": false,
+                "access": "read",
+                "non_owner_editable": false,
+                "org_or_workspace_access": "read"
+            }),
+            &users,
+        )
+        .unwrap();
+        assert!(!ro.can_edit_by("U_ME"));
+
+        let owner = parse_slack_file(
+            &serde_json::json!({
+                "id": "F_OWN",
+                "title": "My RFC",
+                "filetype": "quip",
+                "mimetype": "application/vnd.slack-docs",
+                "user": "U_ME",
+                "editable": true
+            }),
+            &users,
+        )
+        .unwrap();
+        assert!(owner.can_edit_by("U_ME"));
+        assert!(!owner.can_edit_by("U_GUEST"));
+
+        let shared_write = parse_slack_file(
+            &serde_json::json!({
+                "id": "F_WR",
+                "title": "Shared Doc",
+                "filetype": "quip",
+                "mimetype": "application/vnd.slack-docs",
+                "user": "U_OTHER",
+                "editable": true,
+                "access": "write"
+            }),
+            &users,
+        )
+        .unwrap();
+        assert!(shared_write.can_edit_by("U_ME"));
     }
 }

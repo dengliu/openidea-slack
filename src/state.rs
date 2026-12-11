@@ -1342,6 +1342,21 @@ impl SlackState {
                 if f.permalink.is_none() {
                     f.permalink = prev.permalink.clone();
                 }
+                if f.editable.is_none() {
+                    f.editable = prev.editable;
+                }
+                if f.non_owner_editable.is_none() {
+                    f.non_owner_editable = prev.non_owner_editable;
+                }
+                if f.access.is_none() {
+                    f.access = prev.access.clone();
+                }
+                if f.org_access.is_none() {
+                    f.org_access = prev.org_access.clone();
+                }
+                if f.editors.is_empty() && !prev.editors.is_empty() {
+                    f.editors = prev.editors.clone();
+                }
             }
             self.persisted.files.insert(f.id.clone(), f);
         }
@@ -1468,9 +1483,20 @@ impl SlackState {
                     .map(|s| s.split('/').next().unwrap_or("").to_owned())
             })
             .filter(|h| !h.is_empty());
+        let current_uid = self
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.as_str())
+            .unwrap_or_default();
+        let can_edit = if self.persisted.demo_mode {
+            file.is_canvas
+        } else {
+            file.can_edit_by(current_uid)
+        };
         FileTabSnapshot {
             tab_key: format!("file:{file_id}"),
-            can_edit: file.is_canvas,
+            can_edit,
             loading: cached.is_none_or(|c| !c.loaded),
             content_html: cached.and_then(|c| c.content_html.clone()),
             content_markdown: cached.and_then(|c| c.content_markdown.clone()),
@@ -2112,6 +2138,7 @@ impl SlackState {
                 read_time_min: Some(7),
                 last_viewed_at: Some(1765392500),
                 header_image_url: None,
+                ..SlackFile::default()
             },
             SlackFile {
                 id: "F0DEMO_ONCALL".into(),
@@ -2136,6 +2163,7 @@ impl SlackState {
                 read_time_min: Some(3),
                 last_viewed_at: Some(1765385000),
                 header_image_url: None,
+                ..SlackFile::default()
             },
             SlackFile {
                 id: "F0DEMO_REPORT".into(),
@@ -2160,6 +2188,7 @@ impl SlackState {
                 read_time_min: None,
                 last_viewed_at: Some(1765360000),
                 header_image_url: None,
+                ..SlackFile::default()
             },
         ];
         self.upsert_files(demo_files);

@@ -3788,6 +3788,7 @@ impl SlackPlugin {
                         read_time_min: None,
                         last_viewed_at: None,
                         header_image_url: None,
+                        ..SlackFile::default()
                     });
                 }
             }

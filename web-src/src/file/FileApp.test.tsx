@@ -136,6 +136,13 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     expect(posted).toContainEqual({ op: "authorizeFilesScopes" });
   });
 
+  it("shows View only pill and hides Edit Canvas when canEdit is false", () => {
+    installBridge();
+    render(<FileApp initialSnapshot={demoCanvasSnapshot({ canEdit: false })} />);
+    expect(screen.getByText("View only")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit Canvas" })).not.toBeInTheDocument();
+  });
+
   it("renders native Slack Canvas HTML tables, checklists, linked Canvas chips, custom/standard emojis, and links", async () => {
     const user = userEvent.setup();
     const { posted } = installBridge();
