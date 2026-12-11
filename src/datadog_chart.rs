@@ -1349,8 +1349,7 @@ pub fn render_table_svg(title: &str, table: &TableData, from_sec: i64, to_sec: i
         pad_x + inner_w,
         header_h + col_hdr_h
     ));
-    for ci in 0..col_count {
-        let col = &table.columns[ci];
+    for (ci, col) in table.columns.iter().enumerate().take(col_count) {
         let (x, w) = col_x(ci);
         let hdr = truncate_chars(&col.name.to_uppercase(), if ci == 0 { 22 } else { 20 });
         let (tx, anchor) = if col.is_numeric && ci > 0 {
@@ -1368,8 +1367,7 @@ pub fn render_table_svg(title: &str, table: &TableData, from_sec: i64, to_sec: i
     // Data rows with Datadog conditional-format colored cells
     for (ri, row) in table.rows.iter().take(visible_rows).enumerate() {
         let ry = header_h + col_hdr_h + (ri as f64) * row_h;
-        for ci in 0..col_count {
-            let col = &table.columns[ci];
+        for (ci, col) in table.columns.iter().enumerate().take(col_count) {
             let (x, w) = col_x(ci);
             let raw = row.get(ci).map(String::as_str).unwrap_or("—");
             let parsed_num = raw.parse::<f64>().ok();
