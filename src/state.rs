@@ -46,6 +46,9 @@ pub struct PersistedState {
     /// Third-party hosts the user previously allowed for link preview / thumbnail fetches.
     #[serde(default)]
     pub approved_preview_hosts: BTreeSet<String>,
+    /// Cached link preview metadata keyed by normalized URL (max 100 entries).
+    #[serde(default)]
+    pub link_preview_cache: BTreeMap<String, crate::model::LinkPreview>,
     /// User-configured chat text font size in px (`10..=24`), shared across all Slack chat tabs.
     #[serde(default)]
     pub chat_font_size: Option<u8>,
@@ -198,6 +201,62 @@ impl SlackState {
         {
             att.image_data_url = Some(d.clone());
         }
+    }
+
+    pub fn cache_link_preview(&mut self, mut preview: crate::model::LinkPreview) {
+        let key = normalize_preview_url(&preview.url);
+        if key.is_empty() {
+            return;
+        }
+        // Keep base64 blobs out of PersistedState storage (they live in plugin_dir/thumbs.json).
+        preview.service_icon_data_url = None;
+        preview.thumb_data_url = None;
+        preview.image_data_url = None;
+        preview.needs_permission = false;
+        self.persisted.link_preview_cache.insert(key, preview);
+        while self.persisted.link_preview_cache.len() > 100 {
+            if let Some(first) = self.persisted.link_preview_cache.keys().next().cloned() {
+                self.persisted.link_preview_cache.remove(&first);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Looks up a previously unfurled preview for `url` in `link_preview_cache` or cached messages
+    /// and hydrates any thumbnails already stored in `plugin_dir/thumbs.json`.
+    pub fn find_cached_link_preview(&self, url: &str) -> Option<crate::model::LinkPreview> {
+        let needle = normalize_preview_url(url);
+        if needle.is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.persisted.link_preview_cache.get(&needle) {
+            let mut out = cached.clone();
+            out.url = url.to_owned();
+            self.hydrate_preview_from_cache(&mut out);
+            return Some(out);
+        }
+        // Also reuse Slack server-side unfurls already present on any cached message.
+        let mut best: Option<crate::model::LinkPreview> = None;
+        let mut best_score = 0usize;
+        for msgs in self.persisted.messages.values() {
+            for m in msgs.iter().rev() {
+                for att in &m.attachments {
+                    if normalize_preview_url(&att.url) == needle {
+                        let score = attachments_richness(std::slice::from_ref(att));
+                        if score > best_score {
+                            best_score = score;
+                            best = Some(att.clone());
+                        }
+                    }
+                }
+            }
+        }
+        best.map(|mut out| {
+            out.url = url.to_owned();
+            self.hydrate_preview_from_cache(&mut out);
+            out
+        })
     }
 
     pub fn user_view(&self, user_id: &str) -> Option<UserView> {
@@ -1592,6 +1651,13 @@ impl SlackState {
 
         self.save();
     }
+}
+
+fn normalize_preview_url(url: &str) -> String {
+    url.trim()
+        .replace("&amp;", "&")
+        .trim_end_matches('/')
+        .to_owned()
 }
 
 fn attachments_richness(list: &[crate::model::LinkPreview]) -> usize {

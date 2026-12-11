@@ -24,11 +24,92 @@ export function LinkPreviewCard({
     Boolean(onLoadThumbnail) &&
     !preview.thumbDataUrl &&
     !preview.imageDataUrl &&
-    Boolean(preview.thumbUrl || preview.imageUrl || preview.url);
+    (Boolean(preview.needsPermission) || Boolean(preview.thumbUrl || preview.imageUrl || preview.url));
+
+  // Native Slack Desktop composer link card: bordered rounded box with floating top-right `×` badge.
+  if (compact) {
+    const thumbSrc = preview.thumbDataUrl || preview.imageDataUrl || null;
+    return (
+      <div className="composer-unfurl-card" role="region" aria-label="Link preview">
+        {onDismiss && (
+          <button
+            type="button"
+            className="composer-unfurl-dismiss"
+            aria-label="Remove link preview"
+            title="Remove link preview (send without preview)"
+            onClick={onDismiss}
+          >
+            <CloseIcon size={10} />
+          </button>
+        )}
+
+        <div className="composer-unfurl-body">
+          <div className="composer-unfurl-text">
+            {(preview.siteName || preview.authorName || preview.serviceIconDataUrl) && (
+              <div className="unfurl-site-row">
+                {preview.serviceIconDataUrl && (
+                  <img
+                    className="unfurl-site-icon"
+                    src={preview.serviceIconDataUrl}
+                    alt=""
+                    aria-hidden="true"
+                  />
+                )}
+                {preview.siteName && <span className="unfurl-site">{preview.siteName}</span>}
+                {preview.authorName && (
+                  <span className="unfurl-author">
+                    {preview.siteName ? `| ${preview.authorName}` : preview.authorName}
+                  </span>
+                )}
+              </div>
+            )}
+
+            <a
+              className="composer-unfurl-title"
+              href={preview.url}
+              title={preview.url}
+              onClick={(e) => {
+                e.preventDefault();
+                open();
+              }}
+            >
+              {preview.title || preview.url}
+            </a>
+
+            {preview.text && <p className="composer-unfurl-desc">{preview.text}</p>}
+
+            {missingThumbnail && (
+              <div className="unfurl-footer">
+                <button type="button" className="btn" onClick={onLoadThumbnail}>
+                  {preview.needsPermission ? "Allow preview" : "Load thumbnail"}
+                </button>
+              </div>
+            )}
+          </div>
+
+          {thumbSrc && (
+            <button
+              type="button"
+              className="composer-unfurl-thumb-btn"
+              title={`Open ${preview.url || "link"}`}
+              onClick={open}
+            >
+              <img
+                className="composer-unfurl-thumb"
+                src={thumbSrc}
+                alt={preview.title || preview.siteName || "Link thumbnail"}
+                draggable={false}
+              />
+            </button>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
-      className={`unfurl-card ${compact ? "compact" : ""} ${preview.isFile ? "file-card" : ""}`}
+      className={`unfurl-card ${preview.isFile ? "file-card" : ""}`}
       style={accentColor ? { borderLeftColor: accentColor } : undefined}
     >
       <div className="unfurl-content">
@@ -49,17 +130,6 @@ export function LinkPreviewCard({
                   {preview.siteName ? `· ${preview.authorName}` : preview.authorName}
                 </span>
               )}
-              {onDismiss && (
-                <button
-                  type="button"
-                  className="icon-btn unfurl-dismiss"
-                  aria-label="Remove link preview"
-                  title="Remove link preview"
-                  onClick={onDismiss}
-                >
-                  <CloseIcon size={11} />
-                </button>
-              )}
             </div>
           )}
 
@@ -79,17 +149,6 @@ export function LinkPreviewCard({
               </a>
             ) : (
               preview.title && <span className="unfurl-title">{preview.title}</span>
-            )}
-            {onDismiss && !preview.siteName && !preview.authorName && !preview.serviceIconDataUrl && (
-              <button
-                type="button"
-                className="icon-btn unfurl-dismiss"
-                aria-label="Remove link preview"
-                title="Remove link preview"
-                onClick={onDismiss}
-              >
-                <CloseIcon size={11} />
-              </button>
             )}
           </div>
 

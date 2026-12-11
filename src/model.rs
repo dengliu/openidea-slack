@@ -289,6 +289,8 @@ pub struct LinkPreview {
     pub image_data_url: Option<String>,
     #[serde(default)]
     pub is_file: bool,
+    #[serde(default)]
+    pub needs_permission: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

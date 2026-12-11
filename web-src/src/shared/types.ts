@@ -80,6 +80,7 @@ export interface LinkPreview {
   imageUrl?: string | null;
   imageDataUrl?: string | null;
   isFile?: boolean;
+  needsPermission?: boolean;
 }
 
 export interface Message {

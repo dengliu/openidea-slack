@@ -2092,3 +2092,148 @@ fn scenario_19_chat_font_size_clamps_syncs_across_tabs_and_persists() {
         .unwrap();
     assert_eq!(reloaded.state.persisted.chat_font_size, None);
 }
+
+#[test]
+fn scenario_20_composer_preview_reuses_cached_history_and_dismiss_suppresses_sent_preview() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-cache-preview");
+    let jpg_bytes: Vec<u8> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let jpg_clone = jpg_bytes.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "D_SELF", "is_im": true, "user": "U_ME"}]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "presence": "active"})));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [{
+                    "ts": "1765800000.000100",
+                    "user": "U_ME",
+                    "text": "<https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/>",
+                    "attachments": [{
+                        "service_name": "Microsoft AI",
+                        "title": "RL infrastructure at Microsoft AI | Microsoft AI",
+                        "title_link": "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/",
+                        "image_url": "https://slack-imgs.com/?url=msai-hero"
+                    }]
+                }]
+            })));
+        }
+        if req.url == "https://slack-imgs.com/?url=msai-hero" {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/jpeg".into())],
+                body: jpg_clone.clone(),
+            });
+        }
+        if req.url.contains("/chat.postMessage") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            assert_eq!(body["unfurl_links"], Value::Bool(false));
+            assert_eq!(body["unfurl_media"], Value::Bool(false));
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "ts": "1765800001.000100",
+                "message": {"ts": "1765800001.000100", "user": "U_ME", "text": body["text"]}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        panic!("unexpected network fetch (should hit local cache!): {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("dm:D_SELF"))
+        .unwrap();
+
+    // Pasting the same URL in composer hits cached message attachment + thumbs.json with ZERO extra HTTP calls!
+    let fetches_before = host.requests().len();
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message(
+                "dm:D_SELF",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(host.requests().len(), fetches_before);
+
+    let tab_msgs = host.tab_messages();
+    let preview_msg = tab_msgs
+        .iter()
+        .filter(|(tid, key, _)| tid == "dm" && key == "dm:D_SELF")
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(raw).ok())
+        .find(|v| v["type"] == "linkPreview")
+        .expect("should emit cached linkPreview immediately");
+    assert_eq!(
+        preview_msg["preview"]["title"],
+        "RL infrastructure at Microsoft AI | Microsoft AI"
+    );
+    assert!(
+        preview_msg["preview"]["imageDataUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/jpeg;base64,"))
+    );
+
+    // Dismissing preview before sending passes unfurlLinks: false and produces zero attachments on sent msg.
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message(
+                "dm:D_SELF",
+                serde_json::json!({
+                    "op": "sendMessage",
+                    "text": "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/",
+                    "replyBroadcast": false,
+                    "unfurlLinks": false
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::dm("D_SELF", false));
+    let sent = snap
+        .messages
+        .iter()
+        .find(|m| m.ts == "1765800001.000100")
+        .unwrap();
+    assert!(sent.attachments.is_empty());
+}

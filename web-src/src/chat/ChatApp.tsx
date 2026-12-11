@@ -53,6 +53,10 @@ function extractFirstHttpsUrl(text: string): string | null {
   return clean.length > 10 ? clean : null;
 }
 
+function normalizeUrlKey(url: string): string {
+  return url.trim().replaceAll("&amp;", "&").replace(/\/+$/, "");
+}
+
 function send(op: Record<string, unknown>) {
   window.openidea?.postMessage(JSON.stringify(op));
 }
@@ -156,6 +160,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [linkUrl, setLinkUrl] = useState("");
   const [reactionPickerTs, setReactionPickerTs] = useState<string | null>(null);
   const [composerPreview, setComposerPreview] = useState<LinkPreview | null>(null);
+  const [composerPreviewLoading, setComposerPreviewLoading] = useState(false);
   const [dismissedPreviewUrls, setDismissedPreviewUrls] = useState<Set<string>>(() => new Set());
 
   // Inline `@` mention and `:emoji` autocomplete triggers
@@ -446,6 +451,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
           }
         } else if (msg.type === "linkPreview" && msg.preview) {
           setComposerPreview(msg.preview);
+          setComposerPreviewLoading(false);
         } else if (msg.type === "error" && typeof msg.message === "string") {
           setErrorBanner(msg.message);
         }
@@ -586,19 +592,22 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
 
   // Auto-fetch live thumbnail preview when the composer draft contains an `https://` URL.
   const activeDraftUrl = useMemo(() => extractFirstHttpsUrl(draft), [draft]);
+  const activeDraftKey = activeDraftUrl ? normalizeUrlKey(activeDraftUrl) : null;
   useEffect(() => {
-    if (!activeDraftUrl || dismissedPreviewUrls.has(activeDraftUrl)) {
+    if (!activeDraftUrl || !activeDraftKey || dismissedPreviewUrls.has(activeDraftKey)) {
       setComposerPreview(null);
+      setComposerPreviewLoading(false);
       requestedPreviewUrlRef.current = null;
       return;
     }
-    if (requestedPreviewUrlRef.current === activeDraftUrl) return;
+    if (requestedPreviewUrlRef.current === activeDraftKey) return;
     const timer = window.setTimeout(() => {
-      requestedPreviewUrlRef.current = activeDraftUrl;
+      requestedPreviewUrlRef.current = activeDraftKey;
+      setComposerPreviewLoading(true);
       send({ op: "fetchLinkPreview", url: activeDraftUrl });
-    }, 350);
+    }, 180);
     return () => window.clearTimeout(timer);
-  }, [activeDraftUrl, dismissedPreviewUrls]);
+  }, [activeDraftUrl, activeDraftKey, dismissedPreviewUrls]);
 
   const filteredMessages = useMemo(() => {
     const msgs = snapshot?.messages ?? [];
@@ -708,7 +717,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     const wireText = serializeEditorToSlack(editor.getJSON(), mentionPoolRef.current);
     if (!wireText.trim()) return;
     const urlInMsg = extractFirstHttpsUrl(wireText);
-    const unfurlLinks = !urlInMsg || !dismissedPreviewUrls.has(urlInMsg);
+    const unfurlLinks = !urlInMsg || !dismissedPreviewUrls.has(normalizeUrlKey(urlInMsg));
     send({
       op: "sendMessage",
       text: wireText,
@@ -719,6 +728,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     setDraft("");
     lastSyncedDraftRef.current = "";
     setComposerPreview(null);
+    setComposerPreviewLoading(false);
     requestedPreviewUrlRef.current = null;
     setDismissedPreviewUrls(new Set());
     setMentionTrigger(null);
@@ -1265,23 +1275,53 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               <EditorContent editor={editor} />
             </div>
 
-            {composerPreview && activeDraftUrl === composerPreview.url && (
-              <div className="composer-preview-wrap">
-                <LinkPreviewCard
-                  preview={composerPreview}
-                  compact
-                  onOpenUrl={(url) => send({ op: "openInSlack", url })}
-                  onDismiss={() => {
-                    setDismissedPreviewUrls((prev) => {
-                      const next = new Set(prev);
-                      next.add(composerPreview.url);
-                      return next;
-                    });
-                    setComposerPreview(null);
-                  }}
-                />
-              </div>
-            )}
+            {activeDraftUrl &&
+              activeDraftKey &&
+              !dismissedPreviewUrls.has(activeDraftKey) &&
+              (composerPreview && normalizeUrlKey(composerPreview.url) === activeDraftKey ? (
+                <div className="composer-preview-wrap">
+                  <LinkPreviewCard
+                    preview={composerPreview}
+                    compact
+                    onOpenUrl={(url) => send({ op: "openInSlack", url })}
+                    onLoadThumbnail={() => {
+                      setComposerPreviewLoading(true);
+                      send({ op: "fetchLinkPreview", url: activeDraftUrl });
+                    }}
+                    onDismiss={() => {
+                      setDismissedPreviewUrls((prev) => {
+                        const next = new Set(prev);
+                        next.add(activeDraftKey);
+                        return next;
+                      });
+                      setComposerPreview(null);
+                      setComposerPreviewLoading(false);
+                    }}
+                  />
+                </div>
+              ) : composerPreviewLoading ? (
+                <div className="composer-preview-wrap">
+                  <div className="composer-unfurl-card loading" role="status">
+                    <button
+                      type="button"
+                      className="composer-unfurl-dismiss"
+                      aria-label="Remove link preview"
+                      title="Remove link preview (send without preview)"
+                      onClick={() => {
+                        setDismissedPreviewUrls((prev) => {
+                          const next = new Set(prev);
+                          next.add(activeDraftKey);
+                          return next;
+                        });
+                        setComposerPreviewLoading(false);
+                      }}
+                    >
+                      <CloseIcon size={10} />
+                    </button>
+                    <span className="composer-unfurl-loading-text">Loading link preview…</span>
+                  </div>
+                </div>
+              ) : null)}
 
             {isThread && (
               <div className="composer-broadcast-row">

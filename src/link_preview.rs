@@ -70,6 +70,7 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 image_url,
                 image_data_url: None,
                 is_file: false,
+                needs_permission: false,
             });
         }
     }
@@ -110,6 +111,7 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 image_url: Some(img),
                 image_data_url: None,
                 is_file: true,
+                needs_permission: false,
             });
         }
     }

@@ -594,7 +594,7 @@ impl SlackPlugin {
         let Some(host) = link_preview::host_of(url) else {
             return false;
         };
-        if self.state.declined_preview_hosts.contains(&host) {
+        if !allow_prompt && self.state.declined_preview_hosts.contains(&host) {
             return false;
         }
         allow_prompt
@@ -602,7 +602,7 @@ impl SlackPlugin {
             || self.state.persisted.approved_preview_hosts.contains(&host)
     }
 
-    fn record_preview_host_outcome(&mut self, url: &str, allowed: Option<bool>) {
+    fn record_preview_host_outcome(&mut self, url: &str, allowed: Option<bool>, from_prompt: bool) {
         let Some(host) = link_preview::host_of(url) else {
             return;
         };
@@ -613,7 +613,7 @@ impl SlackPlugin {
                     self.state.persisted.approved_preview_hosts.insert(host);
                 }
             }
-            Some(false) if !link_preview::is_predeclared_preview_host(url) => {
+            Some(false) if from_prompt && !link_preview::is_predeclared_preview_host(url) => {
                 self.state.declined_preview_hosts.insert(host);
             }
             Some(false) | None => {}
@@ -647,7 +647,7 @@ impl SlackPlugin {
                 }
                 enriched += 1;
                 let (preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
-                self.record_preview_host_outcome(&url, allowed);
+                self.record_preview_host_outcome(&url, allowed, false);
                 if let Some(p) = preview {
                     previews.push(p);
                 }
@@ -688,11 +688,11 @@ impl SlackPlugin {
         for url in urls.into_iter().take(max_fetches) {
             match link_preview::fetch_thumbnail_data_url(&url) {
                 Ok(data_url) => {
-                    self.record_preview_host_outcome(&url, Some(true));
+                    self.record_preview_host_outcome(&url, Some(true), allow_prompt);
                     self.state.insert_thumb_data_url(url, data_url);
                 }
                 Err(err) if err.contains("Denied") => {
-                    self.record_preview_host_outcome(&url, Some(false));
+                    self.record_preview_host_outcome(&url, Some(false), allow_prompt);
                 }
                 Err(_) => {}
             }
@@ -1026,17 +1026,24 @@ impl SlackPlugin {
             })?
         };
 
-        // Always enrich posted links (raw URLs AND masked `<url|label>` hyperlinks) with
-        // YouTube oEmbed / OpenGraph metadata & thumbnails immediately on send.
-        if unfurl_links && !urls.is_empty() && !self.state.persisted.demo_mode {
+        // If the user dismissed the link preview in the composer, suppress all attachments.
+        if !unfurl_links {
+            posted.attachments.clear();
+        } else if !urls.is_empty() && !self.state.persisted.demo_mode {
+            // Reuse cached composer/history previews immediately, or fetch metadata + thumbnails.
             let mut enriched = Vec::new();
             for url in urls.iter().take(2) {
+                if let Some(cached) = self.state.find_cached_link_preview(url) {
+                    enriched.push(cached);
+                    continue;
+                }
                 if !self.can_fetch_preview_host(url, true) {
                     continue;
                 }
                 let (preview, allowed) = link_preview::fetch_link_preview_metadata(url);
-                self.record_preview_host_outcome(url, allowed);
+                self.record_preview_host_outcome(url, allowed, true);
                 if let Some(p) = preview {
+                    self.state.cache_link_preview(p.clone());
                     enriched.push(p);
                 }
             }
@@ -1901,58 +1908,94 @@ impl SlackPlugin {
                 self.push_tab_snapshot(key);
             }
             TabCommand::FetchLinkPreview { url } => {
-                if self.can_fetch_preview_host(&url, true) {
-                    let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
-                    self.record_preview_host_outcome(&url, allowed);
-                    if let Some(mut preview) = maybe_preview {
-                        for media_url in [
-                            preview.image_url.clone(),
-                            preview.thumb_url.clone(),
-                            preview.service_icon_url.clone(),
-                        ]
-                        .into_iter()
-                        .flatten()
-                        {
-                            if !self.state.thumb_cache.contains_key(&media_url)
-                                && self.can_fetch_preview_host(&media_url, true)
-                            {
-                                match link_preview::fetch_thumbnail_data_url(&media_url) {
-                                    Ok(data_url) => {
-                                        self.record_preview_host_outcome(&media_url, Some(true));
-                                        self.state.insert_thumb_data_url(media_url, data_url);
-                                    }
-                                    Err(err) if err.contains("Denied") => {
-                                        self.record_preview_host_outcome(&media_url, Some(false));
-                                    }
-                                    Err(_) => {}
-                                }
-                            }
+                // 1. Fast path: reuse an already-unfurled preview from cache or message history (0ms, zero prompts!).
+                if let Some(cached) = self.state.find_cached_link_preview(&url)
+                    && (cached.image_data_url.is_some()
+                        || cached.thumb_data_url.is_some()
+                        || (cached.image_url.is_none() && cached.thumb_url.is_none()))
+                {
+                    if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
+                        preview: Box::new(cached),
+                    }) {
+                        let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                    }
+                    return Ok(());
+                }
+
+                // 2. Live fetch with `begin_task` so `net:ask` prompts and network IO get the 60s budget.
+                let _task = host::begin_task("Fetching link preview…", false);
+                let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
+                self.record_preview_host_outcome(&url, allowed, true);
+
+                let mut preview = match maybe_preview {
+                    Some(mut p) => {
+                        p.url = url.clone();
+                        p
+                    }
+                    None if allowed == Some(false) => {
+                        let host_name = link_preview::host_of(&url);
+                        crate::model::LinkPreview {
+                            url: url.clone(),
+                            site_name: host_name.clone(),
+                            title: host_name.or_else(|| Some(url.clone())),
+                            needs_permission: true,
+                            ..crate::model::LinkPreview::default()
                         }
-                        self.state.save_thumb_cache();
-                        self.state.save();
-                        self.state.hydrate_preview_from_cache(&mut preview);
-                        if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
-                            preview: Box::new(preview),
-                        }) {
-                            let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                    }
+                    None => return Ok(()),
+                };
+
+                for media_url in [
+                    preview.image_url.clone(),
+                    preview.thumb_url.clone(),
+                    preview.service_icon_url.clone(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if !self.state.thumb_cache.contains_key(&media_url) {
+                        match link_preview::fetch_thumbnail_data_url(&media_url) {
+                            Ok(data_url) => {
+                                self.record_preview_host_outcome(&media_url, Some(true), true);
+                                self.state.insert_thumb_data_url(media_url, data_url);
+                            }
+                            Err(err) if err.contains("Denied") => {
+                                self.record_preview_host_outcome(&media_url, Some(false), true);
+                                preview.needs_permission = true;
+                            }
+                            Err(_) => {}
                         }
                     }
                 }
+                if !preview.needs_permission {
+                    self.state.cache_link_preview(preview.clone());
+                }
+                self.state.save_thumb_cache();
+                self.state.save();
+                self.state.hydrate_preview_from_cache(&mut preview);
+                if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
+                    preview: Box::new(preview),
+                }) {
+                    let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                }
             }
             TabCommand::LoadMessagePreview { ts, url } => {
+                let _task = host::begin_task("Loading link thumbnail…", false);
                 let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
-                self.record_preview_host_outcome(&url, allowed);
-                if let Some(preview) = maybe_preview
+                self.record_preview_host_outcome(&url, allowed, true);
+                if let Some(mut preview) = maybe_preview
                     && let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)
                     && let Some(msg) = msgs.iter_mut().find(|m| m.ts == ts)
                 {
+                    preview.url = url.clone();
                     if let Some(existing) = msg.attachments.iter_mut().find(|a| a.url == url) {
-                        *existing = preview;
+                        *existing = preview.clone();
                     } else {
-                        msg.attachments.push(preview);
+                        msg.attachments.push(preview.clone());
                     }
                     let cloned = msg.clone();
                     self.hydrate_message_thumbnails(std::slice::from_ref(&cloned), 4, true);
+                    self.state.cache_link_preview(preview);
                     self.state.save();
                     self.push_tab_snapshot(key);
                 }
