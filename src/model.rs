@@ -760,6 +760,8 @@ pub struct TabSnapshot {
     pub users: BTreeMap<String, String>,
     pub user_profiles: BTreeMap<String, UserView>,
     #[serde(default)]
+    pub custom_emojis: BTreeMap<String, String>,
+    #[serde(default)]
     pub mention_candidates: Vec<UserView>,
     #[serde(default)]
     pub chat_font_size: Option<u8>,

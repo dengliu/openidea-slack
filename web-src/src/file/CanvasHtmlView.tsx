@@ -7,7 +7,7 @@
  * Canvas chips, hyperlinks, custom workspace emojis, and inline images.
  */
 import { Fragment, type ReactNode } from "react";
-import { resolveSlackEmoji } from "../shared/emoji";
+import { resolveEmojiToken, resolveSlackEmoji } from "../shared/emoji";
 import { CanvasIcon } from "../shared/icons";
 import type { LinkedFileRef } from "../shared/types";
 
@@ -95,20 +95,21 @@ function renderEmojiTokens(
       nodes.push(text.slice(last, m.index));
     }
     const rawName = m[1]!.split("::")[0]!.toLowerCase();
-    const customUrl = customEmojis[rawName];
-    if (customUrl) {
+    const resolved = resolveEmojiToken(m[0], customEmojis);
+    if (resolved?.kind === "image") {
       nodes.push(
         <img
           key={`${keyPrefix}-ce-${idx++}`}
           className="canvas-custom-emoji"
-          src={customUrl}
+          src={resolved.src}
           alt={`:${rawName}:`}
           title={`:${rawName}:`}
         />,
       );
+    } else if (resolved?.kind === "unicode") {
+      nodes.push(resolved.glyph);
     } else {
-      const unicode = resolveSlackEmoji(m[0]);
-      nodes.push(unicode ?? m[0]);
+      nodes.push(m[0]);
     }
     last = m.index + m[0].length;
   }
@@ -391,20 +392,21 @@ export function CanvasHtmlView({
         }
       } else if (m[7]) {
         const rawName = full.slice(1, -1).split("::")[0]!.toLowerCase();
-        const customUrl = customEmojis[rawName];
-        if (customUrl) {
+        const resolved = resolveEmojiToken(full, customEmojis);
+        if (resolved?.kind === "image") {
           nodes.push(
             <img
               key={key}
               className="canvas-custom-emoji"
-              src={customUrl}
+              src={resolved.src}
               alt={`:${rawName}:`}
               title={`:${rawName}:`}
             />,
           );
+        } else if (resolved?.kind === "unicode") {
+          nodes.push(resolved.glyph);
         } else {
-          const unicode = resolveSlackEmoji(full);
-          nodes.push(unicode ?? full);
+          nodes.push(full);
         }
       }
       last = m.index + full.length;
@@ -750,23 +752,27 @@ export function CanvasHtmlView({
         src.includes("emoji.slack-edge.com");
 
       // Prefer native Unicode glyph for standard Slack emojis (crisp at every font zoom, inline).
+      const customImageUrl =
+        altName && customEmojis[altName]?.startsWith("data:image/")
+          ? customEmojis[altName]
+          : undefined;
       if (isSlackEmojiTag && altName) {
-        const unicode = resolveSlackEmoji(altName);
-        if (unicode && !customEmojis[altName]) {
-          return <span key={key} className="canvas-unicode-emoji">{unicode}</span>;
+        const resolved = resolveEmojiToken(altName, customEmojis);
+        if (resolved?.kind === "unicode") {
+          return <span key={key} className="canvas-unicode-emoji">{resolved.glyph}</span>;
         }
       }
 
       const dataUrl =
         (src.startsWith("data:image/") ? src : inlineImages[src]) ??
-        (altName ? customEmojis[altName] : undefined);
+        customImageUrl;
       if (!dataUrl) {
         if (altName && /^[a-z0-9_+-]+$/i.test(altName)) {
           return <span key={key}>{renderEmojiTokens(`:${altName}:`, customEmojis, key)}</span>;
         }
         return null;
       }
-      const isEmoji = isSlackEmojiTag || Boolean(altName && customEmojis[altName]);
+      const isEmoji = isSlackEmojiTag || Boolean(customImageUrl);
       return (
         <img
           key={key}

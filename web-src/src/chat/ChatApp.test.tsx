@@ -941,4 +941,49 @@ describe("ChatApp", () => {
       ts: "1765392200.000200",
     });
   });
+
+  it("renders workspace custom emoji images, custom aliases, :thread:, and skin-tone modifiers in messages and reactions", () => {
+    installBridge();
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          customEmojis: {
+            ty: "data:image/png;base64,TY_PNG",
+            thanks_alias: "alias:pray",
+          },
+          messages: [
+            {
+              ts: "1765393000.000100",
+              channelId: "C_ALERTS",
+              threadTs: null,
+              userId: "U_ALEX",
+              authorName: "Alex Rivera",
+              text: "PR review :thread: :ty: :thanks_alias: :thumbsup::skin-tone-3:",
+              replyCount: 0,
+              reactions: [
+                { name: "ty", count: 2, reactedByMe: false },
+                { name: "thanks_alias", count: 1, reactedByMe: false },
+                { name: "thumbsup::skin-tone-3", count: 3, reactedByMe: false },
+              ],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+            },
+          ],
+        })}
+      />,
+    );
+
+    // Custom `:ty:` renders as image both in message body and in the reaction pill.
+    const tyImages = screen.getAllByAltText(":ty:");
+    expect(tyImages).toHaveLength(2);
+    for (const img of tyImages) {
+      expect(img).toHaveAttribute("src", "data:image/png;base64,TY_PNG");
+    }
+
+    // `:thread:` renders as 🧵, `thanks_alias` (`alias:pray`) renders as 🙏, skin tone renders 👍🏼.
+    expect(screen.getByText("🧵")).toBeInTheDocument();
+    expect(screen.getAllByText("🙏")).toHaveLength(2);
+    expect(screen.getAllByText("👍🏼")).toHaveLength(2);
+  });
 });

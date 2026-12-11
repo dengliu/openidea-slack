@@ -1781,6 +1781,30 @@ textarea:focus-visible {
   line-height: 1;
 }
 
+.md-custom-emoji {
+  width: 1.35em;
+  height: 1.35em;
+  object-fit: contain;
+  vertical-align: -0.25em;
+  display: inline-block;
+}
+
+.reaction-custom-emoji {
+  width: 15px;
+  height: 15px;
+  object-fit: contain;
+  display: inline-block;
+  vertical-align: middle;
+}
+
+.status-custom-emoji {
+  width: 14px;
+  height: 14px;
+  object-fit: contain;
+  display: inline-block;
+  vertical-align: -2px;
+}
+
 /* ---------------- Slack Link Unfurl & Thumbnail Preview Cards ---------------- */
 
 .unfurl-list {

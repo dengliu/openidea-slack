@@ -22,7 +22,7 @@ const AVATAR_CACHE_FILENAME: &str = "avatars.json";
 const THUMB_CACHE_FILENAME: &str = "thumbs.json";
 const FILE_CACHE_FILENAME: &str = "files_cache.json";
 const MAX_CACHED_FILE_CONTENTS: usize = 24;
-const MAX_CACHED_CUSTOM_EMOJIS: usize = 120;
+const MAX_CACHED_CUSTOM_EMOJIS: usize = 300;
 const MAX_PERSISTED_MEDIA_DATA_URL_BYTES: usize = 512 * 1024;
 const MAX_CACHED_AVATARS: usize = 300;
 const MAX_CACHED_THUMBS: usize = 50;
@@ -1667,6 +1667,14 @@ impl SlackState {
         mention_candidates.extend(secondary);
         mention_candidates.truncate(80);
 
+        // Attach cached custom workspace emojis referenced by messages, reactions, or statuses in this tab.
+        let mut custom_emojis = BTreeMap::new();
+        for name in Self::collect_emoji_names_for_tab(&messages, &user_profiles) {
+            if let Some(val) = self.custom_emoji_data_urls.get(&name) {
+                custom_emojis.insert(name, val.clone());
+            }
+        }
+
         TabSnapshot {
             tab_key: key_str.clone(),
             tab_id: key.tab_id().to_owned(),
@@ -1703,11 +1711,75 @@ impl SlackState {
                 .unwrap_or_default(),
             users,
             user_profiles,
+            custom_emojis,
             mention_candidates,
             chat_font_size: self.persisted.tab_font_sizes.get(&key_str).copied(),
             last_error: self.last_error.clone(),
             auth_expired: self.auth_expired,
         }
+    }
+
+    pub fn normalize_emoji_name(raw: &str) -> String {
+        raw.trim()
+            .trim_matches(':')
+            .split("::")
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    }
+
+    pub fn collect_emoji_names_for_messages(&self, messages: &[Message]) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let name = Self::normalize_emoji_name(raw);
+            if !name.is_empty() && seen.insert(name.clone()) {
+                out.push(name);
+            }
+        };
+        for m in messages {
+            for r in &m.reactions {
+                push(&r.name);
+            }
+            for sc in crate::slack_files::extract_custom_emoji_names(&m.text) {
+                push(&sc);
+            }
+            if let Some(u) = self.persisted.users.get(&m.user_id)
+                && let Some(se) = u.status_emoji.as_deref()
+            {
+                push(se);
+            }
+        }
+        out
+    }
+
+    fn collect_emoji_names_for_tab(
+        messages: &[Message],
+        user_profiles: &BTreeMap<String, UserView>,
+    ) -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        let mut push = |raw: &str| {
+            let name = Self::normalize_emoji_name(raw);
+            if !name.is_empty() && seen.insert(name.clone()) {
+                out.push(name);
+            }
+        };
+        for m in messages {
+            for r in &m.reactions {
+                push(&r.name);
+            }
+            for sc in crate::slack_files::extract_custom_emoji_names(&m.text) {
+                push(&sc);
+            }
+        }
+        for u in user_profiles.values() {
+            if let Some(se) = u.status_emoji.as_deref() {
+                push(se);
+            }
+        }
+        out
     }
 
     /// Seeds a realistic code-centric demo workspace so users can explore the

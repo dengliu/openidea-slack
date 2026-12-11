@@ -700,6 +700,7 @@ pub fn resolve_slack_emoji_unicode(raw_name: &str) -> Option<&'static str> {
         "spiral_calendar_pad" => "🗓️",
         "speech_balloon" => "💬",
         "thought_balloon" => "💭",
+        "thread" | "spool_of_thread" => "🧵",
         "megaphone" | "mega" => "📣",
         "loudspeaker" => "📢",
         "bell" => "🔔",
@@ -832,7 +833,7 @@ pub fn format_tab_title(raw: &str) -> String {
     }
 }
 
-/// Extracts distinct `:shortcode:` emoji names present in a title or Canvas body.
+/// Extracts distinct `:shortcode:` emoji names present in a title, message, or Canvas body.
 pub fn extract_custom_emoji_names(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = text.as_bytes();
@@ -842,17 +843,17 @@ pub fn extract_custom_emoji_names(text: &str) -> Vec<String> {
         if bytes[i] == b':' {
             let mut j = i + 1;
             while j < len
-                && (bytes[j].is_ascii_lowercase()
-                    || bytes[j].is_ascii_digit()
+                && (bytes[j].is_ascii_alphanumeric()
                     || matches!(bytes[j], b'_' | b'-' | b'+'))
             {
                 j += 1;
             }
             if j > i + 1 && j - (i + 1) <= 48 && j < len && bytes[j] == b':' {
-                let name = &text[i + 1..j];
+                let name = text[i + 1..j].to_ascii_lowercase();
                 // Ignore common URL schemes / time tokens like `12:30`
-                if name.chars().any(|c| c.is_ascii_alphabetic()) && !out.iter().any(|e| e == name) {
-                    out.push(name.to_owned());
+                if name.chars().any(|c| c.is_ascii_alphabetic()) && !out.iter().any(|e| e == &name)
+                {
+                    out.push(name);
                 }
                 i = j + 1;
                 continue;

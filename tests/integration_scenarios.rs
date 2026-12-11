@@ -4338,3 +4338,106 @@ fn scenario_26_cache_first_instant_open_and_incremental_oldest_delta_sync() {
         assert!(!urls[3].contains("oldest="), "{}", urls[3]);
     }
 }
+
+#[test]
+fn scenario_27_chat_custom_workspace_emojis_and_aliases() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-emoji-token");
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_EMOJI", "name": "storage", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [{
+                    "ts": "1766000010.000100",
+                    "user": "U_ME",
+                    "text": "Azure + Storage :mai: :thanks_alias:",
+                    "reactions": [
+                        {"name": "ty", "count": 2, "users": ["U_OTHER", "U_ME"]},
+                        {"name": "thanks_alias", "count": 1, "users": ["U_OTHER"]}
+                    ]
+                }]
+            })));
+        }
+        if req.url.contains("/emoji.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "emoji": {
+                    "ty": "https://emoji.slack-edge.com/T1/ty/abc123.png",
+                    "mai": "https://emoji.slack-edge.com/T1/mai/def456.png",
+                    "thanks_alias": "alias:pray"
+                }
+            })));
+        }
+        if req.url == "https://emoji.slack-edge.com/T1/ty/abc123.png"
+            || req.url == "https://emoji.slack-edge.com/T1/mai/def456.png"
+        {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            });
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_EMOJI"))
+        .unwrap();
+
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_EMOJI", false));
+    assert!(
+        snap.custom_emojis
+            .get("ty")
+            .is_some_and(|v| v.starts_with("data:image/png;base64,")),
+        "{:?}",
+        snap.custom_emojis
+    );
+    assert!(
+        snap.custom_emojis
+            .get("mai")
+            .is_some_and(|v| v.starts_with("data:image/png;base64,")),
+        "{:?}",
+        snap.custom_emojis
+    );
+    assert_eq!(
+        snap.custom_emojis.get("thanks_alias").map(String::as_str),
+        Some("alias:pray")
+    );
+}

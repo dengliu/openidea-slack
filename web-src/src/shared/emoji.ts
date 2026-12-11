@@ -420,12 +420,178 @@ const SLACK_EMOJI_MAP: Record<string, string> = (() => {
     ladder: "🪜",
     hook: "🪝",
     chains: "⛓️",
+    // Frequently used Slack engineering & reaction standard shortcodes
+    thread: "🧵",
+    spool_of_thread: "🧵",
+    yarn: "🧶",
+    pin: "📌",
+    check: "✅",
+    plus1: "👍",
+    minus1: "👎",
+    bow: "🙇",
+    "man-bowing": "🙇",
+    "woman-bowing": "🙇",
+    "man-shrugging": "🤷",
+    "woman-shrugging": "🤷",
+    "man-facepalming": "🤦",
+    "woman-facepalming": "🤦",
+    raising_hand: "🙋",
+    "man-raising-hand": "🙋",
+    "woman-raising-hand": "🙋",
+    heart_hands: "🫶",
+    pinched_fingers: "🤌",
+    palms_up_together: "🤲",
+    point_up_2: "👆",
+    point_down: "👇",
+    point_left: "👈",
+    fingers_crossed: "🤞",
+    fist: "✊",
+    facepunch: "👊",
+    punch: "👊",
+    hand: "✋",
+    metal: "🤘",
+    the_horns: "🤘",
+    vulcan_salute: "🖖",
+    "spock-hand": "🖖",
+    love_you_gesture: "🤟",
+    face_holding_back_tears: "🥹",
+    smiling_face_with_3_hearts: "🥰",
+    heart_eyes: "😍",
+    laughing: "😆",
+    satisfied: "😆",
+    grin: "😁",
+    smiley: "😃",
+    upside_down_face: "🙃",
+    innocent: "😇",
+    kissing_heart: "😘",
+    yum: "😋",
+    stuck_out_tongue: "😛",
+    stuck_out_tongue_winking_eye: "😜",
+    zany_face: "🤪",
+    thinking: "🤔",
+    face_with_raised_eyebrow: "🤨",
+    neutral_face: "😐",
+    expressionless: "😑",
+    no_mouth: "😶",
+    face_with_rolling_eyes: "🙄",
+    rolling_eyes: "🙄",
+    yawning_face: "🥱",
+    sweat: "😓",
+    disappointed: "😞",
+    weary: "😩",
+    tired_face: "😫",
+    face_with_symbols_on_mouth: "🤬",
+    poop: "💩",
+    hankey: "💩",
+    shit: "💩",
+    clown_face: "🤡",
+    see_no_evil: "🙈",
+    hear_no_evil: "🙉",
+    speak_no_evil: "🙊",
+    red_heart: "❤️",
+    pink_heart: "🩷",
+    light_blue_heart: "🩵",
+    white_heart: "🤍",
+    black_heart: "🖤",
+    yellow_heart: "💛",
+    broken_heart: "💔",
+    two_hearts: "💕",
+    sparkling_heart: "💖",
+    heartpulse: "💗",
+    heavy_exclamation_mark: "❗",
+    octagonal_sign: "🛑",
+    anchor: "⚓",
+    firecracker: "🧨",
+    mag_right: "🔎",
+    nut_and_bolt: "🔩",
+    timer_clock: "⏲️",
+    watch: "⌚",
+    camera_with_flash: "📸",
+    clinking_glasses: "🥂",
+    cocktail: "🍸",
+    burrito: "🌯",
+    hot_pepper: "🌶️",
+    salt: "🧂",
+    ant: "🐜",
+    ladybug: "🐞",
+    lady_beetle: "🐞",
+    spider: "🕷️",
+    snake: "🐍",
+    dragon: "🐉",
+    dolphin: "🐬",
+    eagle: "🦅",
+    duck: "🦆",
+    parrot: "🦜",
+    koala: "🐨",
+    tiger: "🐯",
+    lion_face: "🦁",
+    unicorn_face: "🦄",
+    crystal_ball: "🔮",
+    magic_wand: "🪄",
+    "8ball": "🎱",
+    arrow_forward: "▶️",
+    arrow_backward: "◀️",
+    fast_forward: "⏩",
+    rewind: "⏪",
+    back: "🔙",
+    end: "🔚",
+    on: "🔛",
+    soon: "🔜",
+    top: "🔝",
+    large_red_square: "🟥",
+    large_orange_square: "🟧",
+    large_yellow_square: "🟨",
+    large_green_square: "🟩",
+    large_blue_square: "🟦",
+    large_purple_square: "🟪",
+    large_brown_square: "🟫",
+    black_large_square: "⬛",
+    white_large_square: "⬜",
+    brown_circle: "🟤",
+    small_red_triangle: "🔺",
+    small_red_triangle_down: "🔻",
+    zero: "0️⃣",
+    one: "1️⃣",
+    two: "2️⃣",
+    three: "3️⃣",
+    four: "4️⃣",
+    five: "5️⃣",
+    six: "6️⃣",
+    seven: "7️⃣",
+    eight: "8️⃣",
+    nine: "9️⃣",
+    keycap_ten: "🔟",
+    partly_sunny: "⛅",
+    sun_behind_cloud: "⛅",
+    rain_cloud: "🌧️",
+    thunder_cloud_and_rain: "⛈️",
+    fireworks: "🎆",
+    sparkler: "🎇",
+    shamrock: "☘️",
+    christmas_tree: "🎄",
+    jack_o_lantern: "🎃",
+    snowman: "⛄",
+    briefcase: "💼",
+    alembic: "⚗️",
   };
   for (const entry of EMOJI_CATALOG) {
     map[entry.name] = entry.emoji;
   }
   return map;
 })();
+
+const SKIN_TONE_MODIFIERS: Record<string, string> = {
+  "skin-tone-2": "\u{1F3FB}",
+  "skin-tone-3": "\u{1F3FC}",
+  "skin-tone-4": "\u{1F3FD}",
+  "skin-tone-5": "\u{1F3FE}",
+  "skin-tone-6": "\u{1F3FF}",
+};
+
+export type ResolvedEmoji =
+  | { kind: "image"; src: string }
+  | { kind: "unicode"; glyph: string }
+  | null;
 
 /**
  * Converts a Slack emoji shortcode (like `:speech_balloon:` or `thumbsup::skin-tone-3`)
@@ -436,9 +602,65 @@ export function resolveSlackEmoji(raw?: string | null): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (/[^\x00-\x7F]/.test(trimmed)) return trimmed;
-  const stripped = trimmed.replace(/^:+|:+$/g, "").split("::")[0]?.toLowerCase() ?? "";
+  const parts = trimmed.replace(/^:+|:+$/g, "").split("::");
+  const stripped = parts[0]?.toLowerCase() ?? "";
   if (!stripped) return null;
-  return SLACK_EMOJI_MAP[stripped] ?? null;
+  const base = SLACK_EMOJI_MAP[stripped];
+  if (!base) return null;
+  const toneKey = parts[1]?.toLowerCase();
+  const tone = toneKey ? SKIN_TONE_MODIFIERS[toneKey] : undefined;
+  if (tone) {
+    return `${base.replace(/\uFE0F$/, "")}${tone}`;
+  }
+  return base;
+}
+
+/**
+ * Resolves a Slack emoji shortcode or reaction name against workspace custom emojis
+ * (`data:image/...` or `alias:<target>`) first, then standard Slack Unicode emojis.
+ */
+export function resolveEmojiToken(
+  raw?: string | null,
+  customEmojis?: Record<string, string>,
+): ResolvedEmoji {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/[^\x00-\x7F]/.test(trimmed)) {
+    return { kind: "unicode", glyph: trimmed };
+  }
+  const parts = trimmed.replace(/^:+|:+$/g, "").split("::");
+  const baseName = parts[0]?.toLowerCase() ?? "";
+  const toneSuffix = parts[1] ? `::${parts[1].toLowerCase()}` : "";
+  if (!baseName) return null;
+
+  if (customEmojis) {
+    let curName = baseName;
+    for (let depth = 0; depth < 5; depth++) {
+      const custom: string | undefined = customEmojis[curName];
+      if (!custom) break;
+      if (custom.startsWith("data:image/")) {
+        return { kind: "image", src: custom };
+      }
+      if (custom.startsWith("alias:")) {
+        const target = custom.slice("alias:".length).trim().toLowerCase();
+        if (!target || target === curName) break;
+        if (customEmojis[target]) {
+          curName = target;
+          continue;
+        }
+        const aliasedGlyph = resolveSlackEmoji(`${target}${toneSuffix}`);
+        if (aliasedGlyph) {
+          return { kind: "unicode", glyph: aliasedGlyph };
+        }
+        break;
+      }
+      break;
+    }
+  }
+
+  const glyph = resolveSlackEmoji(trimmed);
+  return glyph ? { kind: "unicode", glyph } : null;
 }
 
 export function formatReactionEmoji(name: string): string {

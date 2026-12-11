@@ -2,7 +2,7 @@ import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Avatar } from "../shared/Avatar";
-import { formatReactionEmoji, resolveSlackEmoji, searchEmojis, type EmojiEntry } from "../shared/emoji";
+import { resolveEmojiToken, searchEmojis, type EmojiEntry } from "../shared/emoji";
 import { formatSlackTimestamp } from "../shared/format";
 import {
   AddReactionIcon,
@@ -941,7 +941,14 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const isThread = snapshot.kind === "thread";
   const isDm = snapshot.kind === "dm";
   const peer = snapshot.peerProfile ?? null;
-  const peerStatusGlyph = resolveSlackEmoji(peer?.statusEmoji);
+  const customEmojis = snapshot.customEmojis ?? {};
+  const peerStatus = resolveEmojiToken(peer?.statusEmoji, customEmojis);
+  const peerStatusTitle = [
+    peerStatus?.kind === "unicode" ? peerStatus.glyph : peer?.statusEmoji,
+    peer?.statusText,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const headerIcon =
     isDm && peer ? (
       <Avatar
@@ -995,12 +1002,17 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                 aria-label={snapshot.online ? "Online" : "Offline"}
               />
             )}
-            {peerStatusGlyph && (
-              <span
-                className="status-emoji"
-                title={[peerStatusGlyph, peer?.statusText].filter(Boolean).join(" ")}
-              >
-                {peerStatusGlyph}
+            {peerStatus && (
+              <span className="status-emoji" title={peerStatusTitle}>
+                {peerStatus.kind === "image" ? (
+                  <img
+                    className="status-custom-emoji"
+                    src={peerStatus.src}
+                    alt={peer?.statusEmoji ?? ""}
+                  />
+                ) : (
+                  peerStatus.glyph
+                )}
               </span>
             )}
             {snapshot.demoMode && <span className="pill warning">Demo</span>}
@@ -1120,6 +1132,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               workspaceUrl={snapshot.workspaceUrl}
               users={snapshot.users}
               userProfiles={snapshot.userProfiles ?? {}}
+              customEmojis={customEmojis}
               providerAuths={providerAuths}
               isThreadTab={isThread}
               reactionPickerOpen={reactionPickerTs === msg.ts}
@@ -1661,6 +1674,7 @@ function MessageRow({
   workspaceUrl,
   users,
   userProfiles,
+  customEmojis,
   providerAuths,
   isThreadTab,
   reactionPickerOpen,
@@ -1687,6 +1701,7 @@ function MessageRow({
   workspaceUrl?: string | null;
   users: Record<string, string>;
   userProfiles: Record<string, UserView>;
+  customEmojis: Record<string, string>;
   providerAuths: Record<string, ProviderAuthState>;
   isThreadTab: boolean;
   reactionPickerOpen: boolean;
@@ -1709,8 +1724,13 @@ function MessageRow({
   onOpenThread: (split: boolean) => void;
 }) {
   const profile = userProfiles[msg.userId];
-  const statusGlyph = resolveSlackEmoji(profile?.statusEmoji);
-  const statusTooltip = [statusGlyph, profile?.statusText].filter(Boolean).join(" ");
+  const statusEmoji = resolveEmojiToken(profile?.statusEmoji, customEmojis);
+  const statusTooltip = [
+    statusEmoji?.kind === "unicode" ? statusEmoji.glyph : profile?.statusEmoji,
+    profile?.statusText,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const replyUserIds = (msg.replyUsers ?? []).slice(0, 4);
   const isOwnMessage = Boolean(currentUserId) && msg.userId === currentUserId;
   const messageLink = buildMessagePermalink(msg, workspaceUrl);
@@ -1914,13 +1934,21 @@ function MessageRow({
       <div className="msg-body">
         <div className="msg-meta">
           <span className="msg-author">{profile?.displayName ?? msg.authorName}</span>
-          {statusGlyph && (
+          {statusEmoji && (
             <span
               className="status-emoji"
               title={statusTooltip || undefined}
               aria-label={profile?.statusText ? `Status: ${profile.statusText}` : "Custom status"}
             >
-              {statusGlyph}
+              {statusEmoji.kind === "image" ? (
+                <img
+                  className="status-custom-emoji"
+                  src={statusEmoji.src}
+                  alt={profile?.statusEmoji ?? ""}
+                />
+              ) : (
+                statusEmoji.glyph
+              )}
             </span>
           )}
           <time className="msg-time">{formatSlackTimestamp(msg.ts)}</time>
@@ -1966,7 +1994,12 @@ function MessageRow({
             </div>
           </div>
         ) : (
-          <SlackMarkdown text={msg.text} users={users} onOpenUrl={onOpenUrl} />
+          <SlackMarkdown
+            text={msg.text}
+            users={users}
+            customEmojis={customEmojis}
+            onOpenUrl={onOpenUrl}
+          />
         )}
 
         {isConfirmingDelete && (
@@ -2047,19 +2080,30 @@ function MessageRow({
         )}
 
         <div className="msg-footer">
-          {msg.reactions.map((r) => (
-            <button
-              type="button"
-              key={r.name}
-              className={`reaction-pill ${r.reactedByMe ? "mine" : ""}`}
-              aria-label={`:${r.name}: ${r.count}`}
-              title={`:${r.name}:`}
-              onClick={() => onToggleReaction(r.name, !r.reactedByMe)}
-            >
-              <span>{formatReactionEmoji(r.name)}</span>
-              <span>{r.count}</span>
-            </button>
-          ))}
+          {msg.reactions.map((r) => {
+            const resolved = resolveEmojiToken(r.name, customEmojis);
+            return (
+              <button
+                type="button"
+                key={r.name}
+                className={`reaction-pill ${r.reactedByMe ? "mine" : ""}`}
+                aria-label={`:${r.name}: ${r.count}`}
+                title={`:${r.name}:`}
+                onClick={() => onToggleReaction(r.name, !r.reactedByMe)}
+              >
+                {resolved?.kind === "image" ? (
+                  <img
+                    className="reaction-custom-emoji"
+                    src={resolved.src}
+                    alt={`:${r.name}:`}
+                  />
+                ) : (
+                  <span>{resolved?.kind === "unicode" ? resolved.glyph : `:${r.name}:`}</span>
+                )}
+                <span>{r.count}</span>
+              </button>
+            );
+          })}
 
           {msg.reactions.length > 0 && (
             <div className="msg-reaction-wrap">

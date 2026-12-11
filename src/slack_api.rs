@@ -1339,22 +1339,23 @@ pub fn list_custom_emojis(
     let mut raw: BTreeMap<String, String> = BTreeMap::new();
     for (k, val) in obj {
         if let Some(s) = val.as_str() {
-            raw.insert(k.clone(), s.to_owned());
+            raw.insert(k.to_ascii_lowercase(), s.to_owned());
         }
     }
     let mut resolved = BTreeMap::new();
     for (name, val) in &raw {
         let mut cur = val.as_str();
         for _ in 0..5 {
-            if let Some(target) = cur.strip_prefix("alias:")
-                && let Some(next) = raw.get(target)
-            {
-                cur = next.as_str();
-                continue;
+            if let Some(target) = cur.strip_prefix("alias:") {
+                let target_lower = target.to_ascii_lowercase();
+                if let Some(next) = raw.get(&target_lower) {
+                    cur = next.as_str();
+                    continue;
+                }
             }
             break;
         }
-        if cur.starts_with("https://") {
+        if cur.starts_with("https://") || cur.starts_with("alias:") {
             resolved.insert(name.clone(), cur.to_owned());
         }
     }

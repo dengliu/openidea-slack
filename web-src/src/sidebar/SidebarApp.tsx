@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Avatar } from "../shared/Avatar";
-import { resolveSlackEmoji } from "../shared/emoji";
+import { resolveEmojiToken, resolveSlackEmoji } from "../shared/emoji";
 import {
   BellIcon,
   BellOffIcon,
@@ -181,19 +181,21 @@ function renderFileTitleWithEmojis(
   while ((m = re.exec(decoded)) !== null) {
     if (m.index > last) out.push(decoded.slice(last, m.index));
     const name = m[1]!.split("::")[0]!.toLowerCase();
-    const customUrl = customEmojis[name];
-    if (customUrl) {
+    const resolved = resolveEmojiToken(m[0], customEmojis);
+    if (resolved?.kind === "image") {
       out.push(
         <img
           key={`fe-${idx++}`}
           className="canvas-custom-emoji"
-          src={customUrl}
+          src={resolved.src}
           alt={`:${name}:`}
           title={`:${name}:`}
         />,
       );
+    } else if (resolved?.kind === "unicode") {
+      out.push(resolved.glyph);
     } else {
-      out.push(resolveSlackEmoji(m[0]) ?? m[0]);
+      out.push(m[0]);
     }
     last = m.index + m[0].length;
   }

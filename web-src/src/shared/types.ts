@@ -266,6 +266,7 @@ export interface TabSnapshot {
   draft: DraftEntry;
   users: Record<string, string>;
   userProfiles?: Record<string, UserView>;
+  customEmojis?: Record<string, string>;
   mentionCandidates?: UserView[];
   chatFontSize?: number | null;
   lastError?: string | null;

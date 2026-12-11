@@ -5,11 +5,12 @@
  * Markdown & Slack links, bold/italic/strikethrough/underline, and `:emoji:` shortcodes.
  */
 import type { ReactNode } from "react";
-import { resolveSlackEmoji } from "./emoji";
+import { resolveEmojiToken } from "./emoji";
 
 export interface MarkdownProps {
   text: string;
   users: Record<string, string>;
+  customEmojis?: Record<string, string>;
   onOpenUrl?: (url: string) => void;
 }
 
@@ -178,6 +179,7 @@ function renderInline(
   onOpenUrl?: (url: string) => void,
   keyPrefix = "in",
   depth = 0,
+  customEmojis?: Record<string, string>,
 ): ReactNode[] {
   if (depth > 4) return [decodeHtmlEntities(text)];
   const nodes: ReactNode[] = [];
@@ -291,44 +293,54 @@ function renderInline(
       // Markdown **bold**
       nodes.push(
         <strong key={key}>
-          {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1)}
+          {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1, customEmojis)}
         </strong>,
       );
     } else if (m[9]) {
       // Slack *bold*
       nodes.push(
         <strong key={key}>
-          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1)}
+          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
         </strong>,
       );
     } else if (m[10]) {
       // Italic _text_
       nodes.push(
         <em key={key}>
-          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1)}
+          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
         </em>,
       );
     } else if (m[11]) {
       // Markdown ~~strike~~
       nodes.push(
         <del key={key}>
-          {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1)}
+          {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1, customEmojis)}
         </del>,
       );
     } else if (m[12]) {
       // Slack ~strike~
       nodes.push(
         <del key={key}>
-          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1)}
+          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
         </del>,
       );
     } else if (m[13]) {
-      // Slack :emoji:
-      const glyph = resolveSlackEmoji(full);
-      if (glyph) {
+      // Slack :emoji: (workspace custom image, custom alias, or standard Unicode)
+      const resolved = resolveEmojiToken(full, customEmojis);
+      if (resolved?.kind === "image") {
+        nodes.push(
+          <img
+            className="md-custom-emoji"
+            src={resolved.src}
+            alt={full}
+            title={full}
+            key={key}
+          />,
+        );
+      } else if (resolved?.kind === "unicode") {
         nodes.push(
           <span className="md-emoji" title={full} key={key}>
-            {glyph}
+            {resolved.glyph}
           </span>,
         );
       } else {
@@ -345,7 +357,7 @@ function renderInline(
   return nodes;
 }
 
-export function SlackMarkdown({ text, users, onOpenUrl }: MarkdownProps) {
+export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: MarkdownProps) {
   const blocks = parseMarkdownBlocks(text);
 
   return (
@@ -372,7 +384,7 @@ export function SlackMarkdown({ text, users, onOpenUrl }: MarkdownProps) {
               </div>
             );
           case "heading": {
-            const content = renderInline(block.text, users, onOpenUrl, key);
+            const content = renderInline(block.text, users, onOpenUrl, key, 0, customEmojis);
             if (block.level === 1) return <h1 className="md-h1" key={key}>{content}</h1>;
             if (block.level === 2) return <h2 className="md-h2" key={key}>{content}</h2>;
             if (block.level === 3) return <h3 className="md-h3" key={key}>{content}</h3>;
@@ -384,7 +396,7 @@ export function SlackMarkdown({ text, users, onOpenUrl }: MarkdownProps) {
             return (
               <blockquote className="md-quote" key={key}>
                 {block.lines.map((line, li) => (
-                  <div key={li}>{renderInline(line, users, onOpenUrl, `${key}-q-${li}`)}</div>
+                  <div key={li}>{renderInline(line, users, onOpenUrl, `${key}-q-${li}`, 0, customEmojis)}</div>
                 ))}
               </blockquote>
             );
@@ -396,7 +408,7 @@ export function SlackMarkdown({ text, users, onOpenUrl }: MarkdownProps) {
                     {item.checked !== undefined && (
                       <input type="checkbox" checked={item.checked} readOnly tabIndex={-1} />
                     )}
-                    <span>{renderInline(item.text, users, onOpenUrl, `${key}-ul-${ii}`)}</span>
+                    <span>{renderInline(item.text, users, onOpenUrl, `${key}-ul-${ii}`, 0, customEmojis)}</span>
                   </li>
                 ))}
               </ul>
@@ -405,7 +417,7 @@ export function SlackMarkdown({ text, users, onOpenUrl }: MarkdownProps) {
             return (
               <ol className="md-list md-ol" key={key}>
                 {block.items.map((item, ii) => (
-                  <li key={ii}>{renderInline(item, users, onOpenUrl, `${key}-ol-${ii}`)}</li>
+                  <li key={ii}>{renderInline(item, users, onOpenUrl, `${key}-ol-${ii}`, 0, customEmojis)}</li>
                 ))}
               </ol>
             );
@@ -416,7 +428,7 @@ export function SlackMarkdown({ text, users, onOpenUrl }: MarkdownProps) {
                   <thead>
                     <tr>
                       {block.headers.map((h, hi) => (
-                        <th key={hi}>{renderInline(h, users, onOpenUrl, `${key}-th-${hi}`)}</th>
+                        <th key={hi}>{renderInline(h, users, onOpenUrl, `${key}-th-${hi}`, 0, customEmojis)}</th>
                       ))}
                     </tr>
                   </thead>
@@ -424,7 +436,7 @@ export function SlackMarkdown({ text, users, onOpenUrl }: MarkdownProps) {
                     {block.rows.map((row, ri) => (
                       <tr key={ri}>
                         {block.headers.map((_, ci) => (
-                          <td key={ci}>{renderInline(row[ci] ?? "", users, onOpenUrl, `${key}-td-${ri}-${ci}`)}</td>
+                          <td key={ci}>{renderInline(row[ci] ?? "", users, onOpenUrl, `${key}-td-${ri}-${ci}`, 0, customEmojis)}</td>
                         ))}
                       </tr>
                     ))}
@@ -438,7 +450,7 @@ export function SlackMarkdown({ text, users, onOpenUrl }: MarkdownProps) {
                 {block.lines.map((line, li) => (
                   <span key={li}>
                     {li > 0 && <br />}
-                    {renderInline(line, users, onOpenUrl, `${key}-p-${li}`)}
+                    {renderInline(line, users, onOpenUrl, `${key}-p-${li}`, 0, customEmojis)}
                   </span>
                 ))}
               </p>

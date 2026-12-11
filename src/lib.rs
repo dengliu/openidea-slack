@@ -537,6 +537,63 @@ impl SlackPlugin {
         self.state.save();
     }
 
+    /// Lazily resolves workspace custom emojis (`emoji.list` + downloading PNG/GIF/WebP icons as
+    /// `data:image/...` URLs and caching them in `files_cache.json`, plus preserving `alias:` entries
+    /// pointing to standard Slack emojis). Returns `true` if any new emoji was hydrated.
+    pub fn hydrate_custom_emojis(
+        &mut self,
+        names: impl IntoIterator<Item = String>,
+        max_downloads: usize,
+    ) -> bool {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return false;
+        }
+        let mut missing = Vec::new();
+        for raw in names {
+            let name = SlackState::normalize_emoji_name(&raw);
+            if !name.is_empty()
+                && slack_files::resolve_slack_emoji_unicode(&name).is_none()
+                && !self.state.custom_emoji_data_urls.contains_key(&name)
+                && !missing.iter().any(|m| m == &name)
+            {
+                missing.push(name);
+            }
+        }
+        if missing.is_empty() {
+            return false;
+        }
+
+        if !self.state.custom_emojis_fetched {
+            self.state.custom_emojis_fetched = true;
+            let ws_host = self.workspace_host().map(str::to_owned);
+            if let Ok(map) = slack_api::list_custom_emojis(ws_host.as_deref()) {
+                self.state.custom_emoji_urls = map;
+            }
+        }
+
+        let mut downloaded = 0usize;
+        let mut changed = false;
+        for name in missing {
+            let Some(target) = self.state.custom_emoji_urls.get(&name).cloned() else {
+                continue;
+            };
+            if target.starts_with("alias:") {
+                self.state.custom_emoji_data_urls.insert(name, target);
+                changed = true;
+            } else if target.starts_with("https://") && downloaded < max_downloads {
+                downloaded += 1;
+                if let Some(data_url) = slack_api::fetch_slack_asset_data_url(&target) {
+                    self.state.custom_emoji_data_urls.insert(name, data_url);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.state.save_file_cache();
+        }
+        changed
+    }
+
     /// Downloads missing user profile images (`data:image/...;base64,...`) into the private
     /// plugin avatar cache (requires optional `net:*.slack-edge.com` / `net:secure.gravatar.com`).
     pub fn hydrate_avatars(&mut self, user_ids: &[String], max_fetches: usize) {
@@ -790,7 +847,9 @@ impl SlackPlugin {
         self.enrich_history_link_previews(&mut msgs, 4);
         self.hydrate_message_thumbnails(&msgs, 12, false);
         self.harvest_files_from_messages(&msgs);
-        let changed = self.state.merge_messages(key, msgs);
+        let emoji_names = self.state.collect_emoji_names_for_messages(&msgs);
+        let emojis_changed = self.hydrate_custom_emojis(emoji_names, 24);
+        let changed = self.state.merge_messages(key, msgs) || emojis_changed;
         self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
@@ -1272,6 +1331,10 @@ impl SlackPlugin {
                     ConversationKey::channel(channel_id, channel_id.starts_with('G'))
                 };
                 self.hydrate_message_thumbnails(std::slice::from_ref(&msg), 4, false);
+                let emoji_names = self
+                    .state
+                    .collect_emoji_names_for_messages(std::slice::from_ref(&msg));
+                self.hydrate_custom_emojis(emoji_names, 8);
                 if is_update {
                     self.state.merge_messages(&key, vec![msg]);
                 } else {
@@ -1288,6 +1351,9 @@ impl SlackPlugin {
                 let Some(name) = ev["reaction"].as_str() else {
                     return false;
                 };
+                if add {
+                    self.hydrate_custom_emojis([name.to_owned()], 4);
+                }
                 let Some(channel_id) = ev["item"]["channel"].as_str() else {
                     return false;
                 };
@@ -2081,7 +2147,7 @@ impl SlackPlugin {
         let auth_url = match flow {
             OAuthFlow::Pkce => {
                 let mut scopes = String::from(
-                    "channels:read channels:history groups:read groups:history im:read im:history mpim:read mpim:history chat:write reactions:read reactions:write search:read.public search:read.private search:read.im search:read.mpim users:read",
+                    "channels:read channels:history groups:read groups:history im:read im:history mpim:read mpim:history chat:write reactions:read reactions:write search:read.public search:read.private search:read.im search:read.mpim users:read emoji:read",
                 );
                 for extra in extra_scopes {
                     if !scopes.split_whitespace().any(|s| s == *extra) {
@@ -2100,7 +2166,7 @@ impl SlackPlugin {
             }
             OAuthFlow::Classic => {
                 let mut scopes = String::from(
-                    "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write,reactions:read,reactions:write,users:read,search:read",
+                    "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write,reactions:read,reactions:write,users:read,search:read,emoji:read",
                 );
                 for extra in extra_scopes {
                     if !scopes.split(',').any(|s| s == *extra) {
@@ -2551,6 +2617,16 @@ impl SlackPlugin {
                         updated = true;
                     }
 
+                    // Hydrate any uncached custom workspace emojis (`:ty:`, `:mai:`, etc.) appearing
+                    // in cached messages, reactions, or statuses — even when delta sync returned 0 new msgs.
+                    if let Some(cached_msgs) = self.state.persisted.messages.get(&key_str).cloned()
+                    {
+                        let emoji_names = self.state.collect_emoji_names_for_messages(&cached_msgs);
+                        if self.hydrate_custom_emojis(emoji_names, 24) {
+                            updated = true;
+                        }
+                    }
+
                     // Upgrade missing provider link previews at most once per conversation per session,
                     // AFTER cached messages are already displayed.
                     if self.state.preview_enriched_tabs.insert(key_str.clone())
@@ -2678,6 +2754,9 @@ impl SlackPlugin {
             }
             TabCommand::ToggleReaction { ts, name, add } => {
                 if !self.state.persisted.demo_mode && self.state.is_authenticated() {
+                    if add {
+                        self.hydrate_custom_emojis([name.clone()], 4);
+                    }
                     let ws_host = self.workspace_host().map(str::to_owned);
                     if let Err(err) = slack_api::toggle_reaction(
                         ws_host.as_deref(),
@@ -3654,35 +3733,7 @@ impl SlackPlugin {
             title_blob.push(' ');
         }
         let title_emojis = slack_files::extract_custom_emoji_names(&title_blob);
-        if !title_emojis.is_empty() {
-            let missing: Vec<String> = title_emojis
-                .into_iter()
-                .filter(|n| !self.state.custom_emoji_data_urls.contains_key(n))
-                .collect();
-            if !missing.is_empty() {
-                if !self.state.custom_emojis_fetched {
-                    self.state.custom_emojis_fetched = true;
-                    if let Ok(map) = slack_api::list_custom_emojis(ws_host.as_deref()) {
-                        self.state.custom_emoji_urls = map;
-                    }
-                }
-                let mut fetched = 0usize;
-                for name in missing {
-                    if fetched >= 16 {
-                        break;
-                    }
-                    if let Some(url) = self.state.custom_emoji_urls.get(&name).cloned() {
-                        fetched += 1;
-                        if let Some(data_url) = slack_api::fetch_slack_asset_data_url(&url) {
-                            self.state.custom_emoji_data_urls.insert(name, data_url);
-                        }
-                    }
-                }
-                if fetched > 0 {
-                    self.state.save_file_cache();
-                }
-            }
-        }
+        self.hydrate_custom_emojis(title_emojis, 16);
 
         self.state.save();
     }
@@ -4145,34 +4196,10 @@ impl SlackPlugin {
                         }
                         emoji_scan.push_str(&clean_html);
                         let emoji_names = slack_files::extract_custom_emoji_names(&emoji_scan);
-                        let missing_emojis: Vec<String> = emoji_names
-                            .into_iter()
-                            .filter(|n| !self.state.custom_emoji_data_urls.contains_key(n))
-                            .collect();
-                        if !missing_emojis.is_empty() {
-                            if !self.state.custom_emojis_fetched {
-                                self.state.custom_emojis_fetched = true;
-                                if let Ok(map) = slack_api::list_custom_emojis(ws_host.as_deref()) {
-                                    self.state.custom_emoji_urls = map;
-                                }
-                            }
-                            let mut fetched_emojis = 0usize;
-                            for name in missing_emojis {
-                                if fetched_emojis >= 16 {
-                                    break;
-                                }
-                                if let Some(url) = self.state.custom_emoji_urls.get(&name).cloned()
-                                {
-                                    fetched_emojis += 1;
-                                    if let Some(data_url) =
-                                        slack_api::fetch_slack_asset_data_url(&url)
-                                    {
-                                        self.state
-                                            .custom_emoji_data_urls
-                                            .insert(name.clone(), data_url.clone());
-                                        content.custom_emojis.insert(name, data_url);
-                                    }
-                                }
+                        self.hydrate_custom_emojis(emoji_names.iter().cloned(), 16);
+                        for name in emoji_names {
+                            if let Some(val) = self.state.custom_emoji_data_urls.get(&name) {
+                                content.custom_emojis.insert(name, val.clone());
                             }
                         }
                     } else if file.kind == SlackFileKind::Image {
