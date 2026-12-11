@@ -36,7 +36,7 @@ import {
   TrashIcon,
   UserIcon,
 } from "../shared/icons";
-import { SlackMarkdown } from "../shared/markdown";
+import { SlackInlineText, SlackMarkdown } from "../shared/markdown";
 import {
   detectEditorTriggers,
   serializeEditorToSlack,
@@ -1124,7 +1124,14 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                 {snapshot.subtitle}
               </button>
             ) : (
-              <div className="chat-header-sub">{snapshot.subtitle}</div>
+              <div className="chat-header-sub chat-header-topic">
+                <SlackInlineText
+                  text={snapshot.subtitle}
+                  users={snapshot.users}
+                  customEmojis={customEmojis}
+                  onOpenUrl={openUrlOrSlackFile}
+                />
+              </div>
             ))}
         </div>
 

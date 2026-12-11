@@ -1074,4 +1074,41 @@ describe("ChatApp", () => {
     });
     expect(scrollIntoViewSpy).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
   });
+
+  it("renders multi-line channel topic mrkdwn with resolved @mentions, custom emojis, and clickable links", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    const { container } = render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          title: "#sq-pi-sc-hpc-storage",
+          subtitle:
+            "Page via <https://dd.example/oncall|DD> for critical issues (24/7) :oncall:\nPrimary: <@U0B50UMHX7X> | Secondary: <@U0BL5D4A5ND> | Shadow <@U0CBN9HDDKQ>",
+          users: {
+            U0B50UMHX7X: "Faraz Shaikh",
+            U0BL5D4A5ND: "Haram Kim",
+            U0CBN9HDDKQ: "Deng Liu",
+          },
+          customEmojis: {
+            oncall: "data:image/png;base64,ONCALL_PNG",
+          },
+        })}
+      />,
+    );
+
+    const topicEl = container.querySelector(".chat-header-topic");
+    expect(topicEl).not.toBeNull();
+    expect(topicEl?.textContent).not.toContain("<@U0B50UMHX7X>");
+    expect(topicEl?.textContent).toContain("@Faraz Shaikh");
+    expect(topicEl?.textContent).toContain("@Haram Kim");
+    expect(topicEl?.textContent).toContain("@Deng Liu");
+    expect(topicEl?.querySelectorAll("br")).toHaveLength(1);
+    expect(topicEl?.querySelector('img[alt=":oncall:"]')).toHaveAttribute(
+      "src",
+      "data:image/png;base64,ONCALL_PNG",
+    );
+
+    await user.click(screen.getByRole("link", { name: "DD" }));
+    expect(posted).toContainEqual({ op: "openInSlack", url: "https://dd.example/oncall" });
+  });
 });

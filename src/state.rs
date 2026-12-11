@@ -1691,9 +1691,11 @@ impl SlackState {
         mention_candidates.extend(secondary);
         mention_candidates.truncate(80);
 
-        // Attach cached custom workspace emojis referenced by messages, reactions, or statuses in this tab.
+        // Attach cached custom workspace emojis referenced by messages, reactions, statuses, or topic.
         let mut custom_emojis = BTreeMap::new();
-        for name in Self::collect_emoji_names_for_tab(&messages, &user_profiles) {
+        for name in
+            Self::collect_emoji_names_for_tab(&messages, &user_profiles, subtitle.as_deref())
+        {
             if let Some(val) = self.custom_emoji_data_urls.get(&name) {
                 custom_emojis.insert(name, val.clone());
             }
@@ -1782,6 +1784,7 @@ impl SlackState {
     fn collect_emoji_names_for_tab(
         messages: &[Message],
         user_profiles: &BTreeMap<String, UserView>,
+        subtitle: Option<&str>,
     ) -> Vec<String> {
         let mut seen = BTreeSet::new();
         let mut out = Vec::new();
@@ -1791,6 +1794,11 @@ impl SlackState {
                 out.push(name);
             }
         };
+        if let Some(sub) = subtitle {
+            for sc in crate::slack_files::extract_custom_emoji_names(sub) {
+                push(&sc);
+            }
+        }
         for m in messages {
             for r in &m.reactions {
                 push(&r.name);

@@ -171,7 +171,7 @@ export function parseMarkdownBlocks(rawText: string): BlockNode[] {
 }
 
 const INLINE_TOKEN_PATTERN =
-  "(`[^`\\n]+`)|(<@[A-Z0-9_]+(?:\\|[^>]+)?>)|(<#[A-Z0-9_]+\\|[^>]+>)|(<!(?:here|channel|everyone)(?:\\|[^>]+)?>)|(<https?:\\/\\/[^|>\\s]+(?:\\|[^>]+)?>)|(\\[[^\\]]+\\]\\(https?:\\/\\/[^)\\s]+\\))|(https?:\\/\\/[^\\s<)]+)|(\\*\\*[^*\\n]+?\\*\\*)|(\\*[^*\\s][^*\\n]*?\\*|\\*[^*\\s]\\*)|((?<![\\w])_[^_\\s][^_\\n]*?_(?![\\w]))|(~~[^~\\n]+?~~)|(~[^~\\s][^~\\n]*?~)|(:[a-z0-9_+-]+(?:::skin-tone-\\d)?:)";
+  "(`[^`\\n]+`)|(<@[A-Z0-9_]+(?:\\|[^>]+)?>)|(<#[A-Z0-9_]+(?:\\|[^>]*)?>)|(<!(?:here|channel|everyone)(?:\\|[^>]+)?>)|(<!subteam\\^[A-Z0-9_]+\\|[^>]+>)|(<https?:\\/\\/[^|>\\s]+(?:\\|[^>]+)?>)|(\\[[^\\]]+\\]\\(https?:\\/\\/[^)\\s]+\\))|(https?:\\/\\/[^\\s<)]+)|(\\*\\*[^*\\n]+?\\*\\*)|(\\*[^*\\s][^*\\n]*?\\*|\\*[^*\\s]\\*)|((?<![\\w])_[^_\\s][^_\\n]*?_(?![\\w]))|(~~[^~\\n]+?~~)|(~[^~\\s][^~\\n]*?~)|(:[a-z0-9_+-]+(?:::skin-tone-\\d)?:)";
 
 function renderInline(
   text: string,
@@ -213,11 +213,11 @@ function renderInline(
         </span>,
       );
     } else if (m[3]) {
-      // Slack channel mention (<#C123|name>)
-      const [, name] = full.slice(2, -1).split("|");
+      // Slack channel mention (<#C123|name> or <#C123|> or <#C123>)
+      const [cid, name] = full.slice(2, -1).split("|");
       nodes.push(
         <span className="md-channel-mention" key={key}>
-          #{name}
+          #{name || cid || "channel"}
         </span>,
       );
     } else if (m[4]) {
@@ -229,6 +229,15 @@ function renderInline(
         </span>,
       );
     } else if (m[5]) {
+      // Slack user group mention (<!subteam^S123|@team-name>)
+      const [, handle] = full.slice(2, -1).split("|");
+      const label = handle?.startsWith("@") ? handle : `@${handle || "group"}`;
+      nodes.push(
+        <span className="md-mention" key={key}>
+          {label}
+        </span>,
+      );
+    } else if (m[6]) {
       // Slack link (<https://...|label> or <https://...>)
       const inner = full.slice(1, -1);
       const pipe = inner.indexOf("|");
@@ -248,7 +257,7 @@ function renderInline(
           {label}
         </a>,
       );
-    } else if (m[6]) {
+    } else if (m[7]) {
       // Standard Markdown link ([label](https://...))
       const lm = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(full);
       if (lm) {
@@ -270,7 +279,7 @@ function renderInline(
       } else {
         nodes.push(decodeHtmlEntities(full));
       }
-    } else if (m[7]) {
+    } else if (m[8]) {
       // Bare URL
       const url = full.replace(/[.,!?;:]+$/, "");
       const trailing = full.slice(url.length);
@@ -289,42 +298,42 @@ function renderInline(
         </a>,
       );
       if (trailing) nodes.push(trailing);
-    } else if (m[8]) {
+    } else if (m[9]) {
       // Markdown **bold**
       nodes.push(
         <strong key={key}>
           {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1, customEmojis)}
         </strong>,
       );
-    } else if (m[9]) {
+    } else if (m[10]) {
       // Slack *bold*
       nodes.push(
         <strong key={key}>
           {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
         </strong>,
       );
-    } else if (m[10]) {
+    } else if (m[11]) {
       // Italic _text_
       nodes.push(
         <em key={key}>
           {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
         </em>,
       );
-    } else if (m[11]) {
+    } else if (m[12]) {
       // Markdown ~~strike~~
       nodes.push(
         <del key={key}>
           {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1, customEmojis)}
         </del>,
       );
-    } else if (m[12]) {
+    } else if (m[13]) {
       // Slack ~strike~
       nodes.push(
         <del key={key}>
           {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
         </del>,
       );
-    } else if (m[13]) {
+    } else if (m[14]) {
       // Slack :emoji: (workspace custom image, custom alias, or standard Unicode)
       const resolved = resolveEmojiToken(full, customEmojis);
       if (resolved?.kind === "image") {
@@ -355,6 +364,25 @@ function renderInline(
     nodes.push(decodeHtmlEntities(text.slice(lastIndex)));
   }
   return nodes;
+}
+
+/**
+ * Renders inline Slack `mrkdwn` (mentions, channel refs, links, formatting, standard & custom
+ * emojis, and HTML entities) while preserving explicit `\n` line breaks — ideal for channel
+ * topics and header subtitles.
+ */
+export function SlackInlineText({ text, users, customEmojis, onOpenUrl }: MarkdownProps) {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  return (
+    <>
+      {lines.map((line, i) => (
+        <span key={i}>
+          {i > 0 && <br />}
+          {renderInline(line, users, onOpenUrl, `inl-${i}`, 0, customEmojis)}
+        </span>
+      ))}
+    </>
+  );
 }
 
 export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: MarkdownProps) {

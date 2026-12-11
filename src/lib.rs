@@ -673,6 +673,86 @@ impl SlackPlugin {
         self.state.save();
     }
 
+    /// Lazily resolves `<@U...>` user IDs mentioned in a conversation's topic, purpose, or
+    /// messages via `users.info` when absent from `self.state.persisted.users`.
+    /// Returns `true` if any new user profile was added.
+    fn hydrate_mentioned_users_in_texts<'a>(
+        &mut self,
+        texts: impl IntoIterator<Item = &'a str>,
+        max_lookups: usize,
+    ) -> bool {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return false;
+        }
+        let mut missing = Vec::new();
+        for text in texts {
+            for uid in slack_files::extract_slack_mention_user_ids(text) {
+                let known = self
+                    .state
+                    .persisted
+                    .users
+                    .get(&uid)
+                    .is_some_and(|u| !u.display_name.is_empty() && u.display_name != uid);
+                if !known && !missing.iter().any(|m| m == &uid) {
+                    missing.push(uid);
+                }
+            }
+        }
+        if missing.is_empty() {
+            return false;
+        }
+        let effective_host = self.workspace_host().map(str::to_owned);
+        let mut changed = false;
+        for uid in missing.into_iter().take(max_lookups) {
+            if let Ok(profile) = slack_api::fetch_user_info(effective_host.as_deref(), &uid) {
+                self.state
+                    .persisted
+                    .users
+                    .insert(profile.id.clone(), profile);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Hydrates unknown `<@U...>` mentions and `:custom:` emojis in a channel's topic/purpose
+    /// and cached messages. Returns `true` if any new users or emojis were hydrated.
+    fn hydrate_conversation_topic_and_mentions(
+        &mut self,
+        channel_id: &str,
+        messages: &[Message],
+    ) -> bool {
+        let topic = self
+            .state
+            .persisted
+            .conversations
+            .get(channel_id)
+            .and_then(|c| c.topic.clone().or_else(|| c.purpose.clone()));
+
+        let mut text_refs: Vec<&str> = Vec::new();
+        if let Some(ref t) = topic {
+            text_refs.push(t.as_str());
+        }
+        for m in messages.iter().rev().take(30) {
+            text_refs.push(m.text.as_str());
+        }
+        let users_changed = self.hydrate_mentioned_users_in_texts(text_refs, 12);
+
+        let mut emoji_names = self.state.collect_emoji_names_for_messages(messages);
+        if let Some(ref t) = topic {
+            for sc in slack_files::extract_custom_emoji_names(t) {
+                if !emoji_names.iter().any(|e| e == &sc) {
+                    emoji_names.push(sc);
+                }
+            }
+        }
+        let emojis_changed = self.hydrate_custom_emojis(emoji_names, 24);
+        if users_changed {
+            self.state.save();
+        }
+        users_changed || emojis_changed
+    }
+
     /// Lazily resolves workspace custom emojis (`emoji.list` + downloading PNG/GIF/WebP icons as
     /// `data:image/...` URLs and caching them in `files_cache.json`, plus preserving `alias:` entries
     /// pointing to standard Slack emojis). Returns `true` if any new emoji was hydrated.
@@ -983,9 +1063,8 @@ impl SlackPlugin {
         self.enrich_history_link_previews(&mut msgs, 4);
         self.hydrate_message_thumbnails(&msgs, 12, false);
         self.harvest_files_from_messages(&msgs);
-        let emoji_names = self.state.collect_emoji_names_for_messages(&msgs);
-        let emojis_changed = self.hydrate_custom_emojis(emoji_names, 24);
-        let changed = self.state.merge_messages(key, msgs) || emojis_changed;
+        let metadata_changed = self.hydrate_conversation_topic_and_mentions(&key.channel_id, &msgs);
+        let changed = self.state.merge_messages(key, msgs) || metadata_changed;
         self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
@@ -2755,14 +2834,17 @@ impl SlackPlugin {
                         updated = true;
                     }
 
-                    // Hydrate any uncached custom workspace emojis (`:ty:`, `:mai:`, etc.) appearing
-                    // in cached messages, reactions, or statuses — even when delta sync returned 0 new msgs.
-                    if let Some(cached_msgs) = self.state.persisted.messages.get(&key_str).cloned()
-                    {
-                        let emoji_names = self.state.collect_emoji_names_for_messages(&cached_msgs);
-                        if self.hydrate_custom_emojis(emoji_names, 24) {
-                            updated = true;
-                        }
+                    // Hydrate any uncached `<@U...>` topic/message mentions and custom workspace
+                    // emojis (`:ty:`, `:mai:`, etc.) — even when delta sync returned 0 new msgs.
+                    let cached_msgs = self
+                        .state
+                        .persisted
+                        .messages
+                        .get(&key_str)
+                        .cloned()
+                        .unwrap_or_default();
+                    if self.hydrate_conversation_topic_and_mentions(&key.channel_id, &cached_msgs) {
+                        updated = true;
                     }
 
                     // Upgrade missing provider link previews at most once per conversation per session,

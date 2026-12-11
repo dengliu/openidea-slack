@@ -4560,3 +4560,114 @@ fn scenario_28_thread_jump_to_parent_channel_and_scroll_to_message() {
         .unwrap();
     assert_eq!(plugin.state.tab_snapshot(&ch_key).scroll_to_ts, None);
 }
+
+#[test]
+fn scenario_29_channel_topic_resolves_mentions_and_custom_emojis() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-topic-token");
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{
+                    "id": "C_HPC",
+                    "name": "sq-pi-sc-hpc-storage",
+                    "is_channel": true,
+                    "topic": {
+                        "value": "Page via DD for critical issues (24/7) :oncall:\nPrimary: <@U_FARAZ> | Secondary: <@U_HARAM>"
+                    }
+                }]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [{
+                    "ts": "1766000010.000100",
+                    "user": "U_ME",
+                    "text": "Status check"
+                }]
+            })));
+        }
+        if req.url.contains("/users.info") && req.url.contains("user=U_ME") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/users.info") && req.url.contains("user=U_FARAZ") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_FARAZ", "name": "faraz", "profile": {"display_name": "Faraz Shaikh"}}
+            })));
+        }
+        if req.url.contains("/users.info") && req.url.contains("user=U_HARAM") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_HARAM", "name": "haram", "profile": {"display_name": "Haram Kim"}}
+            })));
+        }
+        if req.url.contains("/emoji.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "emoji": {
+                    "oncall": "https://emoji.slack-edge.com/T1/oncall/123.png"
+                }
+            })));
+        }
+        if req.url == "https://emoji.slack-edge.com/T1/oncall/123.png" {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            });
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_HPC"))
+        .unwrap();
+
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_HPC", false));
+    assert_eq!(
+        snap.users.get("U_FARAZ").map(String::as_str),
+        Some("Faraz Shaikh")
+    );
+    assert_eq!(
+        snap.users.get("U_HARAM").map(String::as_str),
+        Some("Haram Kim")
+    );
+    assert!(
+        snap.custom_emojis
+            .get("oncall")
+            .is_some_and(|v| v.starts_with("data:image/png;base64,")),
+        "{:?}",
+        snap.custom_emojis
+    );
+}

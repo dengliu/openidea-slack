@@ -833,6 +833,44 @@ pub fn format_tab_title(raw: &str) -> String {
     }
 }
 
+/// Extracts distinct Slack user IDs from `<@U...>` / `<@W...>` mention tokens
+/// (including optional `<@U...|label>` forms) in channel topics, purposes, or messages.
+pub fn extract_slack_mention_user_ids(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 3 < len {
+        if bytes[i] == b'<' && bytes[i + 1] == b'@' && matches!(bytes[i + 2], b'U' | b'W') {
+            let start = i + 2;
+            let mut j = start + 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let id_len = j - start;
+            if (2..=24).contains(&id_len) && j < len && matches!(bytes[j], b'>' | b'|') {
+                // If followed by `|label`, verify a closing `>` exists on the same token.
+                let mut end = j;
+                if bytes[j] == b'|' {
+                    while end < len && bytes[end] != b'>' && bytes[end] != b'\n' {
+                        end += 1;
+                    }
+                }
+                if end < len && bytes[end] == b'>' {
+                    let uid = &text[start..j];
+                    if !out.iter().any(|u| u == uid) {
+                        out.push(uid.to_owned());
+                    }
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
 /// Extracts distinct `:shortcode:` emoji names present in a title, message, or Canvas body.
 pub fn extract_custom_emoji_names(text: &str) -> Vec<String> {
     let mut out = Vec::new();
