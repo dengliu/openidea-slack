@@ -230,4 +230,61 @@ describe("ChatApp", () => {
     const readyCountAfter = posted.filter((m) => (m as { op?: string }).op === "ready").length;
     expect(readyCountAfter).toBe(readyCountBefore + 1);
   });
+
+  it("renders real profile photos, custom status tooltips, and thread replier mini-avatars", () => {
+    installBridge();
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          kind: "channel",
+          userProfiles: {
+            U_MAYA: {
+              id: "U_MAYA",
+              displayName: "Maya Chen",
+              title: "SRE On-Call",
+              online: true,
+              dndSnoozed: false,
+              isBot: false,
+              avatarDataUrl: "data:image/png;base64,MAYA_IMG",
+              statusEmoji: ":headphones:",
+              statusText: "On-call triage",
+            },
+            U_ALEX: {
+              id: "U_ALEX",
+              displayName: "Alex Rivera",
+              title: "Backend Lead",
+              online: false,
+              dndSnoozed: false,
+              isBot: false,
+              avatarDataUrl: "data:image/png;base64,ALEX_IMG",
+              statusEmoji: ":palm_tree:",
+              statusText: "PTO",
+            },
+          },
+          messages: [
+            {
+              ts: "1765392100.000100",
+              channelId: "C_ALERTS",
+              threadTs: null,
+              userId: "U_MAYA",
+              authorName: "Maya Chen",
+              text: "Checking the storage metrics now",
+              replyCount: 1,
+              latestReplyTs: "1765392420.000300",
+              replyUsers: ["U_ALEX"],
+              reactions: [{ name: "thumbsup", count: 1, reactedByMe: false }],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+            },
+          ],
+        })}
+      />,
+    );
+
+    expect(screen.getByAltText("Maya Chen")).toHaveAttribute("src", "data:image/png;base64,MAYA_IMG");
+    expect(screen.getByLabelText("Status: On-call triage")).toHaveTextContent("🎧");
+    expect(screen.getByAltText("Alex Rivera")).toHaveAttribute("src", "data:image/png;base64,ALEX_IMG");
+    expect(screen.getByRole("button", { name: /:thumbsup: 1/ })).toHaveTextContent("👍");
+  });
 });

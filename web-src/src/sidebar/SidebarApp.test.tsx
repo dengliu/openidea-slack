@@ -218,4 +218,120 @@ describe("SidebarApp", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Rate limited");
     expect(screen.queryByLabelText(/mentions/)).not.toBeInTheDocument();
   });
+
+  it("renders synced Slack Desktop sections, DM profile photos/statuses, and Manage Section menu actions", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          demoMode: false,
+          syncMode: "polling",
+          sectionsSource: "Slack App",
+          sections: [
+            {
+              id: "L_MY",
+              kind: "standard",
+              name: "MyChannels",
+              channelIds: ["C_ALERTS"],
+              collapsed: false,
+              filter: "all",
+              sort: "alpha",
+              source: "slackDesktop",
+            },
+            {
+              id: "L_EXT",
+              kind: "slackConnect",
+              name: "External connections",
+              channelIds: [],
+              collapsed: false,
+              filter: "all",
+              sort: "alpha",
+              source: "slackDesktop",
+            },
+            {
+              id: "L_DMS",
+              kind: "directMessages",
+              name: "Direct messages",
+              channelIds: [],
+              collapsed: false,
+              filter: "all",
+              sort: "recent",
+              source: "slackDesktop",
+            },
+          ],
+          channels: [
+            {
+              id: "C_ALERTS",
+              kind: "channel",
+              name: "#storage-internal",
+              topic: "Storage",
+              online: false,
+              unreadCount: 12,
+              mentionCount: 0,
+              isRepoChannel: false,
+              isPinned: false,
+              isMuted: false,
+            },
+            {
+              id: "C_EXT",
+              kind: "channel",
+              name: "#shared-dd-microsoftai",
+              online: false,
+              isExtShared: true,
+              unreadCount: 0,
+              mentionCount: 0,
+              isRepoChannel: false,
+              isPinned: false,
+              isMuted: false,
+            },
+          ],
+          dms: [
+            {
+              id: "D_ALEX",
+              kind: "dm",
+              name: "@Alex Rivera",
+              online: true,
+              peerAvatarDataUrl: "data:image/png;base64,iVBORw0KGgo=",
+              peerStatusEmoji: ":speech_balloon:",
+              peerStatusText: "In a design review",
+              unreadCount: 0,
+              mentionCount: 0,
+              isRepoChannel: false,
+              isPinned: false,
+              isMuted: false,
+            },
+          ],
+        })}
+      />,
+    );
+
+    // Synced sections + 9+ unread badge on MyChannels + External connections channel.
+    expect(screen.getByText("MyChannels")).toBeInTheDocument();
+    expect(screen.getByText("9+")).toBeInTheDocument();
+    expect(screen.getByText("External connections")).toBeInTheDocument();
+    expect(screen.getByText("#shared-dd-microsoftai")).toBeInTheDocument();
+
+    // DM profile photo + presence badge + custom status emoji with tooltip.
+    const avatarImg = screen.getByAltText("Alex Rivera");
+    expect(avatarImg).toHaveAttribute("src", "data:image/png;base64,iVBORw0KGgo=");
+    expect(screen.getByLabelText("Status: In a design review")).toHaveTextContent("💬");
+
+    // Open Manage section menu and trigger Filter, Sort, Create section, and Sync.
+    await user.click(screen.getByRole("button", { name: "Manage section MyChannels" }));
+    await user.click(screen.getByRole("menuitemradio", { name: "Unreads only" }));
+    expect(posted).toContainEqual({ op: "setSectionFilter", sectionId: "L_MY", filter: "unreadsOnly" });
+
+    await user.click(screen.getByRole("button", { name: "Manage section MyChannels" }));
+    await user.click(screen.getByRole("menuitem", { name: "Mark all as read" }));
+    expect(posted).toContainEqual({ op: "markSectionRead", sectionId: "L_MY" });
+
+    await user.click(screen.getByRole("button", { name: "Manage section MyChannels" }));
+    await user.type(screen.getByLabelText("New section name"), "Incidents{Enter}");
+    expect(posted).toContainEqual({ op: "createSection", name: "Incidents" });
+
+    // Header button syncs sections from Slack App.
+    await user.click(screen.getByRole("button", { name: "Sync sections from Slack App" }));
+    expect(posted).toContainEqual({ op: "syncSections" });
+  });
 });

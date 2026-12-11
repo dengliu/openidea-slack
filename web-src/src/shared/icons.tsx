@@ -180,3 +180,73 @@ export function BoltIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function MoreIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="3.5" cy="8" r="1.2" fill="currentColor" />
+      <circle cx="8" cy="8" r="1.2" fill="currentColor" />
+      <circle cx="12.5" cy="8" r="1.2" fill="currentColor" />
+    </Svg>
+  );
+}
+
+export function StarIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4-2.9-2.8 4-.6L8 2.2Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function FolderIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function UsersGroupIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="6" cy="5.5" r="2.2" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M2.2 12.8c.5-1.9 1.9-2.8 3.8-2.8s3.3.9 3.8 2.8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+      <circle cx="11.2" cy="6" r="1.7" stroke="currentColor" strokeWidth="1.2" />
+      <path d="M10.5 10.2c1.4.2 2.5 1 2.9 2.4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function GlobeIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.5" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M2.8 8h10.4M8 2.5c1.7 1.6 1.7 9.4 0 11M8 2.5c-1.7 1.6-1.7 9.4 0 11" stroke="currentColor" strokeWidth="1.15" />
+    </Svg>
+  );
+}
+
+export function CheckIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3 8.3l3.2 3.2L13 4.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function PlusIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 3v10M3 8h10" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function TrashIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 4.5h9M6 4.5V3h4v1.5M4.8 4.5l.6 8.3a1 1 0 0 0 1 .9h3.2a1 1 0 0 0 1-.9l.6-8.3" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}

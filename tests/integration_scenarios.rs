@@ -6,12 +6,17 @@ use openidea_plugin::search::{SearchProvider, SearchTarget};
 use openidea_plugin::views::{TabBadge, TabPlacement, ViewEvent, Views};
 use openidea_plugin::{Context, Event, HttpResponse, McpProvider, Plugin};
 use openidea_plugin_dengliu_slack::SlackPlugin;
+use openidea_plugin_dengliu_slack::model::ConversationKey;
 use serde_json::Value;
 
 fn slack_host() -> MockHost {
     let host = MockHost::install().with_capabilities(&[
         "net:slack.com",
         "net:api.slack.com",
+        "net:*.slack-edge.com",
+        "net:secure.gravatar.com",
+        "fs.read:/mock/slack/IndexedDB",
+        "fs.read:~/Library/Application Support/Slack/IndexedDB",
         "net:wss-primary.slack.com",
         "net:wss-backup.slack.com",
         "secrets",
@@ -284,6 +289,12 @@ fn scenario_3_live_slack_web_api_sync_uses_secret_placeholders_and_posts_message
         }
         if req.url.contains("/conversations.mark") {
             return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "presence": "active"})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
         }
         panic!("unexpected URL: {}", req.url);
     });
@@ -1007,6 +1018,12 @@ fn scenario_12_enterprise_grid_xoxc_cookie_session_and_lazy_user_info() {
             if req.url.contains("/conversations.mark") {
                 return Ok(json_ok(serde_json::json!({"ok": true})));
             }
+            if req.url.contains("/users.getPresence") {
+                return Ok(json_ok(serde_json::json!({"ok": true, "presence": "active"})));
+            }
+            if req.url.contains("/users.channelSections.list") {
+                return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+            }
             panic!("unexpected Enterprise Grid call: {}", req.url);
         }
     });
@@ -1138,6 +1155,12 @@ fn scenario_13_enterprise_grid_org_token_uses_auth_teams_list_and_handles_team_a
                 "user": {"id": "U_MATE", "name": "alex", "profile": {"display_name": "Alex"}}
             })));
         }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "presence": "away"})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
         panic!("unexpected URL: {}", req.url);
     });
 
@@ -1166,3 +1189,371 @@ fn scenario_13_enterprise_grid_org_token_uses_auth_teams_list_and_handles_team_a
         "@Alex"
     );
 }
+
+#[test]
+fn scenario_14_avatar_fetching_presence_custom_status_and_disk_cache() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-avatar-token");
+
+    // 1x1 valid PNG bytes for avatar CDN mock.
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ];
+    let png_clone = png_bytes.clone();
+
+    host.on_fetch(move |req| {
+        if req.url == "https://avatars.slack-edge.com/2026-01-01/priya_72.png" {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: png_clone.clone(),
+            });
+        }
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    {"id": "C_EXT", "name": "shared-partner", "is_channel": true, "is_ext_shared": true},
+                    {"id": "D_PRIYA", "is_im": true, "user": "U_PRIYA", "unread_count_display": 1}
+                ]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": "U_PRIYA",
+                    "name": "priya",
+                    "profile": {
+                        "display_name": "Priya Nair",
+                        "title": "Staff ML Engineer",
+                        "image_72": "https://avatars.slack-edge.com/2026-01-01/priya_72.png",
+                        "status_emoji": ":speech_balloon:",
+                        "status_text": "In a design review"
+                    }
+                }
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "presence": "active",
+                "online": true
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {
+                        "ts": "1765500000.000100",
+                        "user": "U_PRIYA",
+                        "text": "Let's check the metrics!",
+                        "reply_count": 1,
+                        "reply_users": ["U_PRIYA"]
+                    }
+                ]
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Sidebar snapshot carries hydrated data: avatar URL, online presence, custom status, and is_ext_shared.
+    let sidebar = plugin.state.sidebar_snapshot();
+    assert!(sidebar.channels.iter().any(|c| c.id == "C_EXT" && c.is_ext_shared));
+    let dm = sidebar.dms.iter().find(|d| d.id == "D_PRIYA").unwrap();
+    assert!(dm.online);
+    assert_eq!(dm.peer_status_emoji.as_deref(), Some(":speech_balloon:"));
+    assert_eq!(dm.peer_status_text.as_deref(), Some("In a design review"));
+    let data_url = dm.peer_avatar_data_url.as_deref().expect("avatar data URL");
+    assert!(data_url.starts_with("data:image/png;base64,"));
+
+    // Open DM tab -> TabSnapshot carries peer_profile + user_profiles + reply_users.
+    plugin
+        .run_command("open-conversation", &inv, Some("dm:D_PRIYA"))
+        .unwrap();
+    let tab = plugin
+        .state
+        .tab_snapshot(&ConversationKey::dm("D_PRIYA", false));
+    assert_eq!(
+        tab.peer_profile.as_ref().and_then(|p| p.status_emoji.as_deref()),
+        Some(":speech_balloon:")
+    );
+    assert!(
+        tab.user_profiles
+            .get("U_PRIYA")
+            .and_then(|u| u.avatar_data_url.as_deref())
+            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+    );
+    assert_eq!(tab.messages[0].reply_users, vec!["U_PRIYA"]);
+
+    // Fresh plugin instance reloads avatar cache from plugin_dir/avatars.json without re-fetching CDN!
+    let avatar_fetches_before = host
+        .requests()
+        .iter()
+        .filter(|r| r.url.contains("avatars.slack-edge.com"))
+        .count();
+    let mut restored = SlackPlugin::default();
+    restored.state.ensure_loaded();
+    assert!(restored.state.avatar_cache.contains_key("U_PRIYA"));
+    let avatar_fetches_after = host
+        .requests()
+        .iter()
+        .filter(|r| r.url.contains("avatars.slack-edge.com"))
+        .count();
+    assert_eq!(avatar_fetches_before, avatar_fetches_after);
+}
+
+#[test]
+fn scenario_15_slack_desktop_section_sync_and_section_management() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-sec-token");
+
+    // Build an uncompressed V8 Structured Clone payload (> 4 KiB) matching Slack Desktop IndexedDB.
+    let mut v8 = String::new();
+    let push_v8_str = |buf: &mut String, s: &str| {
+        buf.push('"');
+        buf.push(char::from(s.len() as u8));
+        buf.push_str(s);
+    };
+    v8.push_str(&" ".repeat(4096));
+    push_v8_str(&mut v8, "channel_sections");
+    v8.push('o');
+    push_v8_str(&mut v8, "L_MY");
+    v8.push('o');
+    push_v8_str(&mut v8, "c");
+    push_v8_str(&mut v8, "0");
+    v8.push_str("{\x01");
+    push_v8_str(&mut v8, "L_UG");
+    v8.push('o');
+    push_v8_str(&mut v8, "c");
+    push_v8_str(&mut v8, "1");
+    v8.push_str("{\x01{\x02");
+
+    push_v8_str(&mut v8, "orderedChannelSectionList");
+    v8.push_str("A\x05");
+    for (id, kind, name) in [
+        ("L_STARS", "stars", ""),
+        ("L_MY", "standard", "MyChannels"),
+        ("L_EXT", "slack_connect", "Slack Connect"),
+        ("L_UG", "user_group", "MAI General"),
+        ("L_CH", "channels", "Channels"),
+    ] {
+        v8.push('o');
+        push_v8_str(&mut v8, "id");
+        push_v8_str(&mut v8, id);
+        push_v8_str(&mut v8, "type");
+        push_v8_str(&mut v8, kind);
+        push_v8_str(&mut v8, "name");
+        push_v8_str(&mut v8, name);
+        push_v8_str(&mut v8, "emoji");
+        push_v8_str(&mut v8, "");
+        v8.push_str("{\x04");
+    }
+    v8.push_str("$\x00\x05");
+
+    push_v8_str(&mut v8, "channelIdsByChannelSectionId");
+    v8.push('o');
+    push_v8_str(&mut v8, "L_MY");
+    v8.push_str("A\x01");
+    push_v8_str(&mut v8, "C_STOR");
+    v8.push_str("$\x00\x01");
+    push_v8_str(&mut v8, "L_UG");
+    v8.push_str("A\x01");
+    push_v8_str(&mut v8, "C_GEN");
+    v8.push_str("$\x00\x01");
+    v8.push_str("{\x02");
+
+    host.add_external_file(
+        "/mock/slack/IndexedDB/https_app.slack.com_0.indexeddb.blob/2/1c/1c42",
+        &v8,
+    );
+
+    host.on_fetch(|req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    {"id": "C_STOR", "name": "storage-internal", "is_channel": true, "unread_count_display": 4},
+                    {"id": "C_GEN", "name": "mai-general", "is_channel": true, "unread_count_display": 2},
+                    {"id": "C_EXT", "name": "shared-dd-microsoftai", "is_channel": true, "is_ext_shared": true}
+                ]
+            })));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Exercise host::fs recursive directory walk + V8 IndexedDB section parser + apply_synced_sections.
+    let desktop_cfg = openidea_plugin_dengliu_slack::slack_sections::discover_slack_desktop_sections_in(
+        &["/mock/slack/IndexedDB/https_app.slack.com_0.indexeddb.blob"],
+    )
+    .unwrap()
+    .expect("should discover Slack Desktop IndexedDB blob");
+    plugin.state.apply_synced_sections(desktop_cfg);
+    plugin.state.save();
+
+    // Synced exact sections, memberships, and collapsed flags from Slack Desktop!
+    let snap = plugin.state.sidebar_snapshot();
+    assert_eq!(snap.sections_source.as_deref(), Some("Slack App"));
+    assert_eq!(snap.sections.len(), 5);
+    let my_sec = snap.sections.iter().find(|s| s.id == "L_MY").unwrap();
+    assert_eq!(my_sec.name, "MyChannels");
+    assert!(!my_sec.collapsed);
+    assert_eq!(my_sec.channel_ids, vec!["C_STOR"]);
+    let ug_sec = snap.sections.iter().find(|s| s.id == "L_UG").unwrap();
+    assert!(ug_sec.collapsed);
+
+    // Exercise sidebar section management commands: filter, sort, mark read, create, move, rename, delete.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({"op": "setSectionFilter", "sectionId": "L_MY", "filter": "unreadsOnly"}).to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({"op": "setSectionSort", "sectionId": "L_MY", "sort": "recent"}).to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({"op": "markSectionRead", "sectionId": "L_MY"}).to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .conversations
+            .get("C_STOR")
+            .unwrap()
+            .unread_count,
+        0
+    );
+
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(serde_json::json!({"op": "createSection", "name": "On-Call"}).to_string()),
+            &inv,
+        )
+        .unwrap();
+    let created_id = plugin
+        .state
+        .persisted
+        .sections
+        .iter()
+        .find(|s| s.name == "On-Call")
+        .unwrap()
+        .id
+        .clone();
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({"op": "moveToSection", "channelId": "C_STOR", "sectionId": created_id}).to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert!(
+        plugin
+            .state
+            .persisted
+            .sections
+            .iter()
+            .find(|s| s.id == created_id)
+            .unwrap()
+            .channel_ids
+            .contains(&"C_STOR".to_owned())
+    );
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({"op": "renameSection", "sectionId": created_id, "name": "Incidents"}).to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .sections
+            .iter()
+            .find(|s| s.id == created_id)
+            .unwrap()
+            .name,
+        "Incidents"
+    );
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({"op": "deleteSection", "sectionId": created_id}).to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert!(
+        !plugin
+            .state
+            .persisted
+            .sections
+            .iter()
+            .any(|s| s.id == created_id)
+    );
+}
+

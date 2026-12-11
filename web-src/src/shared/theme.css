@@ -248,34 +248,264 @@ textarea:focus-visible {
 }
 
 .section {
-  margin-bottom: 8px;
+  margin-bottom: 6px;
+}
+
+.section-header-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .section-header {
   display: flex;
   align-items: center;
-  gap: 4px;
-  width: 100%;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
   padding: 4px 6px;
   border: none;
   background: transparent;
   color: var(--fg-muted);
-  font-size: 11px;
+  font-size: 11.5px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.01em;
   cursor: pointer;
   border-radius: var(--radius-sm);
+  text-align: left;
 }
 
 .section-header:hover {
   background: var(--bg-hover);
-  color: var(--fg);
+  color: var(--fg-strong);
+}
+
+.section-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.section-filter-pill {
+  font-size: 10px;
+  padding: 0 5px;
+}
+
+.section-unread-pill {
+  margin-left: auto;
+  font-size: 10.5px;
+  padding: 0 6px;
 }
 
 .section-count {
   margin-left: auto;
+  font-size: 11px;
   font-weight: 500;
+  opacity: 0.8;
+}
+
+.section-menu-trigger {
+  opacity: 0;
+  width: 22px;
+  height: 22px;
+}
+
+.section-header-row:hover .section-menu-trigger,
+.section-header-row:focus-within .section-menu-trigger,
+.section-menu-trigger.active {
+  opacity: 1;
+}
+
+.section-menu,
+.move-menu {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 2px;
+  z-index: 40;
+  min-width: 196px;
+  padding: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.menu-heading {
+  padding: 4px 8px 2px;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--fg-muted);
+}
+
+.menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.menu-item:hover {
+  background: var(--bg-hover);
+  color: var(--fg-strong);
+}
+
+.menu-item.danger {
+  color: var(--danger);
+  justify-content: flex-start;
+}
+
+.menu-sep {
+  height: 1px;
+  background: var(--border);
+  margin: 4px 2px;
+}
+
+.menu-create-form,
+.section-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 4px;
+  flex: 1;
+}
+
+.section-inline-input {
+  flex: 1;
+  min-width: 0;
+  padding: 3px 6px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--fg-strong);
+  font-size: 12px;
+}
+
+/* ---------------- Slack-style Avatars, Presence Cut-out & Status Emoji ---------------- */
+
+.avatar-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  user-select: none;
+}
+
+.avatar-xs {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+}
+
+.avatar-sm {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+}
+
+.avatar-md {
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+}
+
+.avatar-img,
+.avatar-fallback {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  object-fit: cover;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+}
+
+.avatar-xs .avatar-fallback {
+  font-size: 9px;
+}
+
+.avatar-sm .avatar-fallback {
+  font-size: 9.5px;
+}
+
+.avatar-md .avatar-fallback {
+  font-size: 12px;
+}
+
+.avatar-presence {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  border-radius: 999px;
+  box-shadow: 0 0 0 2px var(--bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.avatar-sm .avatar-presence {
+  width: 8px;
+  height: 8px;
+  font-size: 7px;
+  line-height: 1;
+}
+
+.avatar-md .avatar-presence {
+  width: 10px;
+  height: 10px;
+  font-size: 8px;
+  line-height: 1;
+}
+
+.avatar-presence.online {
+  background: #2bac76;
+}
+
+.avatar-presence.away {
+  background: var(--bg);
+  border: 1.5px solid var(--fg-muted);
+}
+
+.avatar-presence.snoozed {
+  background: #2bac76;
+  color: #ffffff;
+  font-weight: 800;
+}
+
+.status-emoji {
+  display: inline-flex;
+  align-items: center;
+  font-size: 13px;
+  line-height: 1;
+  flex-shrink: 0;
+  cursor: default;
+}
+
+.msg-avatar-slot {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.reply-avatars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
 }
 
 .conv-row {

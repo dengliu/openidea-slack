@@ -30,6 +30,10 @@ required = [
 ]
 optional = [
     "net:setting:workspaceHost",
+    "net:*.slack-edge.com",
+    "net:secure.gravatar.com",
+    "fs.read:~/Library/Application Support/Slack/IndexedDB",
+    "fs.read:~/.config/Slack/IndexedDB",
     "net:wss-primary.slack.com",
     "net:wss-backup.slack.com",
     "project.read",
@@ -137,6 +141,11 @@ category = "Slack"
 [[contributes.commands]]
 id = "sync-now"
 title = "Slack: Sync Now"
+category = "Slack"
+
+[[contributes.commands]]
+id = "sync-sections"
+title = "Slack: Sync Sidebar Sections from Slack App"
 category = "Slack"
 
 [[contributes.commands]]

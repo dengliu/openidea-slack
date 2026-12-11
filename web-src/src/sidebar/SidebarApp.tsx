@@ -1,28 +1,42 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Avatar } from "../shared/Avatar";
+import { resolveSlackEmoji } from "../shared/emoji";
 import {
   BellIcon,
   BellOffIcon,
   BoltIcon,
+  CheckIcon,
   ChevronIcon,
+  FolderIcon,
+  GlobeIcon,
   HashIcon,
   LockIcon,
+  MoreIcon,
   PinIcon,
+  PlusIcon,
   RefreshIcon,
   SearchIcon,
   SettingsIcon,
   SplitRightIcon,
+  StarIcon,
   ThreadIcon,
+  TrashIcon,
   UserIcon,
+  UsersGroupIcon,
 } from "../shared/icons";
 import {
   conversationKeyOf,
   threadKeyOf,
   type Conversation,
+  type SectionFilter,
+  type SectionSort,
+  type SidebarSection,
   type SidebarSnapshot,
   type ThreadSummary,
 } from "../shared/types";
 
 interface RowItem {
+  id: string;
   key: string;
   title: string;
   subtitle?: string;
@@ -32,9 +46,29 @@ interface RowItem {
   isPinned: boolean;
   isMuted: boolean;
   isRepoChannel?: boolean;
+  isExtShared?: boolean;
   online?: boolean;
+  dndSnoozed?: boolean;
+  avatarDataUrl?: string | null;
+  statusEmoji?: string | null;
+  statusText?: string | null;
+  latestTs?: string | null;
   isOpen: boolean;
   replyCount?: number;
+}
+
+interface RenderedSection {
+  id: string;
+  label: string;
+  sectionKind: SidebarSection["kind"] | "pinned" | "mentions";
+  collapsed: boolean;
+  filter: SectionFilter;
+  sort: SectionSort;
+  manageable: boolean;
+  canDelete: boolean;
+  canRename: boolean;
+  rows: RowItem[];
+  unreadTotal: number;
 }
 
 function send(op: Record<string, unknown>) {
@@ -44,6 +78,7 @@ function send(op: Record<string, unknown>) {
 function convToRow(c: Conversation, openSet: ReadonlySet<string>): RowItem {
   const key = conversationKeyOf(c);
   return {
+    id: c.id,
     key,
     title: c.name,
     subtitle: c.latestPreview ?? c.topic ?? undefined,
@@ -53,7 +88,13 @@ function convToRow(c: Conversation, openSet: ReadonlySet<string>): RowItem {
     isPinned: c.isPinned,
     isMuted: c.isMuted,
     isRepoChannel: c.isRepoChannel,
+    isExtShared: c.isExtShared,
     online: c.kind === "dm" ? c.online : undefined,
+    dndSnoozed: c.peerDnd,
+    avatarDataUrl: c.peerAvatarDataUrl,
+    statusEmoji: c.peerStatusEmoji,
+    statusText: c.peerStatusText,
+    latestTs: c.latestTs,
     isOpen: openSet.has(key),
   };
 }
@@ -61,6 +102,7 @@ function convToRow(c: Conversation, openSet: ReadonlySet<string>): RowItem {
 function threadToRow(th: ThreadSummary, openSet: ReadonlySet<string>): RowItem {
   const key = threadKeyOf(th);
   return {
+    id: `${th.channelId}:${th.threadTs}`,
     key,
     title: `${th.channelName}: ${th.rootPreview || "Thread"}`,
     subtitle: `${th.rootAuthor} · ${th.replyCount} ${th.replyCount === 1 ? "reply" : "replies"}`,
@@ -69,9 +111,37 @@ function threadToRow(th: ThreadSummary, openSet: ReadonlySet<string>): RowItem {
     mentions: th.mentionCount,
     isPinned: th.isPinned,
     isMuted: th.isMuted,
+    latestTs: th.latestReplyTs,
     isOpen: openSet.has(key),
     replyCount: th.replyCount,
   };
+}
+
+function applyFilterAndSort(rows: RowItem[], filter: SectionFilter, sort: SectionSort): RowItem[] {
+  let out = rows;
+  if (filter === "unreadsOnly") {
+    out = out.filter((r) => !r.isMuted && (r.unread > 0 || r.mentions > 0));
+  } else if (filter === "activeOnly") {
+    out = out.filter((r) => !r.isMuted && (r.unread > 0 || r.mentions > 0 || r.online || r.isOpen));
+  }
+  const sorted = [...out];
+  sorted.sort((a, b) => {
+    if (sort === "recent") {
+      return (b.latestTs ?? "").localeCompare(a.latestTs ?? "") || a.title.localeCompare(b.title);
+    }
+    if (sort === "priority") {
+      return (
+        b.mentions - a.mentions ||
+        b.unread - a.unread ||
+        Number(!!b.online) - Number(!!a.online) ||
+        a.title.localeCompare(b.title)
+      );
+    }
+    return a.title.replace(/^[#@]/, "").localeCompare(b.title.replace(/^[#@]/, ""), undefined, {
+      sensitivity: "base",
+    });
+  });
+  return sorted;
 }
 
 export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: SidebarSnapshot | null }) {
@@ -79,7 +149,12 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   const [workspaceInput, setWorkspaceInput] = useState(initialSnapshot?.workspaceHost ?? "");
   const [query, setQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
+  const [openMenuSectionId, setOpenMenuSectionId] = useState<string | null>(null);
+  const [newSectionName, setNewSectionName] = useState("");
+  const [renamingSectionId, setRenamingSectionId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [moveRowChannelId, setMoveRowChannelId] = useState<string | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -99,36 +174,238 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     send({ op: "ready" });
   }, []);
 
+  // Close floating section / move menus when clicking outside.
+  useEffect(() => {
+    if (!openMenuSectionId && !moveRowChannelId) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target?.closest(".section-menu, .section-menu-trigger, .move-menu, .move-menu-trigger")) {
+        return;
+      }
+      setOpenMenuSectionId(null);
+      setMoveRowChannelId(null);
+    };
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
+  }, [openMenuSectionId, moveRowChannelId]);
+
   const openSet = useMemo(() => new Set(snapshot?.openTabKeys ?? []), [snapshot?.openTabKeys]);
 
-  const sections = useMemo(() => {
+  const customSections = useMemo(
+    () => (snapshot?.sections ?? []).filter((s) => s.kind === "standard" || s.kind === "stars"),
+    [snapshot?.sections],
+  );
+
+  const sections = useMemo<RenderedSection[]>(() => {
     if (!snapshot) return [];
     const q = query.trim().toLowerCase();
     const matches = (row: RowItem) =>
-      !q || row.title.toLowerCase().includes(q) || (row.subtitle?.toLowerCase().includes(q) ?? false);
+      !q ||
+      row.title.toLowerCase().includes(q) ||
+      (row.subtitle?.toLowerCase().includes(q) ?? false) ||
+      (row.statusText?.toLowerCase().includes(q) ?? false);
 
-    const channels = snapshot.channels.map((c) => convToRow(c, openSet)).filter(matches);
-    const threads = snapshot.threads.map((t) => threadToRow(t, openSet)).filter(matches);
-    const dms = snapshot.dms.map((d) => convToRow(d, openSet)).filter(matches);
+    const channels = snapshot.channels.map((c) => convToRow(c, openSet));
+    const threads = snapshot.threads.map((t) => threadToRow(t, openSet));
+    const dms = snapshot.dms.map((d) => convToRow(d, openSet));
 
-    const all = [...channels, ...threads, ...dms];
-    const pinned = all.filter((r) => r.isPinned);
-    const mentions = all.filter((r) => !r.isMuted && (r.mentions > 0 || (r.kind === "dm" && r.unread > 0)));
+    const convById = new Map<string, RowItem>();
+    for (const row of [...channels, ...dms]) {
+      convById.set(row.id, row);
+    }
 
-    const result: { id: string; label: string; rows: RowItem[] }[] = [];
-    if (pinned.length > 0) result.push({ id: "pinned", label: "Pinned", rows: pinned });
-    if (mentions.length > 0) result.push({ id: "mentions", label: "Mentions & Unread", rows: mentions });
-    result.push({ id: "channels", label: "Channels", rows: channels });
-    result.push({ id: "threads", label: "Active Threads", rows: threads });
-    result.push({ id: "dms", label: "Direct Messages", rows: dms });
-    return result;
-  }, [snapshot, openSet, query]);
+    const syncedSections = snapshot.sections ?? [];
+    if (syncedSections.length === 0) {
+      // Classic fallback layout when no Slack sections are configured yet.
+      const filtCh = channels.filter(matches);
+      const filtTh = threads.filter(matches);
+      const filtDm = dms.filter(matches);
+      const all = [...filtCh, ...filtTh, ...filtDm];
+      const pinned = all.filter((r) => r.isPinned);
+      const mentions = all.filter((r) => !r.isMuted && (r.mentions > 0 || (r.kind === "dm" && r.unread > 0)));
+      const out: RenderedSection[] = [];
+      if (pinned.length > 0) {
+        out.push({
+          id: "pinned",
+          label: "Pinned",
+          sectionKind: "pinned",
+          collapsed: !!localCollapsed["pinned"],
+          filter: "all",
+          sort: "alpha",
+          manageable: false,
+          canDelete: false,
+          canRename: false,
+          rows: pinned,
+          unreadTotal: pinned.reduce((acc, r) => acc + (r.isMuted ? 0 : r.unread), 0),
+        });
+      }
+      if (mentions.length > 0) {
+        out.push({
+          id: "mentions",
+          label: "Mentions & Unread",
+          sectionKind: "mentions",
+          collapsed: !!localCollapsed["mentions"],
+          filter: "all",
+          sort: "priority",
+          manageable: false,
+          canDelete: false,
+          canRename: false,
+          rows: mentions,
+          unreadTotal: mentions.reduce((acc, r) => acc + (r.isMuted ? 0 : r.unread), 0),
+        });
+      }
+      out.push({
+        id: "channels",
+        label: "Channels",
+        sectionKind: "channels",
+        collapsed: !!localCollapsed["channels"],
+        filter: "all",
+        sort: "alpha",
+        manageable: false,
+        canDelete: false,
+        canRename: false,
+        rows: filtCh,
+        unreadTotal: filtCh.reduce((acc, r) => acc + (r.isMuted ? 0 : r.unread), 0),
+      });
+      out.push({
+        id: "threads",
+        label: "Active Threads",
+        sectionKind: "threads",
+        collapsed: !!localCollapsed["threads"],
+        filter: "all",
+        sort: "recent",
+        manageable: false,
+        canDelete: false,
+        canRename: false,
+        rows: filtTh,
+        unreadTotal: filtTh.reduce((acc, r) => acc + (r.isMuted ? 0 : r.unread), 0),
+      });
+      out.push({
+        id: "dms",
+        label: "Direct Messages",
+        sectionKind: "directMessages",
+        collapsed: !!localCollapsed["dms"],
+        filter: "all",
+        sort: "priority",
+        manageable: false,
+        canDelete: false,
+        canRename: false,
+        rows: filtDm,
+        unreadTotal: filtDm.reduce((acc, r) => acc + (r.isMuted ? 0 : r.unread), 0),
+      });
+      return out;
+    }
+
+    // Slack Desktop-faithful section layout!
+    const assignedChannelIds = new Set<string>();
+    for (const s of syncedSections) {
+      if (s.kind === "standard" || s.kind === "userGroup" || s.kind === "stars") {
+        for (const cid of s.channelIds) assignedChannelIds.add(cid);
+      }
+    }
+
+    const rendered: RenderedSection[] = [];
+    for (const sec of syncedSections) {
+      let rawRows: RowItem[] = [];
+      if (sec.kind === "stars") {
+        const seen = new Set<string>();
+        for (const cid of sec.channelIds) {
+          const r = convById.get(cid);
+          if (r && !seen.has(r.key)) {
+            seen.add(r.key);
+            rawRows.push(r);
+          }
+        }
+        for (const r of [...channels, ...threads, ...dms]) {
+          if (r.isPinned && !seen.has(r.key)) {
+            seen.add(r.key);
+            rawRows.push(r);
+          }
+        }
+      } else if (sec.kind === "standard" || sec.kind === "userGroup") {
+        const seen = new Set<string>();
+        for (const cid of sec.channelIds) {
+          const r = convById.get(cid);
+          if (r && !seen.has(r.key)) {
+            seen.add(r.key);
+            rawRows.push(r);
+          }
+        }
+      } else if (sec.kind === "slackConnect") {
+        const seen = new Set<string>();
+        for (const cid of sec.channelIds) {
+          const r = convById.get(cid);
+          if (r && !seen.has(r.key)) {
+            seen.add(r.key);
+            rawRows.push(r);
+          }
+        }
+        for (const r of channels) {
+          if (r.isExtShared && !seen.has(r.key)) {
+            seen.add(r.key);
+            rawRows.push(r);
+          }
+        }
+      } else if (sec.kind === "channels") {
+        rawRows = channels.filter((c) => !c.isExtShared && !assignedChannelIds.has(c.id));
+      } else if (sec.kind === "directMessages") {
+        rawRows = dms;
+      } else if (sec.kind === "threads") {
+        rawRows = threads;
+      }
+
+      const unreadTotal = rawRows.reduce((acc, r) => acc + (r.isMuted ? 0 : r.unread), 0);
+      const filteredRows = applyFilterAndSort(rawRows.filter(matches), q ? "all" : sec.filter, sec.sort);
+
+      // Hide empty Starred / External connections sections when searching or unpopulated.
+      if (q && filteredRows.length === 0) continue;
+      if (!q && (sec.kind === "stars" || sec.kind === "slackConnect") && rawRows.length === 0) {
+        continue;
+      }
+
+      rendered.push({
+        id: sec.id,
+        label: sec.name,
+        sectionKind: sec.kind,
+        collapsed: q ? false : sec.collapsed,
+        filter: sec.filter,
+        sort: sec.sort,
+        manageable: true,
+        canDelete: sec.kind === "standard",
+        canRename: sec.kind === "standard",
+        rows: filteredRows,
+        unreadTotal,
+      });
+    }
+
+    // Always surface Active Threads if present and not already a section.
+    if (!syncedSections.some((s) => s.kind === "threads") && threads.length > 0) {
+      const filtTh = threads.filter(matches);
+      if (!q || filtTh.length > 0) {
+        rendered.push({
+          id: "threads",
+          label: "Active Threads",
+          sectionKind: "threads",
+          collapsed: q ? false : !!localCollapsed["threads"],
+          filter: "all",
+          sort: "recent",
+          manageable: false,
+          canDelete: false,
+          canRename: false,
+          rows: filtTh,
+          unreadTotal: filtTh.reduce((acc, r) => acc + (r.isMuted ? 0 : r.unread), 0),
+        });
+      }
+    }
+
+    return rendered;
+  }, [snapshot, openSet, query, localCollapsed]);
 
   const flatRows = useMemo(() => {
     const out: RowItem[] = [];
     const seen = new Set<string>();
     for (const sec of sections) {
-      if (collapsed[sec.id]) continue;
+      if (sec.collapsed) continue;
       for (const row of sec.rows) {
         if (!seen.has(row.key)) {
           seen.add(row.key);
@@ -137,7 +414,7 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
       }
     }
     return out;
-  }, [sections, collapsed]);
+  }, [sections]);
 
   const handleSearchKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -179,12 +456,43 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
           ? { label: "Sync", cls: "pill" }
           : null;
 
+  const sectionGlyph = (kind: RenderedSection["sectionKind"]) => {
+    switch (kind) {
+      case "stars":
+      case "pinned":
+        return <StarIcon size={12} />;
+      case "slackConnect":
+        return <GlobeIcon size={12} />;
+      case "userGroup":
+        return <UsersGroupIcon size={12} />;
+      case "standard":
+        return <FolderIcon size={12} />;
+      default:
+        return null;
+    }
+  };
+
   return (
     <div className="sidebar">
       <header className="sidebar-header">
         <span className="sidebar-title">{snapshot.workspace?.teamName ?? "Slack"}</span>
         {syncPill && <span className={syncPill.cls}>{syncPill.label}</span>}
         <div className="sidebar-actions">
+          {snapshot.authenticated && !snapshot.demoMode && (
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Sync sections from Slack App"
+              title={
+                snapshot.sectionsSource
+                  ? `Sections synced from ${snapshot.sectionsSource} — click to re-sync`
+                  : "Sync sidebar sections from Slack App"
+              }
+              onClick={() => send({ op: "syncSections" })}
+            >
+              <FolderIcon size={13} />
+            </button>
+          )}
           {snapshot.hasAppToken && !snapshot.demoMode && (
             <button
               type="button"
@@ -310,24 +618,233 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
 
           <div className="sidebar-list" role="tree" aria-label="Slack conversations">
             {sections.map((section) => {
-              const isCollapsed = !!collapsed[section.id];
+              const menuOpen = openMenuSectionId === section.id;
+              const isRenaming = renamingSectionId === section.id;
+              const unreadBadge =
+                !snapshot.dndEnabled && section.unreadTotal > 0
+                  ? section.unreadTotal > 9
+                    ? "9+"
+                    : String(section.unreadTotal)
+                  : null;
               return (
                 <div className="section" key={section.id}>
-                  <button
-                    type="button"
-                    className="section-header"
-                    aria-expanded={!isCollapsed}
-                    onClick={() => setCollapsed((c) => ({ ...c, [section.id]: !c[section.id] }))}
-                  >
-                    <ChevronIcon expanded={!isCollapsed} size={11} />
-                    <span>{section.label}</span>
-                    <span className="section-count">{section.rows.length}</span>
-                  </button>
-                  {!isCollapsed &&
+                  <div className="section-header-row">
+                    {isRenaming ? (
+                      <form
+                        className="section-rename-form"
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          if (renameDraft.trim()) {
+                            send({ op: "renameSection", sectionId: section.id, name: renameDraft.trim() });
+                          }
+                          setRenamingSectionId(null);
+                        }}
+                      >
+                        <input
+                          type="text"
+                          className="section-inline-input"
+                          value={renameDraft}
+                          autoFocus
+                          aria-label="Rename section"
+                          onChange={(e) => setRenameDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setRenamingSectionId(null);
+                          }}
+                          onBlur={() => setRenamingSectionId(null)}
+                        />
+                      </form>
+                    ) : (
+                      <button
+                        type="button"
+                        className="section-header"
+                        aria-expanded={!section.collapsed}
+                        onClick={() => {
+                          if (section.manageable) {
+                            send({ op: "toggleSectionCollapse", sectionId: section.id });
+                          } else {
+                            setLocalCollapsed((c) => ({ ...c, [section.id]: !c[section.id] }));
+                          }
+                        }}
+                      >
+                        <ChevronIcon expanded={!section.collapsed} size={11} />
+                        {sectionGlyph(section.sectionKind)}
+                        <span className="section-label">{section.label}</span>
+                        {section.filter !== "all" && (
+                          <span className="pill section-filter-pill">
+                            {section.filter === "unreadsOnly" ? "Unreads" : "Active"}
+                          </span>
+                        )}
+                        {unreadBadge ? (
+                          <span className="pill accent section-unread-pill">{unreadBadge}</span>
+                        ) : (
+                          <span className="section-count">{section.rows.length}</span>
+                        )}
+                      </button>
+                    )}
+
+                    {section.manageable && !isRenaming && (
+                      <button
+                        type="button"
+                        className={`icon-btn section-menu-trigger ${menuOpen ? "active" : ""}`}
+                        aria-label={`Manage section ${section.label}`}
+                        title="Manage section"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setOpenMenuSectionId((cur) => (cur === section.id ? null : section.id));
+                        }}
+                      >
+                        <MoreIcon size={13} />
+                      </button>
+                    )}
+
+                    {menuOpen && (
+                      <div className="section-menu" role="menu" aria-label={`${section.label} options`}>
+                        <button
+                          type="button"
+                          className="menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            send({ op: "markSectionRead", sectionId: section.id });
+                            setOpenMenuSectionId(null);
+                          }}
+                        >
+                          <span>Mark all as read</span>
+                        </button>
+                        <div className="menu-sep" />
+                        <div className="menu-heading">Show</div>
+                        {(
+                          [
+                            ["all", "All conversations"],
+                            ["activeOnly", "Active only"],
+                            ["unreadsOnly", "Unreads only"],
+                          ] as [SectionFilter, string][]
+                        ).map(([val, lbl]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            className="menu-item"
+                            role="menuitemradio"
+                            aria-checked={section.filter === val}
+                            onClick={() => {
+                              send({ op: "setSectionFilter", sectionId: section.id, filter: val });
+                              setOpenMenuSectionId(null);
+                            }}
+                          >
+                            <span>{lbl}</span>
+                            {section.filter === val && <CheckIcon size={12} />}
+                          </button>
+                        ))}
+                        <div className="menu-sep" />
+                        <div className="menu-heading">Sort</div>
+                        {(
+                          [
+                            ["alpha", "Alphabetically"],
+                            ["recent", "Recent activity"],
+                            ["priority", "Priority"],
+                          ] as [SectionSort, string][]
+                        ).map(([val, lbl]) => (
+                          <button
+                            key={val}
+                            type="button"
+                            className="menu-item"
+                            role="menuitemradio"
+                            aria-checked={section.sort === val}
+                            onClick={() => {
+                              send({ op: "setSectionSort", sectionId: section.id, sort: val });
+                              setOpenMenuSectionId(null);
+                            }}
+                          >
+                            <span>{lbl}</span>
+                            {section.sort === val && <CheckIcon size={12} />}
+                          </button>
+                        ))}
+                        <div className="menu-sep" />
+                        <button
+                          type="button"
+                          className="menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            send({ op: "muteSection", sectionId: section.id, mute: true });
+                            setOpenMenuSectionId(null);
+                          }}
+                        >
+                          <span>Mute section</span>
+                        </button>
+                        {section.canRename && (
+                          <button
+                            type="button"
+                            className="menu-item"
+                            role="menuitem"
+                            onClick={() => {
+                              setRenameDraft(section.label);
+                              setRenamingSectionId(section.id);
+                              setOpenMenuSectionId(null);
+                            }}
+                          >
+                            <span>Rename section</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="menu-item"
+                          role="menuitem"
+                          onClick={() => {
+                            send({ op: "syncSections" });
+                            setOpenMenuSectionId(null);
+                          }}
+                        >
+                          <span>Sync sections from Slack App</span>
+                        </button>
+                        {section.canDelete && (
+                          <button
+                            type="button"
+                            className="menu-item danger"
+                            role="menuitem"
+                            onClick={() => {
+                              send({ op: "deleteSection", sectionId: section.id });
+                              setOpenMenuSectionId(null);
+                            }}
+                          >
+                            <TrashIcon size={12} />
+                            <span>Delete section</span>
+                          </button>
+                        )}
+                        <div className="menu-sep" />
+                        <form
+                          className="menu-create-form"
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            if (newSectionName.trim()) {
+                              send({ op: "createSection", name: newSectionName.trim() });
+                              setNewSectionName("");
+                              setOpenMenuSectionId(null);
+                            }
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="section-inline-input"
+                            placeholder="New section name…"
+                            aria-label="New section name"
+                            value={newSectionName}
+                            onChange={(e) => setNewSectionName(e.target.value)}
+                          />
+                          <button type="submit" className="icon-btn" aria-label="Create section" title="Create section">
+                            <PlusIcon size={12} />
+                          </button>
+                        </form>
+                      </div>
+                    )}
+                  </div>
+
+                  {!section.collapsed &&
                     section.rows.map((row) => {
                       const active = (selectedKey ?? snapshot.activeTabKey) === row.key;
                       const hasMention = !row.isMuted && (row.mentions > 0 || (row.kind === "dm" && row.unread > 0));
                       const hasUnread = !row.isMuted && row.unread > 0;
+                      const statusGlyph = resolveSlackEmoji(row.statusEmoji);
+                      const statusTooltip = [statusGlyph, row.statusText].filter(Boolean).join(" ");
+                      const isMoveOpen = moveRowChannelId === `${section.id}:${row.id}`;
                       return (
                         <div
                           key={`${section.id}:${row.key}`}
@@ -346,16 +863,23 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                           }}
                         >
                           <span className="conv-icon">
-                            {row.kind === "privateChannel" ? (
+                            {row.kind === "dm" ? (
+                              <Avatar
+                                name={row.title}
+                                src={row.avatarDataUrl}
+                                size="sm"
+                                online={!!row.online}
+                                dndSnoozed={!!row.dndSnoozed}
+                                showPresence
+                              />
+                            ) : row.kind === "privateChannel" ? (
                               <LockIcon />
                             ) : row.kind === "thread" ? (
                               <ThreadIcon />
-                            ) : row.kind === "dm" || row.kind === "groupDm" ? (
-                              row.online !== undefined ? (
-                                <span className={`dot ${row.online ? "online" : "offline"}`} />
-                              ) : (
-                                <UserIcon />
-                              )
+                            ) : row.kind === "groupDm" ? (
+                              <UsersGroupIcon />
+                            ) : row.isExtShared ? (
+                              <GlobeIcon />
                             ) : (
                               <HashIcon />
                             )}
@@ -364,6 +888,15 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                           <div className="conv-main">
                             <div className="conv-top">
                               <span className="conv-name">{row.title}</span>
+                              {statusGlyph && (
+                                <span
+                                  className="status-emoji"
+                                  title={statusTooltip || undefined}
+                                  aria-label={row.statusText ? `Status: ${row.statusText}` : "Custom status"}
+                                >
+                                  {statusGlyph}
+                                </span>
+                              )}
                               {row.isRepoChannel && <span className="pill">repo</span>}
                             </div>
                             {row.subtitle && <span className="conv-sub">{row.subtitle}</span>}
@@ -378,6 +911,21 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                           ) : null}
 
                           <div className="conv-row-actions">
+                            {customSections.length > 0 && row.kind !== "thread" && (
+                              <button
+                                type="button"
+                                className="icon-btn move-menu-trigger"
+                                aria-label={`Move ${row.title} to section`}
+                                title="Move to section"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const token = `${section.id}:${row.id}`;
+                                  setMoveRowChannelId((cur) => (cur === token ? null : token));
+                                }}
+                              >
+                                <FolderIcon size={12} />
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="icon-btn"
@@ -415,6 +963,30 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                               <BellOffIcon size={13} />
                             </button>
                           </div>
+
+                          {isMoveOpen && (
+                            <div
+                              className="move-menu"
+                              role="menu"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="menu-heading">Move to section</div>
+                              {customSections.map((target) => (
+                                <button
+                                  key={target.id}
+                                  type="button"
+                                  className="menu-item"
+                                  role="menuitem"
+                                  onClick={() => {
+                                    send({ op: "moveToSection", channelId: row.id, sectionId: target.id });
+                                    setMoveRowChannelId(null);
+                                  }}
+                                >
+                                  <span>{target.name}</span>
+                                </button>
+                              ))}
+                            </div>
+                          )}
                         </div>
                       );
                     })}

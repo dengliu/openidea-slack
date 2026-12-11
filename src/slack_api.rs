@@ -512,6 +512,11 @@ fn parse_conversations(arr: &Value, users: &BTreeMap<String, UserProfile>) -> Ve
             .unwrap_or(0) as u32;
         let last_read_ts = ch["last_read"].as_str().map(str::to_owned);
         let member_count = ch["num_members"].as_u64().map(|n| n as u32);
+        let is_ext_shared = ch["is_ext_shared"].as_bool().unwrap_or(false)
+            || ch["is_org_shared"].as_bool().unwrap_or(false)
+                && ch["shared_team_ids"]
+                    .as_array()
+                    .is_some_and(|a| a.len() > 1);
         out.push(Conversation {
             id,
             kind,
@@ -520,6 +525,11 @@ fn parse_conversations(arr: &Value, users: &BTreeMap<String, UserProfile>) -> Ve
             purpose,
             peer_user_id,
             online,
+            peer_dnd: false,
+            peer_avatar_data_url: None,
+            peer_status_emoji: None,
+            peer_status_text: None,
+            is_ext_shared,
             unread_count,
             mention_count: 0,
             last_read_ts,
@@ -571,24 +581,155 @@ pub fn fetch_user_info(
 fn parse_user_profile(m: &Value) -> Option<UserProfile> {
     let id = m["id"].as_str().filter(|s| !s.is_empty())?;
     let username = m["name"].as_str().unwrap_or(id).to_owned();
-    let display = m["profile"]["display_name"]
+    let profile = &m["profile"];
+    let display = profile["display_name"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .or_else(|| m["profile"]["real_name"].as_str().filter(|s| !s.is_empty()))
+        .or_else(|| profile["real_name"].as_str().filter(|s| !s.is_empty()))
         .or_else(|| m["real_name"].as_str().filter(|s| !s.is_empty()))
         .unwrap_or(&username)
         .to_owned();
+    let avatar_url = profile["image_72"]
+        .as_str()
+        .or_else(|| profile["image_48"].as_str())
+        .or_else(|| profile["image_32"].as_str())
+        .or_else(|| profile["image_192"].as_str())
+        .filter(|s| s.starts_with("https://"))
+        .map(str::to_owned);
+    let status_emoji = profile["status_emoji"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status_text = profile["status_text"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let status_expiration = profile["status_expiration"].as_u64().filter(|&e| e > 0);
     Some(UserProfile {
         id: id.to_owned(),
         username,
         display_name: display,
-        title: m["profile"]["title"]
+        title: profile["title"]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned),
         online: m["presence"].as_str() == Some("active"),
         is_bot: m["is_bot"].as_bool().unwrap_or(false),
+        avatar_url,
+        status_emoji,
+        status_text,
+        status_expiration,
+        dnd_snoozed: false,
+        profile_enriched: true,
     })
+}
+
+/// Fetches a user's live presence (`users.getPresence` — covered by `users:read`).
+pub fn fetch_user_presence(
+    workspace_host: Option<&str>,
+    user_id: &str,
+) -> Result<bool, SlackApiError> {
+    let v = get_query(
+        workspace_host,
+        "users.getPresence",
+        SECRET_USER_TOKEN,
+        &[("user", user_id)],
+    )?;
+    Ok(v["presence"].as_str() == Some("active") || v["online"].as_bool() == Some(true))
+}
+
+/// Attempts to fetch Slack's custom sidebar sections via `users.channelSections.list`.
+/// Returns `Ok(None)` cleanly if the token's scopes do not permit this endpoint.
+pub fn fetch_channel_sections(
+    workspace_host: Option<&str>,
+) -> Result<Option<crate::slack_sections::SyncedSectionConfig>, SlackApiError> {
+    match post_form(
+        workspace_host,
+        "users.channelSections.list",
+        SECRET_USER_TOKEN,
+        &[],
+    ) {
+        Ok(v) => Ok(crate::slack_sections::parse_api_channel_sections(&v)),
+        Err(SlackApiError::Api(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Downloads a Slack profile image via `host::fetch` (requiring optional `net:*.slack-edge.com`
+/// or `net:secure.gravatar.com`) and returns a compact `data:image/...;base64,...` URI safe for
+/// OpenIDEA's sandboxed webview CSP (`img-src openidea-plugin: data: blob:`).
+pub fn fetch_avatar_data_url(url: &str) -> Result<String, SlackApiError> {
+    if !url.starts_with("https://") {
+        return Err(SlackApiError::Transport("unsupported avatar URL".into()));
+    }
+    let req = HttpRequest {
+        method: "GET".into(),
+        url: url.to_owned(),
+        headers: vec![("Accept".into(), "image/*".into())],
+        body: None,
+        timeout_ms: Some(8_000),
+    };
+    let resp = host::fetch(&req).map_err(|e| SlackApiError::Transport(format_error(&e)))?;
+    if resp.status >= 400 {
+        return Err(SlackApiError::Transport(format!(
+            "avatar HTTP {}",
+            resp.status
+        )));
+    }
+    if resp.body.is_empty() || resp.body.len() > 192 * 1024 {
+        return Err(SlackApiError::Transport("avatar size out of bounds".into()));
+    }
+    let mime = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.split(';').next().unwrap_or("").trim().to_ascii_lowercase())
+        .filter(|m| m.starts_with("image/"))
+        .unwrap_or_else(|| sniff_image_mime(&resp.body).to_owned());
+    Ok(format!(
+        "data:{mime};base64,{}",
+        base64_standard_encode(&resp.body)
+    ))
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        "image/png"
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF8") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+fn base64_standard_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 /// Fetches recent messages of a channel or DM (`conversations.history`).
@@ -694,6 +835,7 @@ pub fn post_message(
         text: text.to_owned(),
         reply_count: 0,
         latest_reply_ts: None,
+        reply_users: Vec::new(),
         reactions: Vec::new(),
         mentions_me: false,
     })
@@ -925,6 +1067,14 @@ pub fn parse_one_message(
     let text = m["text"].as_str().unwrap_or_default().to_owned();
     let reply_count = m["reply_count"].as_u64().unwrap_or(0) as u32;
     let latest_reply_ts = m["latest_reply"].as_str().map(str::to_owned);
+    let reply_users = m["reply_users"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|u| u.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     let reactions = m["reactions"]
         .as_array()
         .map(|rs| {
@@ -960,6 +1110,7 @@ pub fn parse_one_message(
         text,
         reply_count,
         latest_reply_ts,
+        reply_users,
         reactions,
         mentions_me,
         code_anchors,

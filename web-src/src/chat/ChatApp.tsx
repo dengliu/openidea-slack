@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Avatar } from "../shared/Avatar";
+import { formatReactionEmoji, resolveSlackEmoji } from "../shared/emoji";
 import {
-  authorInitials,
   expandSlackMrkdwn,
   formatSlackTimestamp,
   parseMessageBlocks,
-  reactionLabel,
 } from "../shared/format";
 import {
   BellOffIcon,
@@ -22,7 +22,7 @@ import {
   ThreadIcon,
   UserIcon,
 } from "../shared/icons";
-import type { Message, TabSnapshot } from "../shared/types";
+import type { Message, TabSnapshot, UserView } from "../shared/types";
 
 function send(op: Record<string, unknown>) {
   window.openidea?.postMessage(JSON.stringify(op));
@@ -143,8 +143,20 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   }
 
   const isThread = snapshot.kind === "thread";
+  const isDm = snapshot.kind === "dm";
+  const peer = snapshot.peerProfile ?? null;
+  const peerStatusGlyph = resolveSlackEmoji(peer?.statusEmoji);
   const headerIcon =
-    snapshot.kind === "privateChannel" ? (
+    isDm && peer ? (
+      <Avatar
+        name={peer.displayName}
+        src={peer.avatarDataUrl}
+        size="sm"
+        online={peer.online}
+        dndSnoozed={peer.dndSnoozed}
+        showPresence
+      />
+    ) : snapshot.kind === "privateChannel" ? (
       <LockIcon />
     ) : isThread ? (
       <ThreadIcon />
@@ -166,6 +178,14 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                 className={`dot ${snapshot.online ? "online" : "offline"}`}
                 aria-label={snapshot.online ? "Online" : "Offline"}
               />
+            )}
+            {peerStatusGlyph && (
+              <span
+                className="status-emoji"
+                title={[peerStatusGlyph, peer?.statusText].filter(Boolean).join(" ")}
+              >
+                {peerStatusGlyph}
+              </span>
             )}
             {snapshot.demoMode && <span className="pill warning">Demo</span>}
           </div>
@@ -279,6 +299,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               key={msg.ts}
               msg={msg}
               users={snapshot.users}
+              userProfiles={snapshot.userProfiles ?? {}}
               isThreadTab={isThread}
               onOpenThread={(split) =>
                 send({ op: "openThread", channelId: msg.channelId, threadTs: msg.ts, split })
@@ -362,23 +383,46 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
 function MessageRow({
   msg,
   users,
+  userProfiles,
   isThreadTab,
   onOpenThread,
 }: {
   msg: Message;
   users: Record<string, string>;
+  userProfiles: Record<string, UserView>;
   isThreadTab: boolean;
   onOpenThread: (split: boolean) => void;
 }) {
   const blocks = useMemo(() => parseMessageBlocks(msg.text), [msg.text]);
+  const profile = userProfiles[msg.userId];
+  const statusGlyph = resolveSlackEmoji(profile?.statusEmoji);
+  const statusTooltip = [statusGlyph, profile?.statusText].filter(Boolean).join(" ");
+  const replyUserIds = (msg.replyUsers ?? []).slice(0, 4);
+
   return (
     <article className={`msg ${msg.mentionsMe ? "mention" : ""}`}>
-      <div className="msg-avatar" aria-hidden="true">
-        {authorInitials(msg.authorName)}
+      <div className="msg-avatar-slot">
+        <Avatar
+          name={profile?.displayName ?? msg.authorName}
+          src={profile?.avatarDataUrl}
+          size="md"
+          online={!!profile?.online}
+          dndSnoozed={!!profile?.dndSnoozed}
+          showPresence={!!profile}
+        />
       </div>
       <div className="msg-body">
         <div className="msg-meta">
-          <span className="msg-author">{msg.authorName}</span>
+          <span className="msg-author">{profile?.displayName ?? msg.authorName}</span>
+          {statusGlyph && (
+            <span
+              className="status-emoji"
+              title={statusTooltip || undefined}
+              aria-label={profile?.statusText ? `Status: ${profile.statusText}` : "Custom status"}
+            >
+              {statusGlyph}
+            </span>
+          )}
           <time className="msg-time">{formatSlackTimestamp(msg.ts)}</time>
         </div>
 
@@ -449,11 +493,13 @@ function MessageRow({
               type="button"
               key={r.name}
               className={`reaction-pill ${r.reactedByMe ? "mine" : ""}`}
+              aria-label={`:${r.name}: ${r.count}`}
+              title={`:${r.name}:`}
               onClick={() =>
                 send({ op: "toggleReaction", ts: msg.ts, name: r.name, add: !r.reactedByMe })
               }
             >
-              <span>{reactionLabel(r.name)}</span>
+              <span>{formatReactionEmoji(r.name)}</span>
               <span>{r.count}</span>
             </button>
           ))}
@@ -464,7 +510,23 @@ function MessageRow({
               onClick={(e) => onOpenThread(!e.altKey)}
               title="Open thread as a split editor tab (Alt+Click for active group)"
             >
-              <ThreadIcon size={13} />
+              {replyUserIds.length > 0 ? (
+                <span className="reply-avatars" aria-hidden="true">
+                  {replyUserIds.map((uid) => {
+                    const rp = userProfiles[uid];
+                    return (
+                      <Avatar
+                        key={uid}
+                        name={rp?.displayName ?? users[uid] ?? uid}
+                        src={rp?.avatarDataUrl}
+                        size="xs"
+                      />
+                    );
+                  })}
+                </span>
+              ) : (
+                <ThreadIcon size={13} />
+              )}
               <span>
                 {msg.replyCount > 0
                   ? `${msg.replyCount} ${msg.replyCount === 1 ? "reply" : "replies"} · Open Thread Tab`

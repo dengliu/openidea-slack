@@ -1,5 +1,16 @@
 export type ConversationKind = "channel" | "privateChannel" | "thread" | "dm" | "groupDm";
 export type SyncMode = "disconnected" | "polling" | "socketMode" | "demo";
+export type SectionType =
+  | "stars"
+  | "standard"
+  | "slackConnect"
+  | "userGroup"
+  | "channels"
+  | "directMessages"
+  | "threads";
+export type SectionFilter = "all" | "activeOnly" | "unreadsOnly";
+export type SectionSort = "alpha" | "recent" | "priority";
+export type SectionSource = "slackApi" | "slackDesktop" | "local";
 
 export interface WorkspaceInfo {
   teamId: string;
@@ -7,6 +18,30 @@ export interface WorkspaceInfo {
   teamUrl: string;
   userId: string;
   userName: string;
+}
+
+export interface UserView {
+  id: string;
+  displayName: string;
+  title?: string | null;
+  online: boolean;
+  dndSnoozed: boolean;
+  isBot: boolean;
+  avatarDataUrl?: string | null;
+  statusEmoji?: string | null;
+  statusText?: string | null;
+}
+
+export interface SidebarSection {
+  id: string;
+  kind: SectionType;
+  name: string;
+  emoji?: string | null;
+  channelIds: string[];
+  collapsed: boolean;
+  filter: SectionFilter;
+  sort: SectionSort;
+  source: SectionSource;
 }
 
 export interface Reaction {
@@ -38,6 +73,7 @@ export interface Message {
   text: string;
   replyCount: number;
   latestReplyTs?: string | null;
+  replyUsers?: string[];
   reactions: Reaction[];
   mentionsMe: boolean;
   codeAnchors: CodeAnchor[];
@@ -53,6 +89,11 @@ export interface Conversation {
   purpose?: string | null;
   peerUserId?: string | null;
   online: boolean;
+  peerDnd?: boolean;
+  peerAvatarDataUrl?: string | null;
+  peerStatusEmoji?: string | null;
+  peerStatusText?: string | null;
+  isExtShared?: boolean;
   unreadCount: number;
   mentionCount: number;
   lastReadTs?: string | null;
@@ -100,6 +141,8 @@ export interface SidebarSnapshot {
   totalUnread: number;
   activeTabKey?: string | null;
   openTabKeys: string[];
+  sections?: SidebarSection[];
+  sectionsSource?: string | null;
   channels: Conversation[];
   threads: ThreadSummary[];
   dms: Conversation[];
@@ -115,6 +158,7 @@ export interface TabSnapshot {
   title: string;
   subtitle?: string | null;
   online?: boolean | null;
+  peerProfile?: UserView | null;
   isPinned: boolean;
   isMuted: boolean;
   demoMode: boolean;
@@ -125,6 +169,7 @@ export interface TabSnapshot {
   messages: Message[];
   draft: DraftEntry;
   users: Record<string, string>;
+  userProfiles?: Record<string, UserView>;
   lastError?: string | null;
 }
 

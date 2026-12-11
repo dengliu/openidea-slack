@@ -8,6 +8,7 @@ pub mod pkce;
 pub mod protocol;
 pub mod redaction;
 pub mod slack_api;
+pub mod slack_sections;
 pub mod state;
 
 use crate::code_links::{
@@ -215,6 +216,9 @@ impl SlackPlugin {
             self.state.sync_mode = SyncMode::Disconnected;
             return Ok(());
         }
+        let task = host::begin_task("Syncing Slack…", false);
+        task.report(10, Some(100), Some("Checking workspace session"));
+
         let configured_host = self.state.settings.workspace_host.trim().to_owned();
         let ws_host = (!configured_host.is_empty()).then_some(configured_host.as_str());
         let ws = slack_api::auth_test(ws_host)?;
@@ -232,20 +236,30 @@ impl SlackPlugin {
         if !is_enterprise && let Ok(users) = slack_api::list_users(effective_host.as_deref()) {
             self.state.persisted.users = users;
         }
+        task.report(35, Some(100), Some("Loading channels and direct messages"));
         let mut convs = slack_api::list_conversations(
             effective_host.as_deref(),
             team_id.as_deref(),
             enterprise_id.as_deref(),
             &self.state.persisted.users,
         )?;
-        // Lazily resolve DM peer display names via `users.info` (capped at 20 per sync).
-        let mut lookups = 0usize;
+        // Lazily resolve DM peer profiles (`users.info`), presence (`users.getPresence`), and avatars.
+        task.report(60, Some(100), Some("Resolving DM profiles & statuses"));
+        let mut info_lookups = 0usize;
+        let mut presence_lookups = 0usize;
+        let mut dm_uids_to_hydrate: Vec<String> = Vec::new();
         for conv in &mut convs {
             if conv.kind == ConversationKind::Dm
                 && let Some(uid) = conv.peer_user_id.as_deref()
             {
-                if !self.state.persisted.users.contains_key(uid) && lookups < 20 {
-                    lookups += 1;
+                let needs_info = self
+                    .state
+                    .persisted
+                    .users
+                    .get(uid)
+                    .is_none_or(|u| !u.profile_enriched);
+                if needs_info && info_lookups < 30 {
+                    info_lookups += 1;
                     if let Ok(profile) = slack_api::fetch_user_info(effective_host.as_deref(), uid)
                     {
                         self.state
@@ -254,20 +268,125 @@ impl SlackPlugin {
                             .insert(profile.id.clone(), profile);
                     }
                 }
+                if presence_lookups < 20
+                    && let Ok(online) =
+                        slack_api::fetch_user_presence(effective_host.as_deref(), uid)
+                {
+                    presence_lookups += 1;
+                    if let Some(u) = self.state.persisted.users.get_mut(uid) {
+                        u.online = online;
+                    }
+                }
                 if let Some(u) = self.state.persisted.users.get(uid) {
                     conv.name = format!("@{}", u.display_name);
                     conv.online = u.online;
+                    dm_uids_to_hydrate.push(uid.to_owned());
                 }
             }
         }
+        task.report(80, Some(100), Some("Caching profile photos & sections"));
+        self.hydrate_avatars(&dm_uids_to_hydrate, 24);
         self.state.upsert_conversations(convs);
+        let _ = self.sync_slack_sections(false);
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
         if self.socket.is_none() {
             self.state.sync_mode = SyncMode::Polling;
         }
+        self.state.save_avatar_cache();
         self.state.save();
+        task.report(100, Some(100), Some("Done"));
         Ok(())
+    }
+
+    /// Downloads missing user profile images (`data:image/...;base64,...`) into the private
+    /// plugin avatar cache (requires optional `net:*.slack-edge.com` / `net:secure.gravatar.com`).
+    pub fn hydrate_avatars(&mut self, user_ids: &[String], max_fetches: usize) {
+        let mut fetched = 0usize;
+        for uid in user_ids {
+            if fetched >= max_fetches {
+                break;
+            }
+            if self.state.avatar_cache.contains_key(uid) {
+                continue;
+            }
+            let Some(url) = self
+                .state
+                .persisted
+                .users
+                .get(uid)
+                .and_then(|u| u.avatar_url.clone())
+            else {
+                continue;
+            };
+            fetched += 1;
+            if let Ok(data_url) = slack_api::fetch_avatar_data_url(&url) {
+                self.state.insert_avatar_data_url(uid.clone(), data_url);
+            }
+        }
+        self.state.save_avatar_cache();
+    }
+
+    /// Syncs Slack sidebar sections (order, custom sections like `MyChannels`, External connections,
+    /// User Groups, collapsed state & muted channels) from Slack Web API or Slack Desktop IndexedDB.
+    pub fn sync_slack_sections(&mut self, notify_user: bool) -> Result<usize, String> {
+        if self.state.persisted.demo_mode {
+            return Ok(self.state.persisted.sections.len());
+        }
+        let task = host::begin_task("Syncing Slack sidebar sections…", false);
+        task.report(15, Some(100), Some("Checking Slack API sections"));
+
+        // 1. Try Slack Web API (`users.channelSections.list`) first.
+        let effective_host = self.workspace_host().map(str::to_owned);
+        if let Ok(Some(api_cfg)) = slack_api::fetch_channel_sections(effective_host.as_deref()) {
+            let count = api_cfg.sections.len();
+            self.state.apply_synced_sections(api_cfg);
+            self.state.save();
+            if notify_user {
+                host::notify(
+                    NotificationLevel::Info,
+                    "Slack Sections Synced",
+                    &format!("Synced {count} sidebar sections from Slack API."),
+                );
+            }
+            return Ok(count);
+        }
+
+        // 2. Fallback to Slack Desktop's local IndexedDB Redux cache (read-only `fs.read:`).
+        task.report(50, Some(100), Some("Reading Slack Desktop section config"));
+        match slack_sections::discover_slack_desktop_sections() {
+            Ok(Some(desktop_cfg)) => {
+                let count = desktop_cfg.sections.len();
+                self.state.apply_synced_sections(desktop_cfg);
+                self.state.save();
+                if notify_user {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Slack Sections Synced",
+                        &format!("Synced {count} sidebar sections from Slack Desktop."),
+                    );
+                }
+                Ok(count)
+            }
+            Ok(None) => {
+                self.state.ensure_default_sections();
+                if notify_user {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Slack Sections",
+                        "No Slack Desktop section cache found; using default sidebar sections.",
+                    );
+                }
+                Ok(self.state.persisted.sections.len())
+            }
+            Err(err) => {
+                self.state.ensure_default_sections();
+                if notify_user {
+                    host::notify(NotificationLevel::Warning, "Slack Section Sync", &err);
+                }
+                Err(err)
+            }
+        }
     }
 
     pub fn sync_conversation(
@@ -314,13 +433,19 @@ impl SlackPlugin {
                 &team_url,
             )?,
         };
-        // Lazily resolve unknown message authors via `users.info` (capped at 15 per sync).
+        // Lazily resolve unknown message authors & repliers via `users.info`, and cache avatars.
+        let task = host::begin_task("Loading conversation…", false);
         let mut lookups = 0usize;
+        let mut uids_to_hydrate: Vec<String> = Vec::new();
         for msg in &mut msgs {
-            if msg.user_id != "unknown"
-                && !self.state.persisted.users.contains_key(&msg.user_id)
-                && lookups < 15
-            {
+            let needs_info = msg.user_id != "unknown"
+                && self
+                    .state
+                    .persisted
+                    .users
+                    .get(&msg.user_id)
+                    .is_none_or(|u| !u.profile_enriched);
+            if needs_info && lookups < 20 {
                 lookups += 1;
                 if let Ok(profile) =
                     slack_api::fetch_user_info(effective_host.as_deref(), &msg.user_id)
@@ -333,8 +458,47 @@ impl SlackPlugin {
             }
             if let Some(u) = self.state.persisted.users.get(&msg.user_id) {
                 msg.author_name = u.display_name.clone();
+                uids_to_hydrate.push(u.id.clone());
+            }
+            for ruid in &msg.reply_users {
+                let r_needs = self
+                    .state
+                    .persisted
+                    .users
+                    .get(ruid)
+                    .is_none_or(|u| !u.profile_enriched);
+                if r_needs && lookups < 25 {
+                    lookups += 1;
+                    if let Ok(profile) =
+                        slack_api::fetch_user_info(effective_host.as_deref(), ruid)
+                    {
+                        self.state
+                            .persisted
+                            .users
+                            .insert(profile.id.clone(), profile);
+                    }
+                }
+                uids_to_hydrate.push(ruid.clone());
             }
         }
+        if key.kind == ConversationKind::Dm
+            && let Some(peer_uid) = self
+                .state
+                .persisted
+                .conversations
+                .get(&key.channel_id)
+                .and_then(|c| c.peer_user_id.clone())
+        {
+            if let Ok(online) =
+                slack_api::fetch_user_presence(effective_host.as_deref(), &peer_uid)
+                && let Some(u) = self.state.persisted.users.get_mut(&peer_uid)
+            {
+                u.online = online;
+            }
+            uids_to_hydrate.push(peer_uid);
+        }
+        task.report(75, Some(100), Some("Caching profile photos"));
+        self.hydrate_avatars(&uids_to_hydrate, 16);
         let changed = self.state.merge_messages(key, msgs);
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
@@ -624,6 +788,7 @@ impl SlackPlugin {
                 text: trimmed.to_owned(),
                 reply_count: 0,
                 latest_reply_ts: None,
+                reply_users: Vec::new(),
                 reactions: Vec::new(),
                 mentions_me: false,
                 permalink: Some(format!(
@@ -925,6 +1090,11 @@ impl SlackPlugin {
         self.state.persisted.threads.clear();
         self.state.persisted.messages.clear();
         self.state.persisted.users.clear();
+        self.state.persisted.sections.clear();
+        self.state.persisted.sections_source = None;
+        self.state.avatar_cache.clear();
+        self.state.avatar_cache_dirty = true;
+        self.state.save_avatar_cache();
         self.state.sync_mode = SyncMode::Disconnected;
         self.state.last_error = None;
         self.state.save();
@@ -1182,6 +1352,15 @@ impl SlackPlugin {
                 self.push_sidebar_snapshot();
                 self.refresh_chrome();
             }
+            SidebarCommand::SyncSections => {
+                if let Err(err) = self.sync_slack_sections(true) {
+                    self.state.last_error = Some(err);
+                } else {
+                    self.state.last_error = None;
+                }
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
             SidebarCommand::LoadDemo => {
                 self.state.load_demo_workspace();
                 self.push_sidebar_snapshot();
@@ -1285,6 +1464,70 @@ impl SlackPlugin {
                     self.push_sidebar_snapshot();
                     self.refresh_chrome();
                 }
+            }
+            SidebarCommand::ToggleSectionCollapse { section_id } => {
+                self.state.toggle_section_collapse(&section_id);
+                self.state.save();
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::SetSectionFilter { section_id, filter } => {
+                self.state.set_section_filter(&section_id, filter);
+                self.state.save();
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::SetSectionSort { section_id, sort } => {
+                self.state.set_section_sort(&section_id, sort);
+                self.state.save();
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::MarkSectionRead { section_id } => {
+                let keys = self.state.keys_in_section(&section_id);
+                for key in keys {
+                    self.mark_conversation_read(&key);
+                }
+                self.state.save();
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            SidebarCommand::MuteSection { section_id, mute } => {
+                let keys = self.state.keys_in_section(&section_id);
+                for key in keys {
+                    let ks = key.as_key_string();
+                    if mute {
+                        self.state.persisted.muted_keys.insert(ks);
+                    } else {
+                        self.state.persisted.muted_keys.remove(&ks);
+                    }
+                    self.update_open_tab_badge(&key);
+                }
+                self.state.apply_repo_channel_flags();
+                self.state.save();
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+            }
+            SidebarCommand::CreateSection { name } => {
+                if self.state.create_section(&name).is_some() {
+                    self.state.save();
+                    self.push_sidebar_snapshot();
+                }
+            }
+            SidebarCommand::RenameSection { section_id, name } => {
+                self.state.rename_section(&section_id, &name);
+                self.state.save();
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::DeleteSection { section_id } => {
+                self.state.delete_section(&section_id);
+                self.state.save();
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::MoveToSection {
+                channel_id,
+                section_id,
+            } => {
+                self.state.move_channel_to_section(&channel_id, &section_id);
+                self.state.save();
+                self.push_sidebar_snapshot();
             }
             SidebarCommand::OpenExternal { url } => {
                 let _ = host::open_url(&url);
@@ -1475,11 +1718,12 @@ impl Plugin for SlackPlugin {
         self.state.ensure_loaded();
         let _ = host::subscribe(EventKind::SettingsChanged);
         let _ = host::subscribe(EventKind::WebsocketReady);
-        if self.state.is_authenticated()
-            && !self.state.persisted.demo_mode
-            && self.state.persisted.conversations.is_empty()
-        {
-            let _ = self.sync_workspace();
+        if self.state.is_authenticated() && !self.state.persisted.demo_mode {
+            if self.state.persisted.conversations.is_empty() {
+                let _ = self.sync_workspace();
+            } else if self.state.persisted.sections.is_empty() {
+                let _ = self.sync_slack_sections(false);
+            }
         }
         self.refresh_chrome();
         self.schedule_polls();
@@ -1536,6 +1780,12 @@ impl Plugin for SlackPlugin {
                         self.push_tab_snapshot(&key);
                     }
                 }
+                self.push_sidebar_snapshot();
+                self.refresh_chrome();
+                Ok(None)
+            }
+            "sync-sections" => {
+                let _ = self.sync_slack_sections(true);
                 self.push_sidebar_snapshot();
                 self.refresh_chrome();
                 Ok(None)

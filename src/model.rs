@@ -137,6 +137,93 @@ pub struct UserProfile {
     pub title: Option<String>,
     pub online: bool,
     pub is_bot: bool,
+    #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
+    pub status_emoji: Option<String>,
+    #[serde(default)]
+    pub status_text: Option<String>,
+    #[serde(default)]
+    pub status_expiration: Option<u64>,
+    #[serde(default)]
+    pub dnd_snoozed: bool,
+    #[serde(default)]
+    pub profile_enriched: bool,
+}
+
+/// Rich user view pushed to webviews (with hydrated `data:` avatar URL for sandboxed CSP).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserView {
+    pub id: String,
+    pub display_name: String,
+    pub title: Option<String>,
+    pub online: bool,
+    pub dnd_snoozed: bool,
+    pub is_bot: bool,
+    pub avatar_data_url: Option<String>,
+    pub status_emoji: Option<String>,
+    pub status_text: Option<String>,
+}
+
+/// Slack sidebar section category matching Slack Desktop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SectionType {
+    Stars,
+    Standard,
+    SlackConnect,
+    UserGroup,
+    Channels,
+    DirectMessages,
+    Threads,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SectionFilter {
+    #[default]
+    All,
+    ActiveOnly,
+    UnreadsOnly,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SectionSort {
+    #[default]
+    Alpha,
+    Recent,
+    Priority,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SectionSource {
+    SlackApi,
+    SlackDesktop,
+    #[default]
+    Local,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarSection {
+    pub id: String,
+    pub kind: SectionType,
+    pub name: String,
+    #[serde(default)]
+    pub emoji: Option<String>,
+    #[serde(default)]
+    pub channel_ids: Vec<String>,
+    #[serde(default)]
+    pub collapsed: bool,
+    #[serde(default)]
+    pub filter: SectionFilter,
+    #[serde(default)]
+    pub sort: SectionSort,
+    #[serde(default)]
+    pub source: SectionSource,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +267,8 @@ pub struct Message {
     pub text: String,
     pub reply_count: u32,
     pub latest_reply_ts: Option<String>,
+    #[serde(default)]
+    pub reply_users: Vec<String>,
     pub reactions: Vec<Reaction>,
     pub mentions_me: bool,
     pub code_anchors: Vec<CodeAnchor>,
@@ -198,6 +287,16 @@ pub struct Conversation {
     pub purpose: Option<String>,
     pub peer_user_id: Option<String>,
     pub online: bool,
+    #[serde(default)]
+    pub peer_dnd: bool,
+    #[serde(default)]
+    pub peer_avatar_data_url: Option<String>,
+    #[serde(default)]
+    pub peer_status_emoji: Option<String>,
+    #[serde(default)]
+    pub peer_status_text: Option<String>,
+    #[serde(default)]
+    pub is_ext_shared: bool,
     pub unread_count: u32,
     pub mention_count: u32,
     pub last_read_ts: Option<String>,
@@ -391,6 +490,8 @@ pub struct SidebarSnapshot {
     pub total_unread: u32,
     pub active_tab_key: Option<String>,
     pub open_tab_keys: Vec<String>,
+    pub sections: Vec<SidebarSection>,
+    pub sections_source: Option<String>,
     pub channels: Vec<Conversation>,
     pub threads: Vec<ThreadSummary>,
     pub dms: Vec<Conversation>,
@@ -409,6 +510,7 @@ pub struct TabSnapshot {
     pub title: String,
     pub subtitle: Option<String>,
     pub online: Option<bool>,
+    pub peer_profile: Option<UserView>,
     pub is_pinned: bool,
     pub is_muted: bool,
     pub demo_mode: bool,
@@ -419,6 +521,7 @@ pub struct TabSnapshot {
     pub messages: Vec<Message>,
     pub draft: DraftEntry,
     pub users: BTreeMap<String, String>,
+    pub user_profiles: BTreeMap<String, UserView>,
     pub last_error: Option<String>,
 }
 

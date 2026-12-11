@@ -1,7 +1,7 @@
 //! Bidirectional JSON message protocol between the Rust Wasm actor, the
 //! Slack sidebar web view (`web/sidebar.html`), and individual keyed
 //! conversation web tabs (`web/chat.html`).
-use crate::model::{SidebarSnapshot, TabSnapshot};
+use crate::model::{SectionFilter, SectionSort, SidebarSnapshot, TabSnapshot};
 use serde::{Deserialize, Serialize};
 
 /// Messages sent from the Slack sidebar (`web/sidebar.html`) to the Rust Wasm plugin.
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum SidebarCommand {
     Ready,
     Refresh,
+    SyncSections,
     LoadDemo,
     ExitDemo,
     OpenSettings,
@@ -39,6 +40,38 @@ pub enum SidebarCommand {
     },
     MarkRead {
         key: String,
+    },
+    ToggleSectionCollapse {
+        section_id: String,
+    },
+    SetSectionFilter {
+        section_id: String,
+        filter: SectionFilter,
+    },
+    SetSectionSort {
+        section_id: String,
+        sort: SectionSort,
+    },
+    MarkSectionRead {
+        section_id: String,
+    },
+    MuteSection {
+        section_id: String,
+        mute: bool,
+    },
+    CreateSection {
+        name: String,
+    },
+    RenameSection {
+        section_id: String,
+        name: String,
+    },
+    DeleteSection {
+        section_id: String,
+    },
+    MoveToSection {
+        channel_id: String,
+        section_id: String,
     },
     OpenExternal {
         url: String,

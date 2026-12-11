@@ -7,15 +7,19 @@
 use crate::code_links::{extract_code_anchors, extract_diff_blocks};
 use crate::model::{
     BadgeMode, Conversation, ConversationKey, ConversationKind, DraftEntry, Message, OAuthFlow,
-    PluginSettings, Reaction, SidebarSnapshot, SyncMode, TabSnapshot, ThreadSummary, UserProfile,
+    PluginSettings, Reaction, SectionFilter, SectionSort, SectionSource, SectionType,
+    SidebarSection, SidebarSnapshot, SyncMode, TabSnapshot, ThreadSummary, UserProfile, UserView,
     WorkspaceInfo,
 };
+use crate::slack_sections::SyncedSectionConfig;
 use openidea_plugin::host;
 use openidea_plugin::views::TabBadge;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 const STORAGE_STATE_KEY: &str = "slack.state.v1";
+const AVATAR_CACHE_FILENAME: &str = "avatars.json";
+const MAX_CACHED_AVATARS: usize = 300;
 const MAX_CACHED_MESSAGES_PER_KEY: usize = 120;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -32,6 +36,11 @@ pub struct PersistedState {
     pub users: BTreeMap<String, UserProfile>,
     pub conversations: BTreeMap<String, Conversation>,
     pub threads: BTreeMap<String, ThreadSummary>,
+    /// Synced & locally customized sidebar sections (matching Slack Desktop).
+    #[serde(default)]
+    pub sections: Vec<SidebarSection>,
+    #[serde(default)]
+    pub sections_source: Option<String>,
     /// Cached messages keyed by `ConversationKey::as_key_string()` (`ch:...`, `th:...`, `dm:...`).
     pub messages: BTreeMap<String, Vec<Message>>,
 }
@@ -39,6 +48,9 @@ pub struct PersistedState {
 #[derive(Default)]
 pub struct SlackState {
     pub persisted: PersistedState,
+    /// User avatar `data:image/...;base64,...` cache persisted to `plugin_dir/avatars.json`.
+    pub avatar_cache: BTreeMap<String, String>,
+    pub avatar_cache_dirty: bool,
     pub settings: PluginSettings,
     pub sync_mode: SyncMode,
     pub open_tabs: BTreeSet<String>,
@@ -63,12 +75,348 @@ impl SlackState {
         {
             self.persisted = parsed;
         }
+        self.load_avatar_cache();
         if self.persisted.demo_mode {
             self.sync_mode = SyncMode::Demo;
         } else if host::secret_is_set(crate::slack_api::SECRET_USER_TOKEN) {
             self.sync_mode = SyncMode::Polling;
         }
         self.apply_repo_channel_flags();
+    }
+
+    pub fn load_avatar_cache(&mut self) {
+        if let Ok(dir) = host::fs::plugin_dir() {
+            let path = format!("{}/{AVATAR_CACHE_FILENAME}", dir.trim_end_matches('/'));
+            if let Ok(raw) = host::fs::read_file(&path)
+                && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+            {
+                self.avatar_cache = map;
+            }
+        }
+    }
+
+    pub fn save_avatar_cache(&mut self) {
+        if !self.avatar_cache_dirty {
+            return;
+        }
+        while self.avatar_cache.len() > MAX_CACHED_AVATARS {
+            if let Some(first_key) = self.avatar_cache.keys().next().cloned() {
+                self.avatar_cache.remove(&first_key);
+            } else {
+                break;
+            }
+        }
+        if let Ok(dir) = host::fs::plugin_dir() {
+            let path = format!("{}/{AVATAR_CACHE_FILENAME}", dir.trim_end_matches('/'));
+            if let Ok(raw) = serde_json::to_string(&self.avatar_cache)
+                && host::fs::write_file(&path, &raw).is_ok()
+            {
+                self.avatar_cache_dirty = false;
+            }
+        }
+    }
+
+    pub fn insert_avatar_data_url(&mut self, user_id: impl Into<String>, data_url: String) {
+        let uid = user_id.into();
+        if self.avatar_cache.get(&uid) != Some(&data_url) {
+            self.avatar_cache.insert(uid, data_url);
+            self.avatar_cache_dirty = true;
+        }
+    }
+
+    pub fn user_view(&self, user_id: &str) -> Option<UserView> {
+        let u = self.persisted.users.get(user_id)?;
+        Some(UserView {
+            id: u.id.clone(),
+            display_name: u.display_name.clone(),
+            title: u.title.clone(),
+            online: u.online,
+            dnd_snoozed: u.dnd_snoozed,
+            is_bot: u.is_bot,
+            avatar_data_url: self.avatar_cache.get(&u.id).cloned(),
+            status_emoji: u.status_emoji.clone(),
+            status_text: u.status_text.clone(),
+        })
+    }
+
+    /// Applies synced Slack sections while preserving locally created custom sections
+    /// and existing per-section filter/sort preferences.
+    pub fn apply_synced_sections(&mut self, cfg: SyncedSectionConfig) {
+        let prev_by_id: BTreeMap<String, SidebarSection> = self
+            .persisted
+            .sections
+            .iter()
+            .map(|s| (s.id.clone(), s.clone()))
+            .collect();
+        let local_custom: Vec<SidebarSection> = self
+            .persisted
+            .sections
+            .iter()
+            .filter(|s| s.source == SectionSource::Local && s.kind == SectionType::Standard)
+            .cloned()
+            .collect();
+
+        let mut merged = Vec::with_capacity(cfg.sections.len() + local_custom.len());
+        for mut sec in cfg.sections {
+            if let Some(prev) = prev_by_id.get(&sec.id) {
+                sec.filter = prev.filter;
+                sec.sort = prev.sort;
+            }
+            merged.push(sec);
+        }
+        for local in local_custom {
+            if !merged.iter().any(|s| s.id == local.id) {
+                merged.push(local);
+            }
+        }
+        self.persisted.sections = merged;
+        self.persisted.sections_source = Some(cfg.source_label);
+
+        for cid in cfg.muted_channel_ids {
+            if let Some(conv) = self.persisted.conversations.get(&cid) {
+                self.persisted.muted_keys.insert(conv.key().as_key_string());
+            } else {
+                self.persisted.muted_keys.insert(format!("ch:{cid}"));
+            }
+        }
+        self.apply_repo_channel_flags();
+    }
+
+    pub fn ensure_default_sections(&mut self) {
+        if !self.persisted.sections.is_empty() {
+            return;
+        }
+        self.persisted.sections = vec![
+            SidebarSection {
+                id: "sec_stars".into(),
+                kind: SectionType::Stars,
+                name: "Starred".into(),
+                emoji: None,
+                channel_ids: Vec::new(),
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Alpha,
+                source: SectionSource::Local,
+            },
+            SidebarSection {
+                id: "sec_ext".into(),
+                kind: SectionType::SlackConnect,
+                name: "External connections".into(),
+                emoji: None,
+                channel_ids: Vec::new(),
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Alpha,
+                source: SectionSource::Local,
+            },
+            SidebarSection {
+                id: "sec_channels".into(),
+                kind: SectionType::Channels,
+                name: "Channels".into(),
+                emoji: None,
+                channel_ids: Vec::new(),
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Alpha,
+                source: SectionSource::Local,
+            },
+            SidebarSection {
+                id: "sec_dms".into(),
+                kind: SectionType::DirectMessages,
+                name: "Direct messages".into(),
+                emoji: None,
+                channel_ids: Vec::new(),
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Recent,
+                source: SectionSource::Local,
+            },
+        ];
+    }
+
+    pub fn toggle_section_collapse(&mut self, section_id: &str) {
+        self.ensure_default_sections();
+        if let Some(sec) = self
+            .persisted
+            .sections
+            .iter_mut()
+            .find(|s| s.id == section_id)
+        {
+            sec.collapsed = !sec.collapsed;
+        }
+    }
+
+    pub fn set_section_filter(&mut self, section_id: &str, filter: SectionFilter) {
+        self.ensure_default_sections();
+        if let Some(sec) = self
+            .persisted
+            .sections
+            .iter_mut()
+            .find(|s| s.id == section_id)
+        {
+            sec.filter = filter;
+        }
+    }
+
+    pub fn set_section_sort(&mut self, section_id: &str, sort: SectionSort) {
+        self.ensure_default_sections();
+        if let Some(sec) = self
+            .persisted
+            .sections
+            .iter_mut()
+            .find(|s| s.id == section_id)
+        {
+            sec.sort = sort;
+        }
+    }
+
+    pub fn create_section(&mut self, name: &str) -> Option<String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.ensure_default_sections();
+        let id = format!(
+            "local_sec_{}",
+            self.persisted.sections.len().saturating_add(1)
+        );
+        let insert_idx = self
+            .persisted
+            .sections
+            .iter()
+            .position(|s| s.kind == SectionType::SlackConnect || s.kind == SectionType::Channels)
+            .unwrap_or(self.persisted.sections.len());
+        self.persisted.sections.insert(
+            insert_idx,
+            SidebarSection {
+                id: id.clone(),
+                kind: SectionType::Standard,
+                name: trimmed.to_owned(),
+                emoji: None,
+                channel_ids: Vec::new(),
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Alpha,
+                source: SectionSource::Local,
+            },
+        );
+        Some(id)
+    }
+
+    pub fn rename_section(&mut self, section_id: &str, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(sec) = self
+            .persisted
+            .sections
+            .iter_mut()
+            .find(|s| s.id == section_id)
+        {
+            sec.name = trimmed.to_owned();
+        }
+    }
+
+    pub fn delete_section(&mut self, section_id: &str) {
+        self.persisted
+            .sections
+            .retain(|s| !(s.id == section_id && s.kind == SectionType::Standard));
+    }
+
+    pub fn move_channel_to_section(&mut self, channel_id: &str, target_section_id: &str) {
+        self.ensure_default_sections();
+        for sec in &mut self.persisted.sections {
+            if matches!(sec.kind, SectionType::Standard | SectionType::Stars) {
+                sec.channel_ids.retain(|id| id != channel_id);
+            }
+        }
+        if let Some(sec) = self
+            .persisted
+            .sections
+            .iter_mut()
+            .find(|s| s.id == target_section_id)
+            && matches!(
+                sec.kind,
+                SectionType::Standard | SectionType::Stars | SectionType::UserGroup
+            )
+            && !sec.channel_ids.iter().any(|id| id == channel_id)
+        {
+            sec.channel_ids.push(channel_id.to_owned());
+        }
+    }
+
+    /// Resolves the conversation keys belonging to a sidebar section (for Mark all read / Mute section).
+    pub fn keys_in_section(&self, section_id: &str) -> Vec<ConversationKey> {
+        let Some(sec) = self.persisted.sections.iter().find(|s| s.id == section_id) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        match sec.kind {
+            SectionType::Stars => {
+                for key_str in &self.persisted.pinned_keys {
+                    if let Some(k) = ConversationKey::parse(key_str) {
+                        out.push(k);
+                    }
+                }
+                for cid in &sec.channel_ids {
+                    if let Some(conv) = self.persisted.conversations.get(cid) {
+                        out.push(conv.key());
+                    }
+                }
+            }
+            SectionType::Standard | SectionType::UserGroup => {
+                for cid in &sec.channel_ids {
+                    if let Some(conv) = self.persisted.conversations.get(cid) {
+                        out.push(conv.key());
+                    }
+                }
+            }
+            SectionType::SlackConnect => {
+                for conv in self.persisted.conversations.values() {
+                    if conv.is_ext_shared || sec.channel_ids.contains(&conv.id) {
+                        out.push(conv.key());
+                    }
+                }
+            }
+            SectionType::Channels => {
+                let assigned: BTreeSet<&str> = self
+                    .persisted
+                    .sections
+                    .iter()
+                    .filter(|s| {
+                        matches!(
+                            s.kind,
+                            SectionType::Standard | SectionType::UserGroup | SectionType::Stars
+                        )
+                    })
+                    .flat_map(|s| s.channel_ids.iter().map(String::as_str))
+                    .collect();
+                for conv in self.persisted.conversations.values() {
+                    if matches!(
+                        conv.kind,
+                        ConversationKind::Channel | ConversationKind::PrivateChannel
+                    ) && !conv.is_ext_shared
+                        && !assigned.contains(conv.id.as_str())
+                    {
+                        out.push(conv.key());
+                    }
+                }
+            }
+            SectionType::DirectMessages => {
+                for conv in self.persisted.conversations.values() {
+                    if conv.kind.is_dm() {
+                        out.push(conv.key());
+                    }
+                }
+            }
+            SectionType::Threads => {
+                for th in self.persisted.threads.values() {
+                    out.push(th.key());
+                }
+            }
+        }
+        out
     }
 
     pub fn save(&self) {
@@ -506,6 +854,18 @@ impl SlackState {
             .values()
             .filter(|c| c.kind.is_dm())
             .cloned()
+            .map(|mut c| {
+                if let Some(uid) = c.peer_user_id.as_deref()
+                    && let Some(u) = self.persisted.users.get(uid)
+                {
+                    c.online = u.online;
+                    c.peer_dnd = u.dnd_snoozed;
+                    c.peer_avatar_data_url = self.avatar_cache.get(uid).cloned();
+                    c.peer_status_emoji = u.status_emoji.clone();
+                    c.peer_status_text = u.status_text.clone();
+                }
+                c
+            })
             .collect();
         dms.sort_by(|a, b| {
             b.is_pinned
@@ -549,6 +909,8 @@ impl SlackState {
             total_unread,
             active_tab_key: self.active_tab_key.clone(),
             open_tab_keys: self.open_tabs.iter().cloned().collect(),
+            sections: self.persisted.sections.clone(),
+            sections_source: self.persisted.sections_source.clone(),
             channels,
             threads,
             dms,
@@ -565,6 +927,10 @@ impl SlackState {
             .or_else(|| thread.map(|t| t.channel_name.clone()))
             .unwrap_or_else(|| format!("#{}", key.channel_id));
 
+        let peer_profile = conv
+            .and_then(|c| c.peer_user_id.as_deref())
+            .and_then(|uid| self.user_view(uid));
+
         let (title, subtitle, online) = match key.kind {
             ConversationKind::Thread => {
                 let t = thread
@@ -577,13 +943,17 @@ impl SlackState {
                 let t = conv
                     .map(Conversation::tab_title)
                     .unwrap_or_else(|| format!("@{}", key.channel_id));
-                let sub = conv.and_then(|c| {
-                    c.peer_user_id
+                let sub = peer_profile
+                    .as_ref()
+                    .and_then(|u| u.status_text.clone().or_else(|| u.title.clone()));
+                (
+                    t,
+                    sub,
+                    peer_profile
                         .as_ref()
-                        .and_then(|uid| self.persisted.users.get(uid))
-                        .and_then(|u| u.title.clone())
-                });
-                (t, sub, conv.map(|c| c.online))
+                        .map(|u| u.online)
+                        .or_else(|| conv.map(|c| c.online)),
+                )
             }
             ConversationKind::Channel | ConversationKind::PrivateChannel => {
                 let t = conv
@@ -594,12 +964,40 @@ impl SlackState {
             }
         };
 
+        let messages = self
+            .persisted
+            .messages
+            .get(&key_str)
+            .cloned()
+            .unwrap_or_default();
+
         let users = self
             .persisted
             .users
             .iter()
             .map(|(id, u)| (id.clone(), u.display_name.clone()))
             .collect();
+
+        // Include full UserView (with cached data: avatar URLs + statuses) for authors, repliers & DM peer.
+        let mut needed_uids: BTreeSet<&str> = BTreeSet::new();
+        for m in &messages {
+            needed_uids.insert(m.user_id.as_str());
+            for ru in &m.reply_users {
+                needed_uids.insert(ru.as_str());
+            }
+        }
+        if let Some(p) = &peer_profile {
+            needed_uids.insert(p.id.as_str());
+        }
+        if let Some(ws) = &self.persisted.workspace {
+            needed_uids.insert(ws.user_id.as_str());
+        }
+        let mut user_profiles = BTreeMap::new();
+        for uid in needed_uids {
+            if let Some(view) = self.user_view(uid) {
+                user_profiles.insert(uid.to_owned(), view);
+            }
+        }
 
         TabSnapshot {
             tab_key: key_str.clone(),
@@ -611,6 +1009,7 @@ impl SlackState {
             title,
             subtitle,
             online,
+            peer_profile,
             is_pinned: self.persisted.pinned_keys.contains(&key_str),
             is_muted: self.persisted.muted_keys.contains(&key_str),
             demo_mode: self.persisted.demo_mode,
@@ -627,12 +1026,7 @@ impl SlackState {
                 .workspace
                 .as_ref()
                 .map(|w| w.team_url.clone()),
-            messages: self
-                .persisted
-                .messages
-                .get(&key_str)
-                .cloned()
-                .unwrap_or_default(),
+            messages,
             draft: self
                 .persisted
                 .drafts
@@ -640,6 +1034,7 @@ impl SlackState {
                 .cloned()
                 .unwrap_or_default(),
             users,
+            user_profiles,
             last_error: self.last_error.clone(),
         }
     }
@@ -667,6 +1062,12 @@ impl SlackState {
                 title: Some("Staff Engineer".into()),
                 online: true,
                 is_bot: false,
+                avatar_url: None,
+                status_emoji: Some(":computer:".into()),
+                status_text: Some("Coding in OpenIDEA".into()),
+                status_expiration: None,
+                dnd_snoozed: false,
+                profile_enriched: true,
             },
             UserProfile {
                 id: "U_ALEX".into(),
@@ -675,6 +1076,12 @@ impl SlackState {
                 title: Some("Backend Lead".into()),
                 online: true,
                 is_bot: false,
+                avatar_url: None,
+                status_emoji: Some(":speech_balloon:".into()),
+                status_text: Some("In a design review".into()),
+                status_expiration: None,
+                dnd_snoozed: false,
+                profile_enriched: true,
             },
             UserProfile {
                 id: "U_MAYA".into(),
@@ -683,6 +1090,12 @@ impl SlackState {
                 title: Some("SRE On-Call".into()),
                 online: true,
                 is_bot: false,
+                avatar_url: None,
+                status_emoji: Some(":headphones:".into()),
+                status_text: Some("On-call triage".into()),
+                status_expiration: None,
+                dnd_snoozed: false,
+                profile_enriched: true,
             },
             UserProfile {
                 id: "U_SAM".into(),
@@ -691,6 +1104,12 @@ impl SlackState {
                 title: Some("Payments Engineer".into()),
                 online: false,
                 is_bot: false,
+                avatar_url: None,
+                status_emoji: Some(":palm_tree:".into()),
+                status_text: Some("PTO — back Monday".into()),
+                status_expiration: None,
+                dnd_snoozed: true,
+                profile_enriched: true,
             },
         ];
         self.persisted.users.clear();
@@ -720,6 +1139,11 @@ impl SlackState {
                     Some("1765392420.000300".into())
                 } else {
                     None
+                },
+                reply_users: if replies > 0 {
+                    vec!["U_ALEX".into(), "U_MAYA".into()]
+                } else {
+                    Vec::new()
                 },
                 reactions: if replies > 0 {
                     vec![Reaction {
@@ -751,6 +1175,11 @@ impl SlackState {
                 purpose: None,
                 peer_user_id: None,
                 online: false,
+                peer_dnd: false,
+                peer_avatar_data_url: None,
+                peer_status_emoji: None,
+                peer_status_text: None,
+                is_ext_shared: false,
                 unread_count: 2,
                 mention_count: 1,
                 last_read_ts: Some("1765392000.000100".into()),
@@ -769,6 +1198,11 @@ impl SlackState {
                 purpose: None,
                 peer_user_id: None,
                 online: false,
+                peer_dnd: false,
+                peer_avatar_data_url: None,
+                peer_status_emoji: None,
+                peer_status_text: None,
+                is_ext_shared: false,
                 unread_count: 1,
                 mention_count: 0,
                 last_read_ts: None,
@@ -787,6 +1221,11 @@ impl SlackState {
                 purpose: None,
                 peer_user_id: Some("U_ALEX".into()),
                 online: true,
+                peer_dnd: false,
+                peer_avatar_data_url: None,
+                peer_status_emoji: Some(":speech_balloon:".into()),
+                peer_status_text: Some("In a design review".into()),
+                is_ext_shared: false,
                 unread_count: 1,
                 mention_count: 1,
                 last_read_ts: None,
@@ -805,6 +1244,11 @@ impl SlackState {
                 purpose: None,
                 peer_user_id: Some("U_SAM".into()),
                 online: false,
+                peer_dnd: true,
+                peer_avatar_data_url: None,
+                peer_status_emoji: Some(":palm_tree:".into()),
+                peer_status_text: Some("PTO — back Monday".into()),
+                is_ext_shared: false,
                 unread_count: 0,
                 mention_count: 0,
                 last_read_ts: Some("1765391000.000100".into()),
@@ -816,6 +1260,54 @@ impl SlackState {
                 member_count: Some(2),
             },
         ];
+
+        self.persisted.sections = vec![
+            SidebarSection {
+                id: "demo_stars".into(),
+                kind: SectionType::Stars,
+                name: "Starred".into(),
+                emoji: None,
+                channel_ids: Vec::new(),
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Alpha,
+                source: SectionSource::Local,
+            },
+            SidebarSection {
+                id: "demo_mychannels".into(),
+                kind: SectionType::Standard,
+                name: "MyChannels".into(),
+                emoji: None,
+                channel_ids: vec!["C_ALERTS".into()],
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Alpha,
+                source: SectionSource::Local,
+            },
+            SidebarSection {
+                id: "demo_channels".into(),
+                kind: SectionType::Channels,
+                name: "Channels".into(),
+                emoji: None,
+                channel_ids: Vec::new(),
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Alpha,
+                source: SectionSource::Local,
+            },
+            SidebarSection {
+                id: "demo_dms".into(),
+                kind: SectionType::DirectMessages,
+                name: "Direct messages".into(),
+                emoji: None,
+                channel_ids: Vec::new(),
+                collapsed: false,
+                filter: SectionFilter::All,
+                sort: SectionSort::Recent,
+                source: SectionSource::Local,
+            },
+        ];
+        self.persisted.sections_source = Some("Demo".into());
 
         self.persisted.pinned_keys.insert("ch:C_ALERTS".into());
         self.persisted.pinned_keys.insert("dm:D_ALEX".into());
