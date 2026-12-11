@@ -361,6 +361,9 @@ pub fn list_conversations(
         users,
         &mut by_id,
     ) {
+        if matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired() {
+            return Err(err);
+        }
         last_err = Some(err);
     }
 
@@ -374,35 +377,52 @@ pub fn list_conversations(
             Some(tid.as_str()),
             users,
             &mut by_id,
-        ) && last_err.is_none()
-        {
-            last_err = Some(err);
+        ) {
+            if matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired() {
+                return Err(err);
+            }
+            if last_err.is_none() {
+                last_err = Some(err);
+            }
         }
     }
 
     // 3. If no DMs were returned yet on Enterprise Grid, fetch `im,mpim` at the org level (no `team_id`).
-    if !by_id.values().any(|c| c.kind.is_dm()) {
-        let _ = collect_conversations(
+    if !by_id.values().any(|c| c.kind.is_dm())
+        && let Err(err) = collect_conversations(
             workspace_host,
             "users.conversations",
             "im,mpim",
             None,
             users,
             &mut by_id,
-        );
+        )
+        && (matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired())
+    {
+        return Err(err);
     }
 
     // 4. Fallback to `conversations.list` if `users.conversations` yielded nothing.
     if by_id.is_empty() {
-        let mut fallback_ok = collect_conversations(
+        let mut fallback_ok = match collect_conversations(
             workspace_host,
             "conversations.list",
             "public_channel,private_channel,im,mpim",
             None,
             users,
             &mut by_id,
-        )
-        .is_ok();
+        ) {
+            Ok(_) => true,
+            Err(err)
+                if matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired() =>
+            {
+                return Err(err);
+            }
+            Err(err) => {
+                last_err = Some(err);
+                false
+            }
+        };
         for tid in &team_ids {
             match collect_conversations(
                 workspace_host,
@@ -413,6 +433,12 @@ pub fn list_conversations(
                 &mut by_id,
             ) {
                 Ok(_) => fallback_ok = true,
+                Err(err)
+                    if matches!(err, SlackApiError::RateLimited { .. })
+                        || err.is_auth_expired() =>
+                {
+                    return Err(err);
+                }
                 Err(err) => last_err = Some(err),
             }
         }

@@ -358,6 +358,8 @@ impl SlackPlugin {
         };
         // Lazily resolve DM peer profiles (`users.info`), presence (`users.getPresence`), and avatars.
         task.report(60, Some(100), Some("Resolving DM profiles & statuses"));
+        let now_sec = Self::now_epoch_sec();
+        let refresh_presence = now_sec.saturating_sub(self.state.last_presence_sync_sec) >= 300;
         let mut info_lookups = 0usize;
         let mut presence_lookups = 0usize;
         let mut dm_uids_to_hydrate: Vec<String> = Vec::new();
@@ -371,7 +373,7 @@ impl SlackPlugin {
                     .users
                     .get(uid)
                     .is_none_or(|u| !u.profile_enriched);
-                if needs_info && info_lookups < 30 {
+                if needs_info && info_lookups < 20 {
                     info_lookups += 1;
                     if let Ok(profile) = slack_api::fetch_user_info(effective_host.as_deref(), uid)
                     {
@@ -381,7 +383,8 @@ impl SlackPlugin {
                             .insert(profile.id.clone(), profile);
                     }
                 }
-                if presence_lookups < 20
+                if refresh_presence
+                    && presence_lookups < 10
                     && let Ok(online) =
                         slack_api::fetch_user_presence(effective_host.as_deref(), uid)
                 {
@@ -397,13 +400,23 @@ impl SlackPlugin {
                 }
             }
         }
+        if refresh_presence {
+            self.state.last_presence_sync_sec = now_sec;
+        }
         task.report(80, Some(100), Some("Caching profile photos & sections"));
         self.hydrate_avatars(&dm_uids_to_hydrate, 24);
         self.state.upsert_conversations(convs);
-        let _ = self.sync_slack_sections(false);
+        if self.state.persisted.sections.is_empty()
+            || now_sec.saturating_sub(self.state.last_sections_sync_sec) >= 900
+        {
+            let _ = self.sync_slack_sections(false);
+            self.state.last_sections_sync_sec = now_sec;
+        }
         self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
+        self.state.rate_limited_until_sec = 0;
+        self.state.consecutive_rate_limits = 0;
         if self.socket.is_none() {
             self.state.sync_mode = SyncMode::Polling;
         }
@@ -688,7 +701,9 @@ impl SlackPlugin {
                 uids_to_hydrate.push(ruid.clone());
             }
         }
+        let now_sec = Self::now_epoch_sec();
         if key.kind == ConversationKind::Dm
+            && now_sec.saturating_sub(self.state.last_presence_sync_sec) >= 300
             && let Some(peer_uid) = self
                 .state
                 .persisted
@@ -701,6 +716,7 @@ impl SlackPlugin {
             {
                 u.online = online;
             }
+            self.state.last_presence_sync_sec = now_sec;
             uids_to_hydrate.push(peer_uid);
         }
         task.report(75, Some(100), Some("Caching profile photos & thumbnails"));
@@ -711,6 +727,8 @@ impl SlackPlugin {
         self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
+        self.state.rate_limited_until_sec = 0;
+        self.state.consecutive_rate_limits = 0;
         self.state.save();
         Ok(changed)
     }
@@ -871,9 +889,9 @@ impl SlackPlugin {
     }
 
     /// Tier 1 adaptive polling scheduler (`events.schedule`):
-    /// - Visible tabs poll at `active_poll_interval_sec` (default 5s)
-    /// - Background/sidebar polls at `background_poll_interval_sec` (default 45s)
-    /// - Pauses active polling automatically when Tier 2 Socket Mode is connected, DND is active, or unauthenticated.
+    /// - Visible tabs poll at `active_poll_interval_sec` (default 60s, respecting Slack's 2025+ non-Marketplace 1 req/min cap)
+    /// - Background/sidebar polls at `background_poll_interval_sec` (default 300s)
+    /// - Pauses active polling automatically when Tier 2 Socket Mode is connected, session expired, or unauthenticated.
     pub fn schedule_polls(&self) {
         if self.state.persisted.demo_mode
             || !self.state.is_authenticated()
@@ -884,18 +902,26 @@ impl SlackPlugin {
             host::cancel_schedule(TIMER_BG_POLL);
             return;
         }
+        let cooldown_ms = self
+            .state
+            .rate_limited_until_sec
+            .saturating_sub(Self::now_epoch_sec())
+            .max(0) as u32
+            * 1000;
         if !self.state.visible_tabs.is_empty() {
-            let ms = self.state.settings.active_poll_interval_sec.clamp(3, 120) * 1000;
+            let ms = (self.state.settings.active_poll_interval_sec.clamp(3, 300) * 1000)
+                .max(cooldown_ms);
             let _ = host::schedule(TIMER_ACTIVE_POLL, ms);
         } else {
             host::cancel_schedule(TIMER_ACTIVE_POLL);
         }
-        let bg_ms = self
+        let bg_ms = (self
             .state
             .settings
             .background_poll_interval_sec
-            .clamp(15, 300)
-            * 1000;
+            .clamp(15, 900)
+            * 1000)
+            .max(cooldown_ms);
         let _ = host::schedule(TIMER_BG_POLL, bg_ms);
     }
 
@@ -922,14 +948,28 @@ impl SlackPlugin {
     fn handle_api_error(&mut self, err: SlackApiError) {
         match err {
             SlackApiError::RateLimited { retry_after_sec } => {
+                self.state.consecutive_rate_limits =
+                    self.state.consecutive_rate_limits.saturating_add(1);
+                let exp_floor = if self.state.consecutive_rate_limits <= 1 {
+                    retry_after_sec
+                } else {
+                    30u32.saturating_mul(1u32 << (self.state.consecutive_rate_limits - 2).min(3))
+                };
+                let backoff_sec = retry_after_sec.max(exp_floor).clamp(5, 300);
+                self.state.rate_limited_until_sec =
+                    Self::now_epoch_sec().saturating_add(i64::from(backoff_sec));
                 self.state.rate_limited_hint =
-                    Some(format!("Rate limited ({retry_after_sec}s backoff)"));
+                    Some(format!("Rate limited ({backoff_sec}s backoff)"));
                 self.state.last_error = Some(format!(
-                    "Rate limited by Slack — retrying in {retry_after_sec}s"
+                    "Rate limited by Slack — retrying in {backoff_sec}s"
                 ));
-                let backoff_ms = retry_after_sec.clamp(5, 300) * 1000;
-                let _ = host::schedule(TIMER_ACTIVE_POLL, backoff_ms);
-                let _ = host::schedule(TIMER_BG_POLL, backoff_ms.max(30_000));
+                let backoff_ms = backoff_sec * 1000;
+                if !self.state.visible_tabs.is_empty() {
+                    let _ = host::schedule(TIMER_ACTIVE_POLL, backoff_ms);
+                } else {
+                    host::cancel_schedule(TIMER_ACTIVE_POLL);
+                }
+                let _ = host::schedule(TIMER_BG_POLL, backoff_ms.max(60_000));
             }
             other if other.is_auth_expired() => {
                 let first = !self.state.auth_expired;
@@ -3016,10 +3056,14 @@ impl SlackPlugin {
 
     fn handle_timer_event(&mut self, id: &str) {
         if id == TIMER_ACTIVE_POLL {
+            // Poll at most one visible tab per tick (limit=15, matching Slack's 2025+ non-Marketplace
+            // history rate limits) so multiple open split tabs never burst HTTP 429s.
             let visible: Vec<String> = self.state.visible_tabs.iter().cloned().collect();
-            for key_str in visible {
-                if let Some(key) = ConversationKey::parse(&key_str) {
-                    match self.sync_conversation(&key, 40) {
+            if !visible.is_empty() {
+                let idx = self.state.active_poll_cursor % visible.len();
+                self.state.active_poll_cursor = idx.wrapping_add(1);
+                if let Some(key) = ConversationKey::parse(&visible[idx]) {
+                    match self.sync_conversation(&key, 15) {
                         Ok(true) => self.push_tab_snapshot(&key),
                         Ok(false) => {}
                         Err(err) => {
@@ -3036,17 +3080,22 @@ impl SlackPlugin {
         } else if id == TIMER_UNFURL_REFRESH {
             if let Some(key_str) = self.state.pending_unfurl_key.take()
                 && let Some(key) = ConversationKey::parse(&key_str)
-                && self.sync_conversation(&key, 20).is_ok()
+                && self.sync_conversation(&key, 15).is_ok()
             {
                 self.push_tab_snapshot(&key);
             }
         } else if id == TIMER_BG_POLL {
+            let mut rate_limited_or_expired = false;
             if let Err(err) = self.sync_workspace() {
+                rate_limited_or_expired =
+                    matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired();
                 self.handle_api_error(err);
             }
             self.push_sidebar_snapshot();
             self.refresh_chrome();
-            self.schedule_polls();
+            if !rate_limited_or_expired {
+                self.schedule_polls();
+            }
         }
     }
 }

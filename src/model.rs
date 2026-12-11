@@ -524,8 +524,8 @@ impl Default for PluginSettings {
         Self {
             workspace_host: String::new(),
             repo_channels: Vec::new(),
-            active_poll_interval_sec: 5,
-            background_poll_interval_sec: 45,
+            active_poll_interval_sec: 60,
+            background_poll_interval_sec: 300,
             enable_socket_mode: false,
             badge_mode: BadgeMode::Mentions,
             redact_secrets_on_share: true,

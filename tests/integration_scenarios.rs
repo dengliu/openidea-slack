@@ -454,6 +454,16 @@ fn scenario_4_tier1_adaptive_polling_and_http_429_rate_limit_backoff() {
             .contains("22s")
     );
 
+    // Consecutive 429 escalates backoff exponentially (30s floor on 2nd hit) instead of hammering Slack every 10-22s!
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "timer".into(),
+            data: r#""slack-poll-active""#.into(),
+        }],
+        &inv,
+    );
+    assert_eq!(host.timers().get("slack-poll-active"), Some(&30_000));
+
     // Closing the tab cancels the active poll timer.
     plugin
         .handle("channel", ViewEvent::from_tab_closed("ch:C1"), &inv)

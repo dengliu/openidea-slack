@@ -15,14 +15,14 @@
     "activePollIntervalSec": {
       "type": "integer",
       "title": "Active Tab Poll Interval (seconds)",
-      "description": "Tier 1 REST polling cadence for the currently visible conversation tab (3–120 seconds).",
-      "default": 5
+      "description": "Tier 1 REST polling cadence for the currently visible conversation tab (default 60s to respect Slack's 1 req/min history limit for non-Marketplace OAuth apps; 3–300 seconds).",
+      "default": 60
     },
     "backgroundPollIntervalSec": {
       "type": "integer",
       "title": "Background Sync Interval (seconds)",
-      "description": "Tier 1 REST polling cadence for pinned/repo channels and unread counts (15–300 seconds).",
-      "default": 45
+      "description": "Tier 1 REST polling cadence for channels, DMs, and unread counts (default 300s to stay well under Slack Tier 2 rate limits; 15–900 seconds).",
+      "default": 300
     },
     "enableSocketMode": {
       "type": "boolean",
