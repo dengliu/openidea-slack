@@ -326,5 +326,21 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     expect(screen.getByTitle("Jump to Slack Resources")).toHaveClass("canvas-section-chip");
     expect(screen.getByTitle("Jump to Linear Support Requests")).toHaveClass("canvas-section-chip");
     expect(screen.queryByText("F09QHHRL2M8")).not.toBeInTheDocument();
+
+    // Folded minimap TOC starts collapsed with progress ticks, unfolds on hover, and tracks active heading.
+    const nav = screen.getByRole("navigation", { name: "Document outline" });
+    expect(nav).toHaveAttribute("data-expanded", "false");
+    const ticks = nav.querySelectorAll(".canvas-outline-tick");
+    expect(ticks.length).toBeGreaterThanOrEqual(4);
+    expect(ticks[0]).toHaveClass("active");
+
+    await user.hover(nav);
+    expect(nav).toHaveAttribute("data-expanded", "true");
+    await user.click(screen.getByTitle("Jump to Linear Support Requests"));
+    const updatedTicks = nav.querySelectorAll(".canvas-outline-tick");
+    expect(updatedTicks[0]).toHaveClass("passed");
+    expect(updatedTicks[updatedTicks.length - 1]).toHaveClass("active");
+    await user.unhover(nav);
+    expect(nav).toHaveAttribute("data-expanded", "false");
   });
 });

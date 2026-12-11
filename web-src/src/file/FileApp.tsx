@@ -104,7 +104,11 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [activeOutlineIdx, setActiveOutlineIdx] = useState(0);
+  const [outlineExpanded, setOutlineExpanded] = useState(false);
+  const scrollBodyRef = useRef<HTMLDivElement>(null);
   const docBodyRef = useRef<HTMLDivElement>(null);
+  const outlinePopoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     window.openidea?.onMessage((raw) => {
@@ -224,9 +228,67 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
     return [];
   }, [snapshot?.contentHtml, snapshot?.contentMarkdown]);
 
+  // Track scroll position in `.file-tab-body` so the folded minimap TOC shows live progress.
+  useEffect(() => {
+    const scroller = scrollBodyRef.current;
+    const root = docBodyRef.current;
+    if (!scroller || !root || outline.length <= 1) return;
+
+    let rafId: number | null = null;
+    const computeActive = () => {
+      rafId = null;
+      const headings = Array.from(root.querySelectorAll<HTMLElement>("[data-outline-idx], h1, h2, h3, h4"));
+      if (headings.length === 0) return;
+      if (scroller.scrollTop <= 4) {
+        setActiveOutlineIdx(0);
+        return;
+      }
+      const scrollerRect = scroller.getBoundingClientRect();
+      // If scrolled to the very bottom, mark the final heading active.
+      if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8 && scroller.scrollTop > 0) {
+        setActiveOutlineIdx(outline.length - 1);
+        return;
+      }
+      const threshold = scrollerRect.top + 96;
+      let current = 0;
+      for (let i = 0; i < headings.length; i++) {
+        const el = headings[i]!;
+        const idxAttr = el.getAttribute("data-outline-idx");
+        const idx = idxAttr !== null ? Number(idxAttr) : i;
+        if (el.getBoundingClientRect().top <= threshold) {
+          current = Number.isFinite(idx) ? idx : i;
+        } else {
+          break;
+        }
+      }
+      setActiveOutlineIdx(Math.max(0, Math.min(outline.length - 1, current)));
+    };
+
+    const onScroll = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(computeActive);
+    };
+
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    computeActive();
+    return () => {
+      scroller.removeEventListener("scroll", onScroll);
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+    };
+  }, [outline, snapshot?.file.id]);
+
+  // Center the active heading inside the unfolded TOC popover when hovering.
+  useEffect(() => {
+    if (!outlineExpanded) return;
+    const pop = outlinePopoverRef.current;
+    const activeBtn = pop?.querySelector<HTMLElement>(".canvas-outline-item.active");
+    activeBtn?.scrollIntoView?.({ block: "nearest" });
+  }, [outlineExpanded, activeOutlineIdx]);
+
   const jumpToHeading = (headingIndex: number) => {
     const root = docBodyRef.current;
     if (!root) return;
+    setActiveOutlineIdx(headingIndex);
     const byAttr = root.querySelector(`[data-outline-idx="${headingIndex}"]`);
     const target = byAttr ?? root.querySelectorAll("h1, h2, h3, h4")[headingIndex];
     target?.scrollIntoView?.({ behavior: "smooth", block: "start" });
@@ -421,7 +483,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
         </div>
       )}
 
-      <div className="file-tab-body">
+      <div className="file-tab-body" ref={scrollBodyRef}>
         {snapshot.loading ? (
           <div className="empty-state">Loading {file.isCanvas ? "Canvas" : "file"} content…</div>
         ) : editing ? (
@@ -457,19 +519,55 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
         ) : snapshot.contentHtml || snapshot.contentMarkdown ? (
           <div className="canvas-layout">
             {outline.length > 1 && (
-              <nav className="canvas-outline" aria-label="Document outline">
-                <div className="canvas-outline-title">Outline</div>
-                {outline.map((h) => (
-                  <button
-                    key={`${h.index}:${h.text}`}
-                    type="button"
-                    className={`canvas-outline-item level-${h.level}`}
-                    title={h.text}
-                    onClick={() => jumpToHeading(h.index)}
-                  >
-                    <EmojiText text={h.text} customEmojis={snapshot.customEmojis} />
-                  </button>
-                ))}
+              <nav
+                className={`canvas-outline-dock ${outlineExpanded ? "expanded" : ""}`}
+                aria-label="Document outline"
+                data-expanded={outlineExpanded ? "true" : "false"}
+                onMouseEnter={() => setOutlineExpanded(true)}
+                onMouseLeave={() => setOutlineExpanded(false)}
+                onFocus={() => setOutlineExpanded(true)}
+                onBlur={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setOutlineExpanded(false);
+                  }
+                }}
+              >
+                <div className="canvas-outline-rail" aria-hidden="true">
+                  {outline.map((h) => {
+                    const stateCls =
+                      h.index === activeOutlineIdx
+                        ? "active"
+                        : h.index < activeOutlineIdx
+                          ? "passed"
+                          : "upcoming";
+                    return (
+                      <span
+                        key={`tick-${h.index}`}
+                        className={`canvas-outline-tick level-${h.level} ${stateCls}`}
+                      />
+                    );
+                  })}
+                </div>
+                <div className="canvas-outline-popover" ref={outlinePopoverRef}>
+                  {outline.map((h) => (
+                    <button
+                      key={`${h.index}:${h.text}`}
+                      type="button"
+                      className={`canvas-outline-item level-${h.level} ${
+                        h.index === activeOutlineIdx
+                          ? "active"
+                          : h.index < activeOutlineIdx
+                            ? "passed"
+                            : ""
+                      }`}
+                      aria-current={h.index === activeOutlineIdx ? "location" : undefined}
+                      title={h.text}
+                      onClick={() => jumpToHeading(h.index)}
+                    >
+                      <EmojiText text={h.text} customEmojis={snapshot.customEmojis} />
+                    </button>
+                  ))}
+                </div>
               </nav>
             )}
             <div className="canvas-main-col">
