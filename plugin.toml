@@ -85,6 +85,11 @@ label = "Datadog OAuth 2.1 Access Token (auto-managed)"
 description = "Datadog OAuth 2.1 access token stored in OS Keychain via inline browser authorization (injected strictly as Bearer header on egress to Datadog; never readable by plugin code)."
 
 [[contributes.secrets]]
+name = "datadog_refresh_token"
+label = "Datadog OAuth 2.1 Refresh Token (auto-managed)"
+description = "Automatically stored Datadog OAuth 2.1 refresh token used to silently renew expired Datadog access tokens."
+
+[[contributes.secrets]]
 name = "datadog_api_key"
 label = "Datadog API Key (legacy optional fallback)"
 description = "Optional Datadog API key stored in OS Keychain."

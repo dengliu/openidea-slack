@@ -47,6 +47,7 @@ fn slack_host() -> MockHost {
     host.declare_secret("slack_oauth_client_secret");
     host.declare_secret("github_token");
     host.declare_secret("datadog_oauth_token");
+    host.declare_secret("datadog_refresh_token");
     host.declare_secret("datadog_api_key");
     host.declare_secret("datadog_app_key");
     host
@@ -3448,4 +3449,252 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         .rfind(|v| v["type"] == "linkPreview")
         .unwrap();
     assert_eq!(reauth_card["preview"]["authProvider"], "datadog");
+}
+
+#[test]
+fn scenario_23_slack_and_datadog_oauth_token_expired_auto_refresh_and_reauth_fallback() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let host = slack_host();
+    let old_slack_token = ["xoxe", "xoxp", "expired-12h"].join(".");
+    let fresh_slack_token = ["xoxe", "xoxp", "refreshed-fresh"].join(".");
+    let old_refresh = ["xoxe", "1", "slack-refresh-v1"].join("-");
+    let rotated_refresh = ["xoxe", "1", "slack-refresh-v2"].join("-");
+
+    host.set_secret("slack_user_token", &old_slack_token);
+    host.set_secret("slack_refresh_token", &old_refresh);
+    host.set_setting("oauthClientId", r#""10234547377239.10949980627175""#);
+    host.set_setting("oauthFlow", r#""pkce""#);
+
+    let fail_refresh = std::sync::Arc::new(AtomicBool::new(false));
+    let fail_refresh_c = fail_refresh.clone();
+    let old_slack_c = old_slack_token.clone();
+    let fresh_slack_c = fresh_slack_token.clone();
+    let rotated_refresh_c = rotated_refresh.clone();
+    let old_refresh_c = old_refresh.clone();
+
+    let dd_old_at = ["dd_at_", "expired_1h"].concat();
+    let dd_new_at = ["dd_at_", "refreshed_1h"].concat();
+    let dd_old_at_c = dd_old_at.clone();
+    let dd_new_at_c = dd_new_at.clone();
+
+    host.on_fetch(move |req| {
+        if req.url == "https://slack.com/api/oauth.v2.user.access" {
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+            assert!(body.contains("grant_type=refresh_token"), "{body}");
+            assert!(
+                body.contains("client_id=10234547377239.10949980627175"),
+                "{body}"
+            );
+            assert!(
+                body.contains(&format!("refresh_token={old_refresh_c}"))
+                    || body.contains("refresh_token={{secret:slack_refresh_token}}"),
+                "{body}"
+            );
+            if fail_refresh_c.load(Ordering::SeqCst) {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "invalid_refresh_token"
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "access_token": fresh_slack_c,
+                "refresh_token": rotated_refresh_c,
+                "expires_in": 43200
+            })));
+        }
+        if req.url.ends_with("/auth.test") {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if auth == format!("Bearer {old_slack_c}") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "token_expired"
+                })));
+            }
+            assert_eq!(auth, format!("Bearer {fresh_slack_c}"));
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "E06TQF57079",
+                "enterprise_id": "E06TQF57079",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/auth.teams.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "teams": [{"id": "T_MAI", "name": "Microsoft AI"}]
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_ENG", "name": "eng", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "messages": []})));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        if req.url == "https://us3.datadoghq.com/api/v2/oauth2/token" {
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+            assert!(body.contains("grant_type=refresh_token"), "{body}");
+            assert!(body.contains("client_id=dd-client-1"), "{body}");
+            assert!(
+                body.contains("refresh_token=dd-refresh-v1")
+                    || body.contains("refresh_token={{secret:datadog_refresh_token}}"),
+                "{body}"
+            );
+            return Ok(json_ok(serde_json::json!({
+                "access_token": dd_new_at_c,
+                "refresh_token": "dd-refresh-v2",
+                "token_type": "Bearer"
+            })));
+        }
+        if req
+            .url
+            .starts_with("https://mcp.us3.datadoghq.com/api/unstable/mcp-server/mcp")
+        {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if auth == format!("Bearer {dd_old_at_c}") {
+                return Ok(HttpResponse {
+                    status: 401,
+                    headers: vec![],
+                    body: b"{\"errors\":[\"Unauthorized\"]}".to_vec(),
+                });
+            }
+            assert_eq!(auth, format!("Bearer {dd_new_at_c}"));
+            let rpc: Value =
+                serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            let method = rpc["method"].as_str().unwrap_or("");
+            if method == "initialize" {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Mcp-Session-Id".into(), "dd-sess-fresh".into()),
+                    ],
+                    body: serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}})
+                        .to_string()
+                        .into_bytes(),
+                });
+            }
+            if method == "tools/list" {
+                return Ok(json_ok(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": { "tools": [] }
+                })));
+            }
+            if method == "tools/call" {
+                return Ok(json_ok(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": rpc["id"],
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": serde_json::json!({
+                                "monitors": [{
+                                    "id": 777,
+                                    "name": "Refreshed Monitor OK",
+                                    "overall_state": "OK",
+                                    "type": "metric alert"
+                                }]
+                            }).to_string()
+                        }]
+                    }
+                })));
+            }
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    // 1. Slack token_expired triggers transparent OAuth refresh + retry -> zero error!
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let snap = plugin.state.sidebar_snapshot();
+    assert!(!snap.auth_expired);
+    assert!(snap.last_error.is_none());
+    assert_eq!(snap.workspace.as_ref().unwrap().team_name, "Microsoft AI");
+    assert!(plugin.state.persisted.slack_token_expires_at.is_some());
+
+    // 2. Datadog 401 triggers transparent OAuth 2.1 refresh via `datadog_refresh_token` -> succeeds!
+    host.set_secret("datadog_oauth_token", &dd_old_at);
+    host.set_secret("datadog_refresh_token", "dd-refresh-v1");
+    plugin.state.persisted.datadog_oauth =
+        Some(openidea_plugin_dengliu_slack::model::DatadogOAuthMeta {
+            site: "us3.datadoghq.com".into(),
+            client_id: "dd-client-1".into(),
+            token_endpoint: "https://us3.datadoghq.com/api/v2/oauth2/token".into(),
+            mcp_endpoint: "https://mcp.us3.datadoghq.com/api/unstable/mcp-server/mcp".into(),
+        });
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_ENG"))
+        .unwrap();
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_ENG",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://msi.datadoghq.com/monitors/777"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let dd_card = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(dd_card["preview"]["title"], "Refreshed Monitor OK");
+    assert!(dd_card["preview"]["authProvider"].is_null());
+
+    // 3. When refresh fails (e.g. revoked refresh token or older host), preserve `slack_refresh_token`,
+    // set `auth_expired = true`, surface actionable Re-sign In message, and pause polling!
+    host.set_secret("slack_user_token", &old_slack_token);
+    host.set_secret("slack_refresh_token", &old_refresh);
+    fail_refresh.store(true, Ordering::SeqCst);
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"refresh"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    let expired_snap = plugin.state.sidebar_snapshot();
+    assert!(expired_snap.auth_expired);
+    assert!(
+        expired_snap
+            .last_error
+            .as_deref()
+            .is_some_and(|m| m.contains("Re-sign In"))
+    );
+    assert!(
+        openidea_plugin::host::secret_is_set("slack_refresh_token"),
+        "must preserve refresh token across failed attempts / older host builds"
+    );
 }

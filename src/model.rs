@@ -563,6 +563,8 @@ pub struct SidebarSnapshot {
     pub dnd_enabled: bool,
     pub rate_limited_until_hint: Option<String>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub auth_expired: bool,
     pub workspace: Option<WorkspaceInfo>,
     pub total_mentions: u32,
     pub total_unread: u32,
@@ -605,6 +607,8 @@ pub struct TabSnapshot {
     #[serde(default)]
     pub chat_font_size: Option<u8>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub auth_expired: bool,
 }
 
 #[cfg(test)]

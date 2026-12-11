@@ -11,6 +11,7 @@ use serde_json::Value;
 
 pub const SECRET_GITHUB_TOKEN: &str = "github_token";
 pub const SECRET_DATADOG_OAUTH_TOKEN: &str = "datadog_oauth_token";
+pub const SECRET_DATADOG_REFRESH_TOKEN: &str = "datadog_refresh_token";
 pub const SECRET_DATADOG_API_KEY: &str = "datadog_api_key";
 pub const SECRET_DATADOG_APP_KEY: &str = "datadog_app_key";
 
@@ -855,6 +856,76 @@ pub fn exchange_datadog_oauth_code(
     })
 }
 
+/// Silently refreshes an expired Datadog OAuth 2.1 access token using `{{secret:datadog_refresh_token}}`
+/// (expanded on egress by the OpenIDEA host without exposing the refresh token to plugin memory).
+pub fn refresh_datadog_oauth_token(meta: &DatadogOAuthMeta) -> Result<DatadogOAuthToken, String> {
+    if !is_trusted_datadog_https_url(&meta.token_endpoint)
+        || meta.client_id.is_empty()
+        || !host::secret_is_set(SECRET_DATADOG_REFRESH_TOKEN)
+    {
+        return Err("Datadog refresh token unavailable.".into());
+    }
+    let mut body = format!(
+        "grant_type=refresh_token&client_id={}&refresh_token={{{{secret:{SECRET_DATADOG_REFRESH_TOKEN}}}}}",
+        crate::slack_api::url_encode(&meta.client_id),
+    );
+    if !meta.mcp_endpoint.is_empty() {
+        body.push_str("&resource=");
+        body.push_str(&crate::slack_api::url_encode(&meta.mcp_endpoint));
+    }
+    let resp = host::fetch(&HttpRequest {
+        method: "POST".into(),
+        url: meta.token_endpoint.clone(),
+        headers: vec![
+            (
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ),
+            ("Accept".into(), "application/json".into()),
+        ],
+        body: Some(body.into_bytes()),
+        timeout_ms: Some(10_000),
+    })
+    .map_err(|e| format!("Datadog OAuth refresh failed: {e:?}"))?;
+
+    if resp.status >= 400 {
+        return Err(format!(
+            "Datadog OAuth refresh returned HTTP {}.",
+            resp.status
+        ));
+    }
+    let json: Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("Invalid Datadog refresh JSON: {e}"))?;
+    let access_token = json["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Datadog refresh response missing access_token.".to_owned())?
+        .to_owned();
+    let refresh_token = json["refresh_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(DatadogOAuthToken {
+        access_token,
+        refresh_token,
+    })
+}
+
+fn try_refresh_datadog_oauth_in_keychain(meta: &DatadogOAuthMeta) -> bool {
+    match refresh_datadog_oauth_token(meta) {
+        Ok(tok) => {
+            if host::secret_set(SECRET_DATADOG_OAUTH_TOKEN, &tok.access_token).is_err() {
+                return false;
+            }
+            if let Some(refresh) = &tok.refresh_token {
+                let _ = host::secret_set(SECRET_DATADOG_REFRESH_TOKEN, refresh);
+            }
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn effective_datadog_meta(
     host_name: &str,
     configured_site: &str,
@@ -1345,6 +1416,15 @@ fn ensure_widgets_toolset(endpoint: &str) -> String {
 
 impl McpSession {
     fn connect(meta: &DatadogOAuthMeta) -> Result<Self, DatadogErr> {
+        match Self::try_connect(meta) {
+            Err(DatadogErr::Auth) if try_refresh_datadog_oauth_in_keychain(meta) => {
+                Self::try_connect(meta)
+            }
+            other => other,
+        }
+    }
+
+    fn try_connect(meta: &DatadogOAuthMeta) -> Result<Self, DatadogErr> {
         if !is_trusted_datadog_https_url(&meta.mcp_endpoint) {
             return Err(DatadogErr::Other);
         }

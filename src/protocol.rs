@@ -155,6 +155,7 @@ pub enum TabCommand {
     TogglePin,
     ToggleMute,
     MarkRead,
+    ReauthorizeSlack,
     OpenInSlack {
         url: Option<String>,
     },

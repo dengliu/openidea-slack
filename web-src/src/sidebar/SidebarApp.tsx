@@ -447,8 +447,9 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     );
   }
 
-  const syncPill =
-    snapshot.syncMode === "socketMode"
+  const syncPill = snapshot.authExpired
+    ? { label: "Expired", cls: "pill warning" }
+    : snapshot.syncMode === "socketMode"
       ? { label: "Live", cls: "pill success" }
       : snapshot.syncMode === "demo"
         ? { label: "Demo", cls: "pill warning" }
@@ -537,6 +538,22 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
       {snapshot.lastError && (
         <div className="banner error" role="alert">
           <span>{snapshot.lastError}</span>
+          {snapshot.authExpired && (
+            <button
+              type="button"
+              className="btn primary"
+              disabled={Boolean(snapshot.signingIn)}
+              onClick={() =>
+                send(
+                  snapshot.oauthReady
+                    ? { op: "startOAuth", workspaceHost: snapshot.workspaceHost || null }
+                    : { op: "startSessionSignIn" },
+                )
+              }
+            >
+              {snapshot.signingIn ? "Signing in…" : "Re-sign In"}
+            </button>
+          )}
         </div>
       )}
 

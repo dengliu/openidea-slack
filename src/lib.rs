@@ -25,7 +25,8 @@ use crate::pkce::PkceChallenge;
 use crate::protocol::{SidebarCommand, SidebarOutbound, TabCommand, TabOutbound};
 use crate::provider_auth::{
     DevicePollOutcome, PendingGitHubAuth, ProviderFetchResult, SECRET_DATADOG_API_KEY,
-    SECRET_DATADOG_APP_KEY, SECRET_DATADOG_OAUTH_TOKEN, SECRET_GITHUB_TOKEN,
+    SECRET_DATADOG_APP_KEY, SECRET_DATADOG_OAUTH_TOKEN, SECRET_DATADOG_REFRESH_TOKEN,
+    SECRET_GITHUB_TOKEN,
 };
 use crate::redaction::scan_and_redact;
 use crate::slack_api::{
@@ -214,10 +215,74 @@ impl SlackPlugin {
         if !self.state.persisted.demo_mode
             && self.state.is_authenticated()
             && let Some(ts) = latest
+            && let Err(err) = slack_api::mark_read(self.workspace_host(), &key.channel_id, &ts)
+            && err.is_auth_expired()
+            && self.try_refresh_slack_oauth()
         {
             let _ = slack_api::mark_read(self.workspace_host(), &key.channel_id, &ts);
         }
         self.state.save();
+    }
+
+    fn now_epoch_sec() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0)
+    }
+
+    fn record_slack_token_expiry(&mut self, expires_in: Option<u64>) {
+        self.state.persisted.slack_token_expires_at = expires_in
+            .filter(|&s| s > 0)
+            .map(|s| Self::now_epoch_sec().saturating_add(s as i64));
+    }
+
+    /// Attempts a silent OAuth refresh using `{{secret:slack_refresh_token}}` stored in OS Keychain.
+    /// Keeps `slack_refresh_token` intact on failure so an older host without body-secret expansion
+    /// never discards a still-valid refresh token before the user upgrades.
+    pub fn try_refresh_slack_oauth(&mut self) -> bool {
+        if self.state.persisted.demo_mode
+            || host::secret_is_set(SECRET_COOKIE_D)
+            || !host::secret_is_set(SECRET_REFRESH_TOKEN)
+        {
+            return false;
+        }
+        let client_id = self.state.settings.oauth_client_id.trim().to_owned();
+        if client_id.is_empty() {
+            return false;
+        }
+        let Ok(tok) = slack_api::refresh_oauth_token(&client_id, self.state.settings.oauth_flow)
+        else {
+            return false;
+        };
+        if host::secret_set(SECRET_USER_TOKEN, &tok.access_token).is_err() {
+            return false;
+        }
+        if let Some(refresh) = &tok.refresh_token {
+            let _ = host::secret_set(SECRET_REFRESH_TOKEN, refresh);
+        }
+        self.record_slack_token_expiry(tok.expires_in);
+        self.state.auth_expired = false;
+        self.state.last_error = None;
+        self.state.save();
+        true
+    }
+
+    fn maybe_proactively_refresh_slack_oauth(&mut self) {
+        if let Some(exp) = self.state.persisted.slack_token_expires_at
+            && exp > 0
+            && Self::now_epoch_sec().saturating_add(600) >= exp
+        {
+            let _ = self.try_refresh_slack_oauth();
+        }
+    }
+
+    fn push_all_open_tab_snapshots(&self) {
+        for raw in &self.state.open_tabs {
+            if let Some(k) = ConversationKey::parse(raw) {
+                self.push_tab_snapshot(&k);
+            }
+        }
     }
 
     pub fn sync_workspace(&mut self) -> Result<(), SlackApiError> {
@@ -228,12 +293,19 @@ impl SlackPlugin {
             self.state.sync_mode = SyncMode::Disconnected;
             return Ok(());
         }
+        self.maybe_proactively_refresh_slack_oauth();
         let task = host::begin_task("Syncing Slack…", false);
         task.report(10, Some(100), Some("Checking workspace session"));
 
         let configured_host = self.state.settings.workspace_host.trim().to_owned();
         let ws_host = (!configured_host.is_empty()).then_some(configured_host.as_str());
-        let ws = slack_api::auth_test(ws_host)?;
+        let ws = match slack_api::auth_test(ws_host) {
+            Ok(w) => w,
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                slack_api::auth_test(ws_host)?
+            }
+            Err(err) => return Err(err),
+        };
         let is_enterprise = ws.enterprise_id.is_some()
             || ws.team_id.starts_with('E')
             || host::secret_is_set(SECRET_COOKIE_D)
@@ -249,12 +321,23 @@ impl SlackPlugin {
             self.state.persisted.users = users;
         }
         task.report(35, Some(100), Some("Loading channels and direct messages"));
-        let mut convs = slack_api::list_conversations(
+        let mut convs = match slack_api::list_conversations(
             effective_host.as_deref(),
             team_id.as_deref(),
             enterprise_id.as_deref(),
             &self.state.persisted.users,
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                slack_api::list_conversations(
+                    effective_host.as_deref(),
+                    team_id.as_deref(),
+                    enterprise_id.as_deref(),
+                    &self.state.persisted.users,
+                )?
+            }
+            Err(err) => return Err(err),
+        };
         // Lazily resolve DM peer profiles (`users.info`), presence (`users.getPresence`), and avatars.
         task.report(60, Some(100), Some("Resolving DM profiles & statuses"));
         let mut info_lookups = 0usize;
@@ -300,6 +383,7 @@ impl SlackPlugin {
         self.hydrate_avatars(&dm_uids_to_hydrate, 24);
         self.state.upsert_conversations(convs);
         let _ = self.sync_slack_sections(false);
+        self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
         if self.socket.is_none() {
@@ -491,6 +575,7 @@ impl SlackPlugin {
         if self.state.persisted.demo_mode || !host::secret_is_set(SECRET_USER_TOKEN) {
             return Ok(false);
         }
+        self.maybe_proactively_refresh_slack_oauth();
         let current_uid = self
             .state
             .persisted
@@ -507,25 +592,36 @@ impl SlackPlugin {
             .unwrap_or_default();
         let effective_host = self.workspace_host().map(str::to_owned);
 
-        let mut msgs = match (&key.kind, &key.thread_ts) {
-            (ConversationKind::Thread, Some(ts)) => slack_api::fetch_replies(
-                effective_host.as_deref(),
-                &key.channel_id,
-                ts,
-                limit,
-                &self.state.persisted.users,
-                &current_uid,
-                &team_url,
-            )?,
-            _ => slack_api::fetch_history(
-                effective_host.as_deref(),
-                &key.channel_id,
-                limit,
-                None,
-                &self.state.persisted.users,
-                &current_uid,
-                &team_url,
-            )?,
+        let fetch_msgs =
+            |users: &std::collections::BTreeMap<String, crate::model::UserProfile>| match (
+                &key.kind,
+                &key.thread_ts,
+            ) {
+                (ConversationKind::Thread, Some(ts)) => slack_api::fetch_replies(
+                    effective_host.as_deref(),
+                    &key.channel_id,
+                    ts,
+                    limit,
+                    users,
+                    &current_uid,
+                    &team_url,
+                ),
+                _ => slack_api::fetch_history(
+                    effective_host.as_deref(),
+                    &key.channel_id,
+                    limit,
+                    None,
+                    users,
+                    &current_uid,
+                    &team_url,
+                ),
+            };
+        let mut msgs = match fetch_msgs(&self.state.persisted.users) {
+            Ok(m) => m,
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                fetch_msgs(&self.state.persisted.users)?
+            }
+            Err(err) => return Err(err),
         };
         // Lazily resolve unknown message authors & repliers via `users.info`, and cache avatars.
         let task = host::begin_task("Loading conversation…", false);
@@ -594,6 +690,7 @@ impl SlackPlugin {
         self.enrich_history_link_previews(&mut msgs, 4);
         self.hydrate_message_thumbnails(&msgs, 12, false);
         let changed = self.state.merge_messages(key, msgs);
+        self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
         self.state.save();
@@ -760,7 +857,10 @@ impl SlackPlugin {
     /// - Background/sidebar polls at `background_poll_interval_sec` (default 45s)
     /// - Pauses active polling automatically when Tier 2 Socket Mode is connected, DND is active, or unauthenticated.
     pub fn schedule_polls(&self) {
-        if self.state.persisted.demo_mode || !self.state.is_authenticated() || self.socket.is_some()
+        if self.state.persisted.demo_mode
+            || !self.state.is_authenticated()
+            || self.state.auth_expired
+            || self.socket.is_some()
         {
             host::cancel_schedule(TIMER_ACTIVE_POLL);
             host::cancel_schedule(TIMER_BG_POLL);
@@ -792,6 +892,14 @@ impl SlackPlugin {
                 let backoff_ms = retry_after_sec.clamp(5, 300) * 1000;
                 let _ = host::schedule(TIMER_ACTIVE_POLL, backoff_ms);
                 let _ = host::schedule(TIMER_BG_POLL, backoff_ms.max(30_000));
+            }
+            other if other.is_auth_expired() => {
+                self.state.auth_expired = true;
+                self.state.last_error =
+                    Some("Slack session expired — click Re-sign In to reconnect.".into());
+                host::cancel_schedule(TIMER_ACTIVE_POLL);
+                host::cancel_schedule(TIMER_BG_POLL);
+                self.push_all_open_tab_snapshots();
             }
             other => {
                 self.state.last_error = Some(other.message());
@@ -1087,8 +1195,10 @@ impl SlackPlugin {
                 )),
             }
         } else {
-            slack_api::post_message(
-                self.workspace_host(),
+            self.maybe_proactively_refresh_slack_oauth();
+            let ws_host = self.workspace_host().map(str::to_owned);
+            let res = slack_api::post_message(
+                ws_host.as_deref(),
                 &key.channel_id,
                 trimmed,
                 key.thread_ts.as_deref(),
@@ -1097,10 +1207,31 @@ impl SlackPlugin {
                 &self.state.persisted.users,
                 &current_uid,
                 &team_url,
-            )
-            .map_err(|e| {
-                let msg = e.message();
+            );
+            let res = match res {
+                Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                    slack_api::post_message(
+                        ws_host.as_deref(),
+                        &key.channel_id,
+                        trimmed,
+                        key.thread_ts.as_deref(),
+                        reply_broadcast,
+                        effective_unfurl,
+                        &self.state.persisted.users,
+                        &current_uid,
+                        &team_url,
+                    )
+                }
+                other => other,
+            };
+            res.map_err(|e| {
+                let msg = if e.is_auth_expired() {
+                    "Slack session expired — click Re-sign In to reconnect.".to_owned()
+                } else {
+                    e.message()
+                };
                 self.handle_api_error(e);
+                self.push_sidebar_snapshot();
                 Error::Failed(msg)
             })?
         };
@@ -1393,6 +1524,9 @@ impl SlackPlugin {
         }
 
         host::secret_set(SECRET_USER_TOKEN, token)?;
+        self.state.auth_expired = false;
+        self.state.last_error = None;
+        self.state.persisted.slack_token_expires_at = None;
         self.state.persisted.demo_mode = false;
         self.state.persisted.conversations.clear();
         self.state.persisted.threads.clear();
@@ -1416,6 +1550,7 @@ impl SlackPlugin {
                 return Err(Error::Failed(msg));
             }
         }
+        self.push_all_open_tab_snapshots();
         self.push_sidebar_snapshot();
         self.refresh_chrome();
         self.schedule_polls();
@@ -1427,6 +1562,8 @@ impl SlackPlugin {
         let _ = host::secret_delete(SECRET_USER_TOKEN);
         let _ = host::secret_delete(SECRET_REFRESH_TOKEN);
         let _ = host::secret_delete(SECRET_COOKIE_D);
+        self.state.auth_expired = false;
+        self.state.persisted.slack_token_expires_at = None;
         self.state.persisted.demo_mode = false;
         self.state.persisted.workspace = None;
         self.state.persisted.conversations.clear();
@@ -1587,6 +1724,9 @@ impl SlackPlugin {
         } else {
             let _ = host::secret_delete(SECRET_REFRESH_TOKEN);
         }
+        self.record_slack_token_expiry(token.expires_in);
+        self.state.auth_expired = false;
+        self.state.last_error = None;
         self.state.persisted.demo_mode = false;
         self.state.persisted.conversations.clear();
         self.state.persisted.threads.clear();
@@ -1604,6 +1744,7 @@ impl SlackPlugin {
             );
         }
         let _ = host::reveal_view(SIDEBAR_VIEW_ID);
+        self.push_all_open_tab_snapshots();
         self.push_sidebar_snapshot();
         self.refresh_chrome();
         self.schedule_polls();
@@ -1691,6 +1832,9 @@ impl SlackPlugin {
             SidebarCommand::Refresh => {
                 if let Err(err) = self.sync_workspace() {
                     self.handle_api_error(err);
+                } else {
+                    self.push_all_open_tab_snapshots();
+                    self.schedule_polls();
                 }
                 self.push_sidebar_snapshot();
                 self.refresh_chrome();
@@ -1918,6 +2062,8 @@ impl SlackPlugin {
             TabCommand::Refresh => {
                 if let Err(err) = self.sync_conversation(key, 60) {
                     self.handle_api_error(err);
+                } else {
+                    self.schedule_polls();
                 }
                 self.push_tab_snapshot(key);
                 self.push_sidebar_snapshot();
@@ -1982,13 +2128,30 @@ impl SlackPlugin {
             }
             TabCommand::ToggleReaction { ts, name, add } => {
                 if !self.state.persisted.demo_mode && self.state.is_authenticated() {
-                    let _ = slack_api::toggle_reaction(
-                        self.workspace_host(),
+                    let ws_host = self.workspace_host().map(str::to_owned);
+                    if let Err(err) = slack_api::toggle_reaction(
+                        ws_host.as_deref(),
                         &key.channel_id,
                         &ts,
                         &name,
                         add,
-                    );
+                    ) && err.is_auth_expired()
+                    {
+                        if self.try_refresh_slack_oauth() {
+                            let _ = slack_api::toggle_reaction(
+                                ws_host.as_deref(),
+                                &key.channel_id,
+                                &ts,
+                                &name,
+                                add,
+                            );
+                        } else {
+                            self.handle_api_error(err);
+                            self.push_sidebar_snapshot();
+                            self.push_tab_snapshot(key);
+                            return Ok(());
+                        }
+                    }
                 }
                 if let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)
                     && let Some(m) = msgs.iter_mut().find(|m| m.ts == ts)
@@ -2137,6 +2300,20 @@ impl SlackPlugin {
                 self.push_tab_snapshot(key);
                 self.push_sidebar_snapshot();
                 self.refresh_chrome();
+            }
+            TabCommand::ReauthorizeSlack => {
+                let res = if !self.state.settings.oauth_client_id.is_empty()
+                    && !host::secret_is_set(SECRET_COOKIE_D)
+                {
+                    self.sign_in_oauth(None)
+                } else {
+                    self.sign_in_session()
+                };
+                if let Err(err) = res {
+                    self.state.last_error = Some(format!("{err:?}"));
+                    self.push_tab_snapshot(key);
+                    self.push_sidebar_snapshot();
+                }
             }
             TabCommand::OpenInSlack { url } => {
                 let target = url.or_else(|| {
@@ -2557,6 +2734,11 @@ impl SlackPlugin {
             );
             return;
         }
+        if let Some(refresh) = &token.refresh_token {
+            let _ = host::secret_set(SECRET_DATADOG_REFRESH_TOKEN, refresh);
+        } else {
+            let _ = host::secret_delete(SECRET_DATADOG_REFRESH_TOKEN);
+        }
         self.state.persisted.datadog_oauth = Some(crate::model::DatadogOAuthMeta {
             site: disc.site.clone(),
             client_id,
@@ -2757,6 +2939,7 @@ impl SlackPlugin {
             }
             "datadog" => {
                 let _ = host::secret_delete(SECRET_DATADOG_OAUTH_TOKEN);
+                let _ = host::secret_delete(SECRET_DATADOG_REFRESH_TOKEN);
                 let _ = host::secret_delete(SECRET_DATADOG_API_KEY);
                 let _ = host::secret_delete(SECRET_DATADOG_APP_KEY);
                 self.state.persisted.datadog_oauth = None;

@@ -81,6 +81,21 @@ pub enum SlackApiError {
 }
 
 impl SlackApiError {
+    pub fn is_auth_expired(&self) -> bool {
+        matches!(
+            self,
+            Self::Api(code)
+                if matches!(
+                    code.as_str(),
+                    "token_expired"
+                        | "invalid_auth"
+                        | "token_revoked"
+                        | "account_inactive"
+                        | "not_authed"
+                )
+        )
+    }
+
     pub fn message(&self) -> String {
         match self {
             Self::RateLimited { retry_after_sec } => {
@@ -972,6 +987,7 @@ pub fn open_socket_connection() -> Result<String, SlackApiError> {
 pub struct OAuthTokenResult {
     pub access_token: String,
     pub refresh_token: Option<String>,
+    pub expires_in: Option<u64>,
 }
 
 /// Exchanges a PKCE (`S256`) OAuth v2 user authorization code via `oauth.v2.user.access`
@@ -1029,6 +1045,47 @@ pub fn exchange_oauth_code(
     parse_oauth_token_response(resp)
 }
 
+/// Refreshes a rotating Slack OAuth user access token using `{{secret:slack_refresh_token}}`
+/// (expanded on egress by the OpenIDEA host without exposing the refresh token to plugin memory).
+pub fn refresh_oauth_token(
+    client_id: &str,
+    flow: crate::model::OAuthFlow,
+) -> Result<OAuthTokenResult, SlackApiError> {
+    let (method, body) = match flow {
+        crate::model::OAuthFlow::Pkce => (
+            "oauth.v2.user.access",
+            format!(
+                "grant_type=refresh_token&client_id={}&refresh_token={{{{secret:{SECRET_REFRESH_TOKEN}}}}}",
+                url_encode(client_id),
+            ),
+        ),
+        crate::model::OAuthFlow::Classic => {
+            let mut b = format!(
+                "grant_type=refresh_token&client_id={}&refresh_token={{{{secret:{SECRET_REFRESH_TOKEN}}}}}",
+                url_encode(client_id),
+            );
+            if host::secret_is_set(SECRET_OAUTH_CLIENT_SECRET) {
+                b.push_str(&format!(
+                    "&client_secret={{{{secret:{SECRET_OAUTH_CLIENT_SECRET}}}}}"
+                ));
+            }
+            ("oauth.v2.access", b)
+        }
+    };
+    let req = HttpRequest {
+        method: "POST".into(),
+        url: format!("{DEFAULT_API_BASE}/{method}"),
+        headers: vec![(
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        )],
+        body: Some(body.into_bytes()),
+        timeout_ms: Some(15_000),
+    };
+    let resp = host::fetch(&req).map_err(|e| SlackApiError::Transport(format_error(&e)))?;
+    parse_oauth_token_response(resp)
+}
+
 /// Parses either RFC 6749 OAuth token JSON (`{"access_token": ...}`) or Slack's wrapped
 /// `{"ok": true, "authed_user": {"access_token": ...}}` format.
 fn parse_oauth_token_response(
@@ -1064,9 +1121,13 @@ fn parse_oauth_token_response(
         .or_else(|| json["refresh_token"].as_str())
         .filter(|t| !t.is_empty())
         .map(str::to_owned);
+    let expires_in = json["authed_user"]["expires_in"]
+        .as_u64()
+        .or_else(|| json["expires_in"].as_u64());
     Ok(OAuthTokenResult {
         access_token,
         refresh_token,
+        expires_in,
     })
 }
 

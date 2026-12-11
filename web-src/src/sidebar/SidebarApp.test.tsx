@@ -334,4 +334,29 @@ describe("SidebarApp", () => {
     await user.click(screen.getByRole("button", { name: "Sync sections from Slack App" }));
     expect(posted).toContainEqual({ op: "syncSections" });
   });
+
+  it("shows Expired status pill and one-click Re-sign In button when Slack session expires", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          demoMode: false,
+          syncMode: "polling",
+          oauthReady: true,
+          workspaceHost: "microsoft-ai.enterprise.slack.com",
+          authExpired: true,
+          lastError: "Slack session expired — click Re-sign In to reconnect.",
+        })}
+      />,
+    );
+
+    expect(screen.getByText("Expired")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("Slack session expired");
+    await user.click(screen.getByRole("button", { name: "Re-sign In" }));
+    expect(posted).toContainEqual({
+      op: "startOAuth",
+      workspaceHost: "microsoft-ai.enterprise.slack.com",
+    });
+  });
 });

@@ -54,6 +54,9 @@ pub struct PersistedState {
     pub chat_font_size: Option<u8>,
     #[serde(default)]
     pub datadog_oauth: Option<crate::model::DatadogOAuthMeta>,
+    /// Epoch seconds when the current rotating Slack OAuth access token expires (used for proactive refresh).
+    #[serde(default)]
+    pub slack_token_expires_at: Option<i64>,
     /// Recently seen/resolved Datadog dashboard IDs (newest first, max 12) for fast `/s/` widget title lookup.
     #[serde(default)]
     pub recent_datadog_dashboards: Vec<String>,
@@ -84,6 +87,7 @@ pub struct SlackState {
     pub visible_tabs: BTreeSet<String>,
     pub active_tab_key: Option<String>,
     pub last_error: Option<String>,
+    pub auth_expired: bool,
     pub rate_limited_hint: Option<String>,
     pub signing_in: bool,
     pub loaded: bool,
@@ -1132,6 +1136,7 @@ impl SlackState {
             dnd_enabled: self.persisted.dnd_enabled,
             rate_limited_until_hint: self.rate_limited_hint.clone(),
             last_error: self.last_error.clone(),
+            auth_expired: self.auth_expired,
             workspace: self.persisted.workspace.clone(),
             total_mentions,
             total_unread,
@@ -1335,6 +1340,7 @@ impl SlackState {
             mention_candidates,
             chat_font_size: self.persisted.chat_font_size,
             last_error: self.last_error.clone(),
+            auth_expired: self.auth_expired,
         }
     }
 

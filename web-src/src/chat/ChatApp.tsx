@@ -1052,9 +1052,20 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
       {errorBanner && (
         <div className="banner error" role="alert">
           <span>{errorBanner}</span>
-          <button type="button" className="icon-btn" aria-label="Dismiss error" onClick={() => setErrorBanner(null)}>
-            <CloseIcon size={12} />
-          </button>
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {snapshot.authExpired && (
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => send({ op: "reauthorizeSlack" })}
+              >
+                Re-sign In
+              </button>
+            )}
+            <button type="button" className="icon-btn" aria-label="Dismiss error" onClick={() => setErrorBanner(null)}>
+              <CloseIcon size={12} />
+            </button>
+          </div>
         </div>
       )}
 

@@ -169,6 +169,7 @@ export interface SidebarSnapshot {
   dndEnabled: boolean;
   rateLimitedUntilHint?: string | null;
   lastError?: string | null;
+  authExpired?: boolean;
   workspace?: WorkspaceInfo | null;
   totalMentions: number;
   totalUnread: number;
@@ -206,6 +207,7 @@ export interface TabSnapshot {
   mentionCandidates?: UserView[];
   chatFontSize?: number | null;
   lastError?: string | null;
+  authExpired?: boolean;
 }
 
 export interface OpenIdeaTabSnapshot {
