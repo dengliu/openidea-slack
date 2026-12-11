@@ -35,6 +35,9 @@ optional = [
     "net:files.slack.com",
     "net:slack-imgs.com",
     "net:*.slack-imgs.com",
+    "net:api.github.com",
+    "net:github.com",
+    "net:avatars.githubusercontent.com",
     "net:ask",
     "fs.read:~/Library/Application Support/Slack/IndexedDB",
     "fs.read:~/.config/Slack/IndexedDB",
@@ -70,6 +73,21 @@ description = "Optional client secret for BYO Slack App OAuth code exchange."
 name = "slack_refresh_token"
 label = "Slack OAuth Refresh Token (auto-managed)"
 description = "Automatically stored refresh token for rotating Slack user OAuth tokens."
+
+[[contributes.secrets]]
+name = "github_token"
+label = "GitHub OAuth Token (for private link previews)"
+description = "Read-only GitHub token stored in OS Keychain via inline Connect GitHub Device Flow (injected strictly on egress to api.github.com; never readable by plugin code)."
+
+[[contributes.secrets]]
+name = "datadog_api_key"
+label = "Datadog API Key (optional, for monitor/dashboard previews)"
+description = "Datadog API key stored in OS Keychain (injected strictly as DD-API-KEY on egress to Datadog API)."
+
+[[contributes.secrets]]
+name = "datadog_app_key"
+label = "Datadog Application Key (optional, for monitor/dashboard previews)"
+description = "Read-only Datadog Application key stored in OS Keychain (injected strictly as DD-APPLICATION-KEY on egress to Datadog API)."
 
 [[contributes.views]]
 id = "slack"
@@ -180,6 +198,26 @@ category = "Slack"
 [[contributes.commands]]
 id = "mark-all-read"
 title = "Slack: Mark All Conversations Read"
+category = "Slack"
+
+[[contributes.commands]]
+id = "connect-github"
+title = "Slack: Connect GitHub for Private Link Previews…"
+category = "Slack"
+
+[[contributes.commands]]
+id = "disconnect-github"
+title = "Slack: Disconnect GitHub Link Previews"
+category = "Slack"
+
+[[contributes.commands]]
+id = "connect-datadog"
+title = "Slack: Connect Datadog for Private Link Previews…"
+category = "Slack"
+
+[[contributes.commands]]
+id = "disconnect-datadog"
+title = "Slack: Disconnect Datadog Link Previews"
 category = "Slack"
 
 [[contributes.menus]]

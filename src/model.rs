@@ -272,6 +272,10 @@ pub struct LinkPreview {
     #[serde(default)]
     pub author_name: Option<String>,
     #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub fields: Vec<String>,
+    #[serde(default)]
     pub color: Option<String>,
     #[serde(default)]
     pub footer: Option<String>,
@@ -291,6 +295,27 @@ pub struct LinkPreview {
     pub is_file: bool,
     #[serde(default)]
     pub needs_permission: bool,
+    /// Provider ID (`"github"` | `"datadog"`) when inline sign-in is available to preview a private link.
+    #[serde(default)]
+    pub auth_provider: Option<String>,
+    #[serde(default)]
+    pub auth_prompt: Option<String>,
+}
+
+/// Live status of an inline private-link provider authorization flow (e.g., GitHub Device Flow).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderAuthState {
+    pub provider: String,
+    pub status: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub user_code: Option<String>,
+    #[serde(default)]
+    pub verification_uri: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +505,8 @@ pub struct PluginSettings {
     pub oauth_flow: OAuthFlow,
     pub oauth_loopback_port: u16,
     pub oauth_redirect_proxy_url: String,
+    pub github_oauth_client_id: String,
+    pub datadog_site: String,
 }
 
 impl Default for PluginSettings {
@@ -497,6 +524,8 @@ impl Default for PluginSettings {
             oauth_flow: OAuthFlow::Pkce,
             oauth_loopback_port: 3118,
             oauth_redirect_proxy_url: String::new(),
+            github_oauth_client_id: String::new(),
+            datadog_site: String::new(),
         }
     }
 }

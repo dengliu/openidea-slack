@@ -41,7 +41,7 @@ import {
   slackTextToEditorDoc,
   type EditorInlineTrigger,
 } from "../shared/slackRichCodec";
-import type { LinkPreview, Message, TabSnapshot, UserView } from "../shared/types";
+import type { LinkPreview, Message, ProviderAuthState, TabSnapshot, UserView } from "../shared/types";
 import { EmojiPicker } from "./EmojiPicker";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { buildMentionOptions, MentionPopover, type MentionOption } from "./MentionPopover";
@@ -174,6 +174,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [loadingPreviewKeys, setLoadingPreviewKeys] = useState<Set<string>>(() => new Set());
   const [unavailablePreviewKeys, setUnavailablePreviewKeys] = useState<Set<string>>(() => new Set());
   const [dismissedPreviewKeys, setDismissedPreviewKeys] = useState<Set<string>>(() => new Set());
+  const [providerAuths, setProviderAuths] = useState<Record<string, ProviderAuthState>>({});
 
   // Inline `@` mention and `:emoji` autocomplete triggers
   const [mentionTrigger, setMentionTrigger] = useState<EditorInlineTrigger | null>(null);
@@ -426,6 +427,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
           snapshot?: TabSnapshot;
           snippet?: string;
           preview?: LinkPreview;
+          state?: ProviderAuthState;
           url?: string;
           message?: string;
         };
@@ -492,6 +494,9 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
             next.add(k);
             return next;
           });
+        } else if (msg.type === "providerAuth" && msg.state) {
+          const st = msg.state;
+          setProviderAuths((prev) => ({ ...prev, [st.provider]: st }));
         } else if (msg.type === "error" && typeof msg.message === "string") {
           setErrorBanner(msg.message);
         }
@@ -1038,6 +1043,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               msg={msg}
               users={snapshot.users}
               userProfiles={snapshot.userProfiles ?? {}}
+              providerAuths={providerAuths}
               isThreadTab={isThread}
               reactionPickerOpen={reactionPickerTs === msg.ts}
               onToggleReactionPicker={() =>
@@ -1389,7 +1395,13 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                       key={key}
                       preview={preview}
                       compact
+                      authState={preview.authProvider ? providerAuths[preview.authProvider] ?? null : null}
                       onOpenUrl={(u) => send({ op: "openInSlack", url: u })}
+                      onConnectProvider={(provider, u) =>
+                        send({ op: "connectProvider", provider, url: u })
+                      }
+                      onCancelAuth={(provider) => send({ op: "cancelProviderAuth", provider })}
+                      onCopyText={(text) => send({ op: "copyText", text })}
                       onLoadThumbnail={() => {
                         setLoadingPreviewKeys((prev) => {
                           const next = new Set(prev);
@@ -1508,6 +1520,7 @@ function MessageRow({
   msg,
   users,
   userProfiles,
+  providerAuths,
   isThreadTab,
   reactionPickerOpen,
   onToggleReactionPicker,
@@ -1518,6 +1531,7 @@ function MessageRow({
   msg: Message;
   users: Record<string, string>;
   userProfiles: Record<string, UserView>;
+  providerAuths: Record<string, ProviderAuthState>;
   isThreadTab: boolean;
   reactionPickerOpen: boolean;
   onToggleReactionPicker: () => void;
@@ -1565,7 +1579,13 @@ function MessageRow({
               <LinkPreviewCard
                 key={`${att.url || att.title || "att"}:${idx}`}
                 preview={att}
+                authState={att.authProvider ? providerAuths[att.authProvider] ?? null : null}
                 onOpenUrl={onOpenUrl}
+                onConnectProvider={(provider, u) =>
+                  send({ op: "connectProvider", provider, url: u, messageTs: msg.ts })
+                }
+                onCancelAuth={(provider) => send({ op: "cancelProviderAuth", provider })}
+                onCopyText={(text) => send({ op: "copyText", text })}
                 onLoadThumbnail={
                   att.url
                     ? () => send({ op: "loadMessagePreview", ts: msg.ts, url: att.url })

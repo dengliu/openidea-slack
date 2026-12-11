@@ -1,30 +1,145 @@
-import { CloseIcon, ExternalLinkIcon } from "../shared/icons";
-import type { LinkPreview } from "../shared/types";
+import { CloseIcon, ExternalLinkIcon, LockIcon } from "../shared/icons";
+import type { LinkPreview, ProviderAuthState } from "../shared/types";
 
 export interface LinkPreviewCardProps {
   preview: LinkPreview;
   compact?: boolean;
+  authState?: ProviderAuthState | null;
   onOpenUrl?: (url: string) => void;
   onDismiss?: () => void;
   onLoadThumbnail?: () => void;
+  onConnectProvider?: (provider: string, url: string) => void;
+  onCancelAuth?: (provider: string) => void;
+  onCopyText?: (text: string) => void;
+}
+
+function providerDisplayName(provider: string): string {
+  if (provider === "github") return "GitHub";
+  if (provider === "datadog") return "Datadog";
+  return provider;
 }
 
 export function LinkPreviewCard({
   preview,
   compact = false,
+  authState = null,
   onOpenUrl,
   onDismiss,
   onLoadThumbnail,
+  onConnectProvider,
+  onCancelAuth,
+  onCopyText,
 }: LinkPreviewCardProps) {
   const accentColor = preview.color || undefined;
   const open = () => {
     if (preview.url) onOpenUrl?.(preview.url);
   };
+
+  // Inline just-in-time provider authorization card (no intrusive modal popups!).
+  if (preview.authProvider) {
+    const provider = preview.authProvider;
+    const providerLabel = providerDisplayName(provider);
+    const isPending = authState?.provider === provider && authState.status === "pending";
+    const authError =
+      authState?.provider === provider && authState.status === "error" ? authState.message : null;
+
+    return (
+      <div
+        className={`composer-unfurl-card provider-auth-card ${compact ? "" : "in-stream"}`}
+        role="region"
+        aria-label={`${providerLabel} authorization`}
+      >
+        {onDismiss && (
+          <button
+            type="button"
+            className="composer-unfurl-dismiss"
+            aria-label="Remove link preview"
+            title="Dismiss preview"
+            onClick={onDismiss}
+          >
+            <CloseIcon size={10} />
+          </button>
+        )}
+
+        <div className="unfurl-site-row">
+          <LockIcon size={12} />
+          <span className="unfurl-site">{providerLabel}</span>
+          {preview.title && <span className="unfurl-author">· {preview.title}</span>}
+        </div>
+
+        {isPending && authState?.userCode ? (
+          <div className="provider-device-box">
+            <div className="provider-auth-prompt">
+              {authState.message || `Authorizing ${providerLabel} in browser…`}
+            </div>
+            <div className="provider-device-row">
+              <code className="provider-device-code" aria-label="Device authorization code">
+                {authState.userCode}
+              </code>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onCopyText?.(authState.userCode!)}
+              >
+                Copy code
+              </button>
+              {authState.verificationUri && (
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => onOpenUrl?.(authState.verificationUri!)}
+                >
+                  Open Browser
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn"
+                onClick={() => onCancelAuth?.(provider)}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="provider-auth-body">
+            <div className="provider-auth-prompt">
+              {preview.authPrompt || `Sign in to ${providerLabel} to preview this private link`}
+            </div>
+            {authError && (
+              <div className="provider-auth-error" role="alert">
+                {authError}
+              </div>
+            )}
+            <div className="provider-auth-actions">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={() => onConnectProvider?.(provider, preview.url)}
+              >
+                Connect {providerLabel}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const missingThumbnail =
     Boolean(onLoadThumbnail) &&
     !preview.thumbDataUrl &&
     !preview.imageDataUrl &&
     (Boolean(preview.needsPermission) || Boolean(preview.thumbUrl || preview.imageUrl || preview.url));
+
+  const badgeStyle =
+    preview.badge && accentColor
+      ? {
+          backgroundColor: `color-mix(in srgb, ${accentColor} 16%, transparent)`,
+          color: accentColor,
+          borderColor: `color-mix(in srgb, ${accentColor} 38%, transparent)`,
+        }
+      : undefined;
 
   // Native Slack Desktop composer link card: bordered rounded box with floating top-right `×` badge.
   if (compact) {
@@ -45,7 +160,7 @@ export function LinkPreviewCard({
 
         <div className="composer-unfurl-body">
           <div className="composer-unfurl-text">
-            {(preview.siteName || preview.authorName || preview.serviceIconDataUrl) && (
+            {(preview.siteName || preview.authorName || preview.serviceIconDataUrl || preview.badge) && (
               <div className="unfurl-site-row">
                 {preview.serviceIconDataUrl && (
                   <img
@@ -56,6 +171,11 @@ export function LinkPreviewCard({
                   />
                 )}
                 {preview.siteName && <span className="unfurl-site">{preview.siteName}</span>}
+                {preview.badge && (
+                  <span className="unfurl-badge" style={badgeStyle}>
+                    {preview.badge}
+                  </span>
+                )}
                 {preview.authorName && (
                   <span className="unfurl-author">
                     {preview.siteName ? `| ${preview.authorName}` : preview.authorName}
@@ -76,7 +196,17 @@ export function LinkPreviewCard({
               {preview.title || preview.url}
             </a>
 
-            {preview.text && <p className="composer-unfurl-desc">{preview.text}</p>}
+            {preview.fields && preview.fields.length > 0 ? (
+              <div className="unfurl-fields">
+                {preview.fields.slice(0, 3).map((field, idx) => (
+                  <span key={idx} className="unfurl-field-chip">
+                    {field}
+                  </span>
+                ))}
+              </div>
+            ) : (
+              preview.text && <p className="composer-unfurl-desc">{preview.text}</p>
+            )}
 
             {missingThumbnail && (
               <div className="unfurl-footer">
@@ -114,7 +244,7 @@ export function LinkPreviewCard({
     >
       <div className="unfurl-content">
         <div className="unfurl-main">
-          {(preview.siteName || preview.authorName || preview.serviceIconDataUrl) && (
+          {(preview.siteName || preview.authorName || preview.serviceIconDataUrl || preview.badge) && (
             <div className="unfurl-site-row">
               {preview.serviceIconDataUrl && (
                 <img
@@ -125,6 +255,11 @@ export function LinkPreviewCard({
                 />
               )}
               {preview.siteName && <span className="unfurl-site">{preview.siteName}</span>}
+              {preview.badge && (
+                <span className="unfurl-badge" style={badgeStyle}>
+                  {preview.badge}
+                </span>
+              )}
               {preview.authorName && (
                 <span className="unfurl-author">
                   {preview.siteName ? `· ${preview.authorName}` : preview.authorName}
@@ -153,6 +288,16 @@ export function LinkPreviewCard({
           </div>
 
           {preview.text && <p className="unfurl-desc">{preview.text}</p>}
+
+          {preview.fields && preview.fields.length > 0 && (
+            <div className="unfurl-fields">
+              {preview.fields.map((field, idx) => (
+                <span key={idx} className="unfurl-field-chip">
+                  {field}
+                </span>
+              ))}
+            </div>
+          )}
 
           {preview.footer && <div className="unfurl-footer">{preview.footer}</div>}
 

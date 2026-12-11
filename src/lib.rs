@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod model;
 pub mod pkce;
 pub mod protocol;
+pub mod provider_auth;
 pub mod redaction;
 pub mod slack_api;
 pub mod slack_sections;
@@ -15,9 +16,16 @@ pub mod state;
 use crate::code_links::{
     build_agent_investigation_prompt, extract_code_anchors, extract_diff_blocks,
 };
-use crate::model::{ConversationKey, ConversationKind, DraftEntry, Message, OAuthFlow, SyncMode};
+use crate::model::{
+    ConversationKey, ConversationKind, DraftEntry, LinkPreview, Message, OAuthFlow,
+    ProviderAuthState, SyncMode,
+};
 use crate::pkce::PkceChallenge;
 use crate::protocol::{SidebarCommand, SidebarOutbound, TabCommand, TabOutbound};
+use crate::provider_auth::{
+    DevicePollOutcome, PendingGitHubAuth, ProviderFetchResult, SECRET_DATADOG_API_KEY,
+    SECRET_DATADOG_APP_KEY, SECRET_GITHUB_TOKEN,
+};
 use crate::redaction::scan_and_redact;
 use crate::slack_api::{
     SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_REFRESH_TOKEN, SECRET_USER_TOKEN, SlackApiError,
@@ -37,6 +45,7 @@ const STATUS_ITEM_ID: &str = "slack-status";
 const TIMER_ACTIVE_POLL: &str = "slack-poll-active";
 const TIMER_BG_POLL: &str = "slack-poll-bg";
 const TIMER_UNFURL_REFRESH: &str = "slack-unfurl-refresh";
+const TIMER_GITHUB_DEVICE_POLL: &str = "slack-github-device-poll";
 
 #[derive(Default)]
 pub struct SlackPlugin {
@@ -642,6 +651,41 @@ impl SlackPlugin {
             let urls = link_preview::extract_urls(&msg.text);
             let mut previews = Vec::new();
             for url in urls.into_iter().take(2) {
+                if provider_auth::parse_github_url(&url).is_some() {
+                    enriched += 1;
+                    if let ProviderFetchResult::Preview(p) = provider_auth::fetch_provider_preview(
+                        &url,
+                        &self.state.settings.datadog_site,
+                    ) && p.auth_provider.is_none()
+                        && !p.needs_permission
+                    {
+                        self.state.cache_link_preview((*p).clone());
+                        previews.push(*p);
+                    }
+                    if enriched >= max_enrichments {
+                        break;
+                    }
+                    continue;
+                }
+                if provider_auth::parse_datadog_url(&url).is_some() {
+                    if host::secret_is_set(SECRET_DATADOG_API_KEY)
+                        && host::secret_is_set(SECRET_DATADOG_APP_KEY)
+                    {
+                        enriched += 1;
+                        if let ProviderFetchResult::Preview(p) =
+                            provider_auth::fetch_provider_preview(
+                                &url,
+                                &self.state.settings.datadog_site,
+                            )
+                            && p.auth_provider.is_none()
+                            && !p.needs_permission
+                        {
+                            self.state.cache_link_preview((*p).clone());
+                            previews.push(*p);
+                        }
+                    }
+                    continue;
+                }
                 if !self.can_fetch_preview_host(&url, false) {
                     continue;
                 }
@@ -1060,6 +1104,17 @@ impl SlackPlugin {
                 if let Some(cached) = self.state.find_cached_link_preview(url) {
                     enriched.push(cached);
                     continue;
+                }
+                match provider_auth::fetch_provider_preview(url, &self.state.settings.datadog_site)
+                {
+                    ProviderFetchResult::Preview(p) => {
+                        if p.auth_provider.is_none() && !p.needs_permission {
+                            self.state.cache_link_preview((*p).clone());
+                            enriched.push(*p);
+                        }
+                        continue;
+                    }
+                    ProviderFetchResult::NotMatched => {}
                 }
                 if !self.can_fetch_preview_host(url, true) {
                     continue;
@@ -1945,88 +2000,21 @@ impl SlackPlugin {
                 self.push_tab_snapshot(key);
             }
             TabCommand::FetchLinkPreview { url } => {
-                // 1. Fast path: reuse an already-unfurled preview from cache or message history (0ms, zero prompts!).
-                if let Some(cached) = self.state.find_cached_link_preview(&url)
-                    && (cached.image_data_url.is_some()
-                        || cached.thumb_data_url.is_some()
-                        || (cached.image_url.is_none() && cached.thumb_url.is_none()))
-                {
-                    if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
-                        preview: Box::new(cached),
-                    }) {
-                        let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
-                    }
-                    return Ok(());
-                }
-
-                // 2. Live fetch with `begin_task` so `net:ask` prompts and network IO get the 60s budget.
-                let _task = host::begin_task("Fetching link preview…", false);
-                let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
-                self.record_preview_host_outcome(&url, allowed, true);
-
-                let mut preview = match maybe_preview {
-                    Some(mut p) => {
-                        p.url = url.clone();
-                        p
-                    }
-                    None if allowed == Some(false) => {
-                        let host_name = link_preview::host_of(&url);
-                        crate::model::LinkPreview {
-                            url: url.clone(),
-                            site_name: host_name.clone(),
-                            title: host_name.or_else(|| Some(url.clone())),
-                            needs_permission: true,
-                            ..crate::model::LinkPreview::default()
-                        }
-                    }
-                    None => {
-                        if let Ok(json) =
-                            serde_json::to_string(&TabOutbound::LinkPreviewUnavailable { url })
-                        {
-                            let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
-                        }
-                        return Ok(());
-                    }
-                };
-
-                for media_url in [
-                    preview.image_url.clone(),
-                    preview.thumb_url.clone(),
-                    preview.service_icon_url.clone(),
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    if !self.state.thumb_cache.contains_key(&media_url) {
-                        match link_preview::fetch_thumbnail_data_url(&media_url) {
-                            Ok(data_url) => {
-                                self.record_preview_host_outcome(&media_url, Some(true), true);
-                                self.state.insert_thumb_data_url(media_url, data_url);
-                            }
-                            Err(err) if err.contains("Denied") => {
-                                self.record_preview_host_outcome(&media_url, Some(false), true);
-                                preview.needs_permission = true;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-                if !preview.needs_permission {
-                    self.state.cache_link_preview(preview.clone());
-                }
-                self.state.save_thumb_cache();
-                self.state.save();
-                self.state.hydrate_preview_from_cache(&mut preview);
-                if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
-                    preview: Box::new(preview),
-                }) {
-                    let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
-                }
+                self.resolve_and_emit_link_preview(key, &url);
             }
             TabCommand::LoadMessagePreview { ts, url } => {
                 let _task = host::begin_task("Loading link thumbnail…", false);
-                let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
-                self.record_preview_host_outcome(&url, allowed, true);
+                let maybe_preview = match provider_auth::fetch_provider_preview(
+                    &url,
+                    &self.state.settings.datadog_site,
+                ) {
+                    ProviderFetchResult::Preview(p) => Some(*p),
+                    ProviderFetchResult::NotMatched => {
+                        let (p, allowed) = link_preview::fetch_link_preview_metadata(&url);
+                        self.record_preview_host_outcome(&url, allowed, true);
+                        p
+                    }
+                };
                 if let Some(mut preview) = maybe_preview
                     && let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)
                     && let Some(msg) = msgs.iter_mut().find(|m| m.ts == ts)
@@ -2043,6 +2031,43 @@ impl SlackPlugin {
                     self.state.save();
                     self.push_tab_snapshot(key);
                 }
+            }
+            TabCommand::ConnectProvider {
+                provider,
+                url,
+                message_ts,
+            } => {
+                self.start_provider_connect(key, &provider, &url, message_ts);
+            }
+            TabCommand::CancelProviderAuth { provider } => {
+                if provider == "github" {
+                    self.state.pending_github_auth = None;
+                    host::cancel_schedule(TIMER_GITHUB_DEVICE_POLL);
+                    self.emit_provider_auth(
+                        key.tab_id(),
+                        &key_str,
+                        ProviderAuthState {
+                            provider: "github".into(),
+                            status: "cancelled".into(),
+                            ..ProviderAuthState::default()
+                        },
+                    );
+                }
+            }
+            TabCommand::DisconnectProvider { provider } => {
+                self.disconnect_provider(&provider);
+                self.emit_provider_auth(
+                    key.tab_id(),
+                    &key_str,
+                    ProviderAuthState {
+                        provider,
+                        status: "disconnected".into(),
+                        ..ProviderAuthState::default()
+                    },
+                );
+            }
+            TabCommand::CopyText { text } => {
+                let _ = host::copy_to_clipboard(&text);
             }
             TabCommand::SetChatFontSize { font_size } => {
                 self.state.persisted.chat_font_size = font_size.map(|px| px.clamp(10, 24));
@@ -2098,6 +2123,414 @@ impl SlackPlugin {
         Ok(())
     }
 
+    fn emit_provider_auth(&self, tab_id: &str, key_str: &str, state: ProviderAuthState) {
+        if let Ok(json) = serde_json::to_string(&TabOutbound::ProviderAuth {
+            state: Box::new(state),
+        }) {
+            let _ = host::post_tab_message(tab_id, key_str, &json);
+        }
+    }
+
+    fn resolve_and_emit_link_preview(&mut self, key: &ConversationKey, url: &str) {
+        let key_str = key.as_key_string();
+        // 1. Fast path: reuse an already-unfurled preview from cache or message history (0ms, zero prompts!).
+        if let Some(cached) = self.state.find_cached_link_preview(url)
+            && cached.auth_provider.is_none()
+            && (cached.image_data_url.is_some()
+                || cached.thumb_data_url.is_some()
+                || (cached.image_url.is_none() && cached.thumb_url.is_none()))
+        {
+            if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
+                preview: Box::new(cached),
+            }) {
+                let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+            }
+            return;
+        }
+
+        // 2. Specialized private-link providers (GitHub REST API / Datadog API) or generic OpenGraph.
+        let _task = host::begin_task("Fetching link preview…", false);
+        let mut preview =
+            match provider_auth::fetch_provider_preview(url, &self.state.settings.datadog_site) {
+                ProviderFetchResult::Preview(p) => *p,
+                ProviderFetchResult::NotMatched => {
+                    let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(url);
+                    self.record_preview_host_outcome(url, allowed, true);
+                    match maybe_preview {
+                        Some(mut p) => {
+                            p.url = url.to_owned();
+                            p
+                        }
+                        None if allowed == Some(false) => {
+                            let host_name = link_preview::host_of(url);
+                            LinkPreview {
+                                url: url.to_owned(),
+                                site_name: host_name.clone(),
+                                title: host_name.or_else(|| Some(url.to_owned())),
+                                needs_permission: true,
+                                ..LinkPreview::default()
+                            }
+                        }
+                        None => {
+                            if let Ok(json) =
+                                serde_json::to_string(&TabOutbound::LinkPreviewUnavailable {
+                                    url: url.to_owned(),
+                                })
+                            {
+                                let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                            }
+                            return;
+                        }
+                    }
+                }
+            };
+
+        for media_url in [
+            preview.image_url.clone(),
+            preview.thumb_url.clone(),
+            preview.service_icon_url.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if !self.state.thumb_cache.contains_key(&media_url) {
+                match link_preview::fetch_thumbnail_data_url(&media_url) {
+                    Ok(data_url) => {
+                        self.record_preview_host_outcome(&media_url, Some(true), true);
+                        self.state.insert_thumb_data_url(media_url, data_url);
+                    }
+                    Err(err) if err.contains("Denied") => {
+                        self.record_preview_host_outcome(&media_url, Some(false), true);
+                        preview.needs_permission = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        self.state.cache_link_preview(preview.clone());
+        self.state.save_thumb_cache();
+        self.state.save();
+        self.state.hydrate_preview_from_cache(&mut preview);
+        if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
+            preview: Box::new(preview),
+        }) {
+            let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+        }
+    }
+
+    fn start_provider_connect(
+        &mut self,
+        key: &ConversationKey,
+        provider: &str,
+        url: &str,
+        message_ts: Option<String>,
+    ) {
+        let key_str = key.as_key_string();
+        match provider {
+            "github" => {
+                let client_id = self.state.settings.github_oauth_client_id.clone();
+                let _task = host::begin_task("Starting GitHub browser sign-in…", false);
+                match provider_auth::begin_github_device_flow(&client_id) {
+                    Ok(flow) => {
+                        let _ = host::copy_to_clipboard(&flow.user_code);
+                        let _ = host::open_url(&flow.verification_uri);
+                        let polls = (flow.expires_in_sec / flow.interval_sec.max(5)).clamp(12, 180);
+                        let user_code = flow.user_code.clone();
+                        let verification_uri = flow.verification_uri.clone();
+                        let interval_ms = flow.interval_sec.max(5) * 1000;
+                        self.state.pending_github_auth = Some(PendingGitHubAuth {
+                            client_id,
+                            device_code: flow.device_code,
+                            user_code: flow.user_code,
+                            verification_uri: flow.verification_uri,
+                            interval_sec: flow.interval_sec.max(5),
+                            polls_remaining: polls,
+                            tab_id: key.tab_id().to_owned(),
+                            tab_key: key_str.clone(),
+                            url: url.to_owned(),
+                            message_ts,
+                        });
+                        let _ = host::schedule(TIMER_GITHUB_DEVICE_POLL, interval_ms);
+                        self.emit_provider_auth(
+                            key.tab_id(),
+                            &key_str,
+                            ProviderAuthState {
+                                provider: "github".into(),
+                                status: "pending".into(),
+                                url: Some(url.to_owned()),
+                                user_code: Some(user_code),
+                                verification_uri: Some(verification_uri),
+                                message: Some(
+                                    "Code copied to clipboard — paste it in your browser to authorize."
+                                        .into(),
+                                ),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        self.emit_provider_auth(
+                            key.tab_id(),
+                            &key_str,
+                            ProviderAuthState {
+                                provider: "github".into(),
+                                status: "error".into(),
+                                url: Some(url.to_owned()),
+                                message: Some(err),
+                                ..ProviderAuthState::default()
+                            },
+                        );
+                    }
+                }
+            }
+            "datadog" => {
+                let host_name =
+                    link_preview::host_of(url).unwrap_or_else(|| "app.datadoghq.com".into());
+                let keys_url =
+                    format!("https://{host_name}/organization-settings/application-keys");
+                let _ = host::open_url(&keys_url);
+                let Ok(Some(api_key)) = host::input(
+                    "Paste your Datadog API Key (stored securely in OS Keychain)",
+                    None,
+                ) else {
+                    self.emit_provider_auth(
+                        key.tab_id(),
+                        &key_str,
+                        ProviderAuthState {
+                            provider: "datadog".into(),
+                            status: "cancelled".into(),
+                            url: Some(url.to_owned()),
+                            ..ProviderAuthState::default()
+                        },
+                    );
+                    return;
+                };
+                let api_key = api_key.trim();
+                if api_key.is_empty() {
+                    return;
+                }
+                let Ok(Some(app_key)) = host::input(
+                    "Paste your read-only Datadog Application Key (stored securely in OS Keychain)",
+                    None,
+                ) else {
+                    return;
+                };
+                let app_key = app_key.trim();
+                if app_key.is_empty() {
+                    return;
+                }
+                if let Err(err) = host::secret_set(SECRET_DATADOG_API_KEY, api_key)
+                    .and_then(|()| host::secret_set(SECRET_DATADOG_APP_KEY, app_key))
+                {
+                    self.emit_provider_auth(
+                        key.tab_id(),
+                        &key_str,
+                        ProviderAuthState {
+                            provider: "datadog".into(),
+                            status: "error".into(),
+                            url: Some(url.to_owned()),
+                            message: Some(format!("Failed to save Datadog keys: {err:?}")),
+                            ..ProviderAuthState::default()
+                        },
+                    );
+                    return;
+                }
+                self.emit_provider_auth(
+                    key.tab_id(),
+                    &key_str,
+                    ProviderAuthState {
+                        provider: "datadog".into(),
+                        status: "connected".into(),
+                        url: Some(url.to_owned()),
+                        ..ProviderAuthState::default()
+                    },
+                );
+                if let Some(ts) = message_ts {
+                    self.refresh_message_provider_preview(key, &ts, url);
+                } else if !url.is_empty() {
+                    self.resolve_and_emit_link_preview(key, url);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn poll_pending_github_auth(&mut self) {
+        let Some(mut pending) = self.state.pending_github_auth.take() else {
+            return;
+        };
+        if pending.polls_remaining == 0 {
+            self.emit_provider_auth(
+                &pending.tab_id,
+                &pending.tab_key,
+                ProviderAuthState {
+                    provider: "github".into(),
+                    status: "error".into(),
+                    url: Some(pending.url),
+                    message: Some(
+                        "GitHub sign-in code expired — click Connect GitHub to try again.".into(),
+                    ),
+                    ..ProviderAuthState::default()
+                },
+            );
+            return;
+        }
+        pending.polls_remaining = pending.polls_remaining.saturating_sub(1);
+
+        match provider_auth::poll_github_device_token(
+            &pending.client_id,
+            &pending.device_code,
+            pending.interval_sec,
+        ) {
+            Ok(DevicePollOutcome::Pending) => {
+                let ms = pending.interval_sec.max(5) * 1000;
+                self.state.pending_github_auth = Some(pending);
+                let _ = host::schedule(TIMER_GITHUB_DEVICE_POLL, ms);
+            }
+            Ok(DevicePollOutcome::SlowDown { new_interval_sec }) => {
+                pending.interval_sec = new_interval_sec.max(5);
+                let ms = pending.interval_sec * 1000;
+                self.state.pending_github_auth = Some(pending);
+                let _ = host::schedule(TIMER_GITHUB_DEVICE_POLL, ms);
+            }
+            Ok(DevicePollOutcome::Authorized { access_token }) => {
+                if let Err(err) = host::secret_set(SECRET_GITHUB_TOKEN, &access_token) {
+                    self.emit_provider_auth(
+                        &pending.tab_id,
+                        &pending.tab_key,
+                        ProviderAuthState {
+                            provider: "github".into(),
+                            status: "error".into(),
+                            url: Some(pending.url),
+                            message: Some(format!(
+                                "Failed to save GitHub token in Keychain: {err:?}"
+                            )),
+                            ..ProviderAuthState::default()
+                        },
+                    );
+                    return;
+                }
+                host::notify(
+                    NotificationLevel::Info,
+                    "GitHub Connected",
+                    "GitHub token saved in OS Keychain for private link previews.",
+                );
+                self.emit_provider_auth(
+                    &pending.tab_id,
+                    &pending.tab_key,
+                    ProviderAuthState {
+                        provider: "github".into(),
+                        status: "connected".into(),
+                        url: Some(pending.url.clone()),
+                        ..ProviderAuthState::default()
+                    },
+                );
+                if let Some(key) = ConversationKey::parse(&pending.tab_key) {
+                    if let Some(ts) = &pending.message_ts {
+                        self.refresh_message_provider_preview(&key, ts, &pending.url);
+                    } else if !pending.url.is_empty() {
+                        self.resolve_and_emit_link_preview(&key, &pending.url);
+                    }
+                    // Also auto-enrich any cached messages in this tab containing GitHub links.
+                    if let Some(mut msgs) =
+                        self.state.persisted.messages.get(&pending.tab_key).cloned()
+                    {
+                        self.enrich_history_link_previews(&mut msgs, 4);
+                        self.hydrate_message_thumbnails(&msgs, 4, false);
+                        if self.state.merge_messages(&key, msgs) {
+                            self.state.save();
+                            self.push_tab_snapshot(&key);
+                        }
+                    }
+                }
+            }
+            Ok(DevicePollOutcome::Expired) => {
+                self.emit_provider_auth(
+                    &pending.tab_id,
+                    &pending.tab_key,
+                    ProviderAuthState {
+                        provider: "github".into(),
+                        status: "error".into(),
+                        url: Some(pending.url),
+                        message: Some("GitHub authorization code expired — try again.".into()),
+                        ..ProviderAuthState::default()
+                    },
+                );
+            }
+            Ok(DevicePollOutcome::Denied(msg)) | Err(msg) => {
+                self.emit_provider_auth(
+                    &pending.tab_id,
+                    &pending.tab_key,
+                    ProviderAuthState {
+                        provider: "github".into(),
+                        status: "error".into(),
+                        url: Some(pending.url),
+                        message: Some(msg),
+                        ..ProviderAuthState::default()
+                    },
+                );
+            }
+        }
+    }
+
+    fn refresh_message_provider_preview(&mut self, key: &ConversationKey, ts: &str, url: &str) {
+        let key_str = key.as_key_string();
+        if let ProviderFetchResult::Preview(p) =
+            provider_auth::fetch_provider_preview(url, &self.state.settings.datadog_site)
+        {
+            let mut preview = *p;
+            preview.url = url.to_owned();
+            if let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)
+                && let Some(msg) = msgs.iter_mut().find(|m| m.ts == ts)
+            {
+                if let Some(existing) = msg.attachments.iter_mut().find(|a| a.url == url) {
+                    *existing = preview.clone();
+                } else {
+                    msg.attachments.push(preview.clone());
+                }
+                let cloned = msg.clone();
+                self.hydrate_message_thumbnails(std::slice::from_ref(&cloned), 4, true);
+                self.state.cache_link_preview(preview);
+                self.state.save();
+                self.push_tab_snapshot(key);
+            }
+        }
+    }
+
+    fn disconnect_provider(&mut self, provider: &str) {
+        match provider {
+            "github" => {
+                self.state.pending_github_auth = None;
+                host::cancel_schedule(TIMER_GITHUB_DEVICE_POLL);
+                let _ = host::secret_delete(SECRET_GITHUB_TOKEN);
+                self.state
+                    .persisted
+                    .link_preview_cache
+                    .retain(|k, _| !k.starts_with("https://github.com/"));
+                self.state.save();
+                host::notify(
+                    NotificationLevel::Info,
+                    "GitHub Disconnected",
+                    "Removed GitHub link preview token from OS Keychain.",
+                );
+            }
+            "datadog" => {
+                let _ = host::secret_delete(SECRET_DATADOG_API_KEY);
+                let _ = host::secret_delete(SECRET_DATADOG_APP_KEY);
+                self.state
+                    .persisted
+                    .link_preview_cache
+                    .retain(|k, _| !k.contains("datadoghq."));
+                self.state.save();
+                host::notify(
+                    NotificationLevel::Info,
+                    "Datadog Disconnected",
+                    "Removed Datadog API keys from OS Keychain.",
+                );
+            }
+            _ => {}
+        }
+    }
+
     fn refresh_all_open_tab_badges(&self) {
         for raw in &self.state.open_tabs {
             if let Some(k) = ConversationKey::parse(raw) {
@@ -2123,6 +2556,8 @@ impl SlackPlugin {
                 }
             }
             self.schedule_polls();
+        } else if id == TIMER_GITHUB_DEVICE_POLL {
+            self.poll_pending_github_auth();
         } else if id == TIMER_UNFURL_REFRESH {
             if let Some(key_str) = self.state.pending_unfurl_key.take()
                 && let Some(key) = ConversationKey::parse(&key_str)
@@ -2244,6 +2679,34 @@ impl Plugin for SlackPlugin {
                 self.refresh_all_open_tab_badges();
                 self.push_sidebar_snapshot();
                 self.refresh_chrome();
+                Ok(None)
+            }
+            "connect-github" => {
+                let key = self
+                    .state
+                    .active_tab_key
+                    .as_deref()
+                    .and_then(ConversationKey::parse)
+                    .unwrap_or_else(|| ConversationKey::channel("github", false));
+                self.start_provider_connect(&key, "github", arg.unwrap_or(""), None);
+                Ok(None)
+            }
+            "disconnect-github" => {
+                self.disconnect_provider("github");
+                Ok(None)
+            }
+            "connect-datadog" => {
+                let key = self
+                    .state
+                    .active_tab_key
+                    .as_deref()
+                    .and_then(ConversationKey::parse)
+                    .unwrap_or_else(|| ConversationKey::channel("datadog", false));
+                self.start_provider_connect(&key, "datadog", arg.unwrap_or(""), None);
+                Ok(None)
+            }
+            "disconnect-datadog" => {
+                self.disconnect_provider("datadog");
                 Ok(None)
             }
             _ => Err(Error::NotFound(format!("unknown Slack command {id:?}"))),

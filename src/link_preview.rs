@@ -10,8 +10,8 @@ use serde_json::Value;
 const MAX_THUMB_BYTES: usize = 1_500_000;
 const MAX_OG_HTML_BYTES: usize = 1_500_000;
 
-/// Slack-owned media hosts pre-declared in `plugin.toml` that can be fetched silently
-/// without triggering a `net:ask` dialog.
+/// Slack-owned and declared provider media hosts in `plugin.toml` that can be fetched
+/// silently without triggering a `net:ask` dialog.
 pub fn is_predeclared_preview_host(url: &str) -> bool {
     let Some(host) = url_host(url) else {
         return false;
@@ -19,7 +19,12 @@ pub fn is_predeclared_preview_host(url: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
         h.as_str(),
-        "files.slack.com" | "slack-imgs.com" | "secure.gravatar.com"
+        "files.slack.com"
+            | "slack-imgs.com"
+            | "secure.gravatar.com"
+            | "api.github.com"
+            | "github.com"
+            | "avatars.githubusercontent.com"
     ) || h.ends_with(".slack-edge.com")
         || h.ends_with(".slack-imgs.com")
 }
@@ -29,7 +34,8 @@ pub fn host_of(url: &str) -> Option<String> {
     url_host(url).map(|h| h.to_ascii_lowercase())
 }
 
-/// Extracts Slack's native unfurled link `attachments` and image `files` from a message payload.
+/// Extracts Slack's native unfurled link `attachments` (including legacy fields AND modern
+/// Block Kit `attachments[].blocks[]` / `app_unfurl_url` app unfurls) and image `files`.
 pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
     let mut out = Vec::new();
 
@@ -37,32 +43,140 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
         for att in atts {
             let url = att["title_link"]
                 .as_str()
+                .or_else(|| att["app_unfurl_url"].as_str())
                 .or_else(|| att["from_url"].as_str())
                 .or_else(|| att["original_url"].as_str())
                 .or_else(|| att["author_link"].as_str())
                 .unwrap_or_default()
                 .trim();
-            let title = clean_opt(att["title"].as_str());
-            let text = clean_opt(att["text"].as_str())
+            let mut title = clean_opt(att["title"].as_str());
+            let mut text = clean_opt(att["text"].as_str())
                 .or_else(|| clean_opt(att["pretext"].as_str()))
                 .or_else(|| clean_opt(att["fallback"].as_str()));
-            let thumb_url = https_opt(att["thumb_url"].as_str());
-            let image_url = https_opt(att["image_url"].as_str());
+            let mut thumb_url = https_opt(att["thumb_url"].as_str());
+            let mut image_url = https_opt(att["image_url"].as_str());
             let service_icon_url = https_opt(att["service_icon"].as_str())
                 .or_else(|| https_opt(att["footer_icon"].as_str()))
                 .or_else(|| https_opt(att["author_icon"].as_str()));
+            let mut footer = clean_opt(att["footer"].as_str()).map(|f| strip_slack_links(&f));
+            let mut fields = Vec::new();
 
-            if url.is_empty() && title.is_none() && thumb_url.is_none() && image_url.is_none() {
+            if let Some(att_fields) = att["fields"].as_array() {
+                for f in att_fields.iter().take(4) {
+                    let ft = clean_opt(f["title"].as_str()).unwrap_or_default();
+                    let fv = clean_opt(f["value"].as_str())
+                        .map(|v| strip_slack_links(&v))
+                        .unwrap_or_default();
+                    if !ft.is_empty() && !fv.is_empty() {
+                        fields.push(format!("{ft}: {fv}"));
+                    } else if !fv.is_empty() {
+                        fields.push(fv);
+                    }
+                }
+            }
+
+            // Extract modern Block Kit app unfurls (`attachments[].blocks[]`: GitHub, Datadog, Jira, Linear).
+            if let Some(blocks) = att["blocks"].as_array() {
+                let mut body_parts = Vec::new();
+                for block in blocks {
+                    match block["type"].as_str().unwrap_or("") {
+                        "header" => {
+                            if title.is_none() {
+                                title = clean_opt(block["text"]["text"].as_str())
+                                    .map(|s| strip_slack_links(&s));
+                            }
+                        }
+                        "section" => {
+                            if let Some(st) = clean_opt(block["text"]["text"].as_str()) {
+                                let clean = strip_slack_links(&st);
+                                if title.is_none() {
+                                    if let Some((first, rest)) = clean.split_once('\n') {
+                                        title = Some(first.trim().trim_matches('*').to_owned());
+                                        if !rest.trim().is_empty() {
+                                            body_parts.push(rest.trim().to_owned());
+                                        }
+                                    } else {
+                                        body_parts.push(clean);
+                                    }
+                                } else {
+                                    body_parts.push(clean);
+                                }
+                            }
+                            if let Some(sec_fields) = block["fields"].as_array() {
+                                for sf in sec_fields.iter().take(4) {
+                                    if let Some(sft) = clean_opt(sf["text"].as_str()) {
+                                        let single = strip_slack_links(&sft)
+                                            .replace('\n', " ")
+                                            .replace('*', "");
+                                        if !single.is_empty() && fields.len() < 4 {
+                                            fields.push(single);
+                                        }
+                                    }
+                                }
+                            }
+                            if thumb_url.is_none()
+                                && block["accessory"]["type"].as_str() == Some("image")
+                            {
+                                thumb_url = https_opt(block["accessory"]["image_url"].as_str());
+                            }
+                        }
+                        "image" => {
+                            if image_url.is_none() {
+                                image_url = https_opt(block["image_url"].as_str());
+                            }
+                            if title.is_none() {
+                                title = clean_opt(block["title"]["text"].as_str());
+                            }
+                        }
+                        "context" => {
+                            if footer.is_none()
+                                && let Some(els) = block["elements"].as_array()
+                            {
+                                let ctx_text: Vec<String> = els
+                                    .iter()
+                                    .filter_map(|e| {
+                                        clean_opt(e["text"].as_str()).map(|s| strip_slack_links(&s))
+                                    })
+                                    .collect();
+                                if !ctx_text.is_empty() {
+                                    footer = Some(ctx_text.join(" · "));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !body_parts.is_empty() {
+                    let joined = body_parts.join("\n");
+                    if text.is_none() || text.as_deref() == att["fallback"].as_str() {
+                        text = Some(joined);
+                    }
+                }
+            }
+
+            if url.is_empty()
+                && title.is_none()
+                && text.is_none()
+                && thumb_url.is_none()
+                && image_url.is_none()
+            {
                 continue;
             }
             out.push(LinkPreview {
                 url: url.to_owned(),
                 title,
                 text,
-                site_name: clean_opt(att["service_name"].as_str()),
+                site_name: clean_opt(att["service_name"].as_str()).or_else(|| {
+                    att["is_app_unfurl"]
+                        .as_bool()
+                        .filter(|&b| b)
+                        .and_then(|_| url_host(url).map(str::to_owned))
+                }),
                 author_name: clean_opt(att["author_name"].as_str()),
+                badge: None,
+                fields,
                 color: normalize_color(att["color"].as_str()),
-                footer: clean_opt(att["footer"].as_str()),
+                footer,
                 service_icon_url,
                 service_icon_data_url: None,
                 thumb_url,
@@ -71,6 +185,8 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 image_data_url: None,
                 is_file: false,
                 needs_permission: false,
+                auth_provider: None,
+                auth_prompt: None,
             });
         }
     }
@@ -102,6 +218,8 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 text: None,
                 site_name: clean_opt(f["pretty_type"].as_str()),
                 author_name: None,
+                badge: None,
+                fields: Vec::new(),
                 color: None,
                 footer: None,
                 service_icon_url: None,
@@ -112,10 +230,36 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 image_data_url: None,
                 is_file: true,
                 needs_permission: false,
+                auth_provider: None,
+                auth_prompt: None,
             });
         }
     }
 
+    out
+}
+
+/// Converts Slack `<https://...|label>` tokens inside attachment footers/blocks into readable labels.
+fn strip_slack_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find("<http") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('>') {
+            let inner = &after[..close];
+            if let Some((_, label)) = inner.split_once('|') {
+                out.push_str(label);
+            } else {
+                out.push_str(inner);
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            return out;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -193,43 +337,6 @@ pub fn synthesize_link_preview(url: &str) -> Option<LinkPreview> {
             thumb_url: Some(format!("https://i.ytimg.com/vi/{video_id}/hqdefault.jpg")),
             ..LinkPreview::default()
         });
-    }
-
-    // 3. GitHub repository / PR / Issue (`github.com/<owner>/<repo>[/pull/<n>|/issues/<n>]`)
-    if let Some(rest) = trimmed.strip_prefix("https://github.com/") {
-        let segs: Vec<&str> = rest
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        if segs.len() >= 2 {
-            let owner = segs[0];
-            let repo = segs[1];
-            let (title, og_path) = if segs.len() >= 4 && segs[2] == "pull" {
-                (
-                    format!("{owner}/{repo} · Pull Request #{}", segs[3]),
-                    format!("{owner}/{repo}/pull/{}", segs[3]),
-                )
-            } else if segs.len() >= 4 && segs[2] == "issues" {
-                (
-                    format!("{owner}/{repo} · Issue #{}", segs[3]),
-                    format!("{owner}/{repo}/issues/{}", segs[3]),
-                )
-            } else {
-                (format!("{owner}/{repo}"), format!("{owner}/{repo}"))
-            };
-            return Some(LinkPreview {
-                url: trimmed.to_owned(),
-                title: Some(title),
-                site_name: Some("GitHub".into()),
-                color: Some("#24292f".into()),
-                footer: Some(format!("{owner}/{repo}")),
-                image_url: Some(format!("https://opengraph.githubassets.com/1/{og_path}")),
-                ..LinkPreview::default()
-            });
-        }
     }
 
     None
@@ -569,20 +676,61 @@ mod tests {
     }
 
     #[test]
-    fn synthesizes_github_and_youtube_thumbnails() {
-        let gh = synthesize_link_preview("https://github.com/l0ng-ai/openidea/pull/9450").unwrap();
-        assert_eq!(gh.site_name.as_deref(), Some("GitHub"));
-        assert_eq!(
-            gh.image_url.as_deref(),
-            Some("https://opengraph.githubassets.com/1/l0ng-ai/openidea/pull/9450")
-        );
-
+    fn synthesizes_youtube_and_direct_image_thumbnails() {
         let yt = synthesize_link_preview("https://www.youtube.com/watch?v=dQw4w9WgXcQ").unwrap();
         assert_eq!(yt.site_name.as_deref(), Some("YouTube"));
         assert_eq!(
             yt.thumb_url.as_deref(),
             Some("https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
         );
+
+        let img = synthesize_link_preview("https://example.com/chart.png?v=1").unwrap();
+        assert_eq!(img.title.as_deref(), Some("chart.png"));
+        assert_eq!(
+            img.image_url.as_deref(),
+            Some("https://example.com/chart.png?v=1")
+        );
+
+        // Private GitHub URLs are NOT synthesized with generic Octocat opengraph images.
+        assert!(
+            synthesize_link_preview("https://github.com/infinity-microsoft/mango/pull/57331")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn parses_block_kit_app_unfurls_and_fields() {
+        let msg = serde_json::json!({
+            "attachments": [{
+                "is_app_unfurl": true,
+                "app_unfurl_url": "https://msi.datadoghq.com/monitors/29684901",
+                "color": "a30200",
+                "footer": "<https://github.com/infinity-microsoft/yolo|infinity-microsoft/yolo>",
+                "blocks": [
+                    {"type": "header", "text": {"type": "plain_text", "text": "Triggered: Log ingestion surge"}},
+                    {"type": "section", "text": {"type": "mrkdwn", "text": "Error rate exceeded 5x baseline"}, "fields": [{"type": "mrkdwn", "text": "*Env:* prod"}]},
+                    {"type": "image", "image_url": "https://files.slack.com/files-tmb/T1-F2/graph.png"},
+                    {"type": "context", "elements": [{"type": "mrkdwn", "text": "Datadog Monitor #29684901"}]}
+                ]
+            }]
+        });
+        let parsed = parse_slack_attachments(&msg);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].url, "https://msi.datadoghq.com/monitors/29684901");
+        assert_eq!(
+            parsed[0].title.as_deref(),
+            Some("Triggered: Log ingestion surge")
+        );
+        assert_eq!(
+            parsed[0].text.as_deref(),
+            Some("Error rate exceeded 5x baseline")
+        );
+        assert_eq!(parsed[0].fields, vec!["Env: prod"]);
+        assert_eq!(
+            parsed[0].image_url.as_deref(),
+            Some("https://files.slack.com/files-tmb/T1-F2/graph.png")
+        );
+        assert_eq!(parsed[0].footer.as_deref(), Some("infinity-microsoft/yolo"));
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Bidirectional JSON message protocol between the Rust Wasm actor, the
 //! Slack sidebar web view (`web/sidebar.html`), and individual keyed
 //! conversation web tabs (`web/chat.html`).
-use crate::model::{LinkPreview, SectionFilter, SectionSort, SidebarSnapshot, TabSnapshot};
+use crate::model::{
+    LinkPreview, ProviderAuthState, SectionFilter, SectionSort, SidebarSnapshot, TabSnapshot,
+};
 use serde::{Deserialize, Serialize};
 
 /// Messages sent from the Slack sidebar (`web/sidebar.html`) to the Rust Wasm plugin.
@@ -132,6 +134,21 @@ pub enum TabCommand {
         ts: String,
         url: String,
     },
+    ConnectProvider {
+        provider: String,
+        url: String,
+        #[serde(default)]
+        message_ts: Option<String>,
+    },
+    CancelProviderAuth {
+        provider: String,
+    },
+    DisconnectProvider {
+        provider: String,
+    },
+    CopyText {
+        text: String,
+    },
     SetChatFontSize {
         font_size: Option<u8>,
     },
@@ -167,6 +184,7 @@ pub enum TabOutbound {
     SelectionAttached { snippet: String },
     LinkPreview { preview: Box<LinkPreview> },
     LinkPreviewUnavailable { url: String },
+    ProviderAuth { state: Box<ProviderAuthState> },
     Error { message: String },
 }
 

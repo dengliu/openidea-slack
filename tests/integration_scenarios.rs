@@ -21,7 +21,10 @@ fn slack_host() -> MockHost {
         "net:ask",
         "net:microsoft.ai",
         "net:github.com",
-        "net:opengraph.githubassets.com",
+        "net:api.github.com",
+        "net:avatars.githubusercontent.com",
+        "net:api.us3.datadoghq.com",
+        "net:msi.datadoghq.com",
         "fs.read:/mock/slack/IndexedDB",
         "fs.read:~/Library/Application Support/Slack/IndexedDB",
         "net:wss-primary.slack.com",
@@ -39,6 +42,9 @@ fn slack_host() -> MockHost {
     host.declare_secret("slack_refresh_token");
     host.declare_secret("slack_app_token");
     host.declare_secret("slack_oauth_client_secret");
+    host.declare_secret("github_token");
+    host.declare_secret("datadog_api_key");
+    host.declare_secret("datadog_app_key");
     host
 }
 
@@ -1770,20 +1776,24 @@ fn scenario_17_link_unfurl_thumbnails_and_live_composer_preview() {
                 body: png_clone.clone(),
             });
         }
-        if req.url == "https://github.com/l0ng-ai/openidea/pull/9450" {
+        if req.url == "https://api.github.com/repos/l0ng-ai/openidea/pulls/9450" {
             assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
-            return Ok(HttpResponse {
-                status: 200,
-                headers: vec![("Content-Type".into(), "text/html".into())],
-                body: br#"<html><head>
-                    <meta property="og:title" content="feat: keyed web tabs (#9450)"/>
-                    <meta property="og:description" content="Adds contributes.webTabs"/>
-                    <meta property="og:image" content="https://opengraph.githubassets.com/1/l0ng-ai/openidea/pull/9450"/>
-                </head></html>"#
-                    .to_vec(),
-            });
+            return Ok(json_ok(serde_json::json!({
+                "number": 9450,
+                "title": "feat: keyed web tabs",
+                "state": "closed",
+                "merged": true,
+                "draft": false,
+                "additions": 420,
+                "deletions": 15,
+                "changed_files": 8,
+                "body": "Adds contributes.webTabs",
+                "user": {"login": "dengliu", "avatar_url": "https://avatars.githubusercontent.com/u/42"},
+                "head": {"ref": "feat/plugin-web-tabs"},
+                "base": {"ref": "main"}
+            })));
         }
-        if req.url == "https://opengraph.githubassets.com/1/l0ng-ai/openidea/pull/9450" {
+        if req.url == "https://avatars.githubusercontent.com/u/42?s=96" {
             assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
             return Ok(HttpResponse {
                 status: 200,
@@ -1869,10 +1879,11 @@ fn scenario_17_link_unfurl_thumbnails_and_live_composer_preview() {
         .expect("should emit live linkPreview outbound message");
     assert_eq!(
         preview_msg["preview"]["title"],
-        "feat: keyed web tabs (#9450)"
+        "#9450 feat: keyed web tabs"
     );
+    assert_eq!(preview_msg["preview"]["badge"], "Merged");
     assert!(
-        preview_msg["preview"]["imageDataUrl"]
+        preview_msg["preview"]["thumbDataUrl"]
             .as_str()
             .is_some_and(|s| s.starts_with("data:image/png;base64,"))
     );
@@ -1905,7 +1916,7 @@ fn scenario_17_link_unfurl_thumbnails_and_live_composer_preview() {
     assert_eq!(sent_msg.attachments.len(), 1);
     assert!(
         sent_msg.attachments[0]
-            .image_data_url
+            .thumb_data_url
             .as_deref()
             .is_some_and(|s| s.starts_with("data:image/png;base64,"))
     );
@@ -2288,4 +2299,430 @@ fn scenario_20_composer_preview_reuses_cached_history_and_dismiss_suppresses_sen
         multi.attachments[0].title.as_deref(),
         Some("Welcome to Cloud Native University")
     );
+}
+
+#[test]
+fn scenario_21_e2e_private_github_inline_connect_device_flow_keychain_and_reuse() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-gh-e2e");
+    let png_bytes: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ];
+    let poll_calls = std::sync::Arc::new(AtomicUsize::new(0));
+    let poll_calls_clone = poll_calls.clone();
+    let fake_gh_token = ["gho", "_e2e_enterprise_private_token_12345"].concat();
+    let expected_auth = format!("Bearer {fake_gh_token}");
+    let fake_gh_token_resp = fake_gh_token.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "D_SELF", "is_im": true, "user": "U_ME"}]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "presence": "active"})));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "messages": []})));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        // GitHub Device Flow step 1: request user code
+        if req.url == "https://github.com/login/device/code" {
+            return Ok(json_ok(serde_json::json!({
+                "device_code": "dev-code-xyz",
+                "user_code": "WDJB-MJHT",
+                "verification_uri": "https://github.com/login/device",
+                "expires_in": 900,
+                "interval": 5
+            })));
+        }
+        // GitHub Device Flow step 2: poll token (pending -> slow_down -> authorized)
+        if req.url == "https://github.com/login/oauth/access_token" {
+            let n = poll_calls_clone.fetch_add(1, Ordering::SeqCst);
+            return match n {
+                0 => Ok(json_ok(serde_json::json!({"error": "authorization_pending"}))),
+                1 => Ok(json_ok(serde_json::json!({"error": "slow_down", "interval": 10}))),
+                _ => Ok(json_ok(serde_json::json!({
+                    "access_token": fake_gh_token_resp,
+                    "token_type": "bearer",
+                    "scope": "repo,read:org"
+                }))),
+            };
+        }
+        // Private GitHub PR #57331: 404 before auth, 200 with real PR metadata once Keychain token is set!
+        if req.url == "https://api.github.com/repos/infinity-microsoft/mango/pulls/57331" {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str());
+            if auth != Some(expected_auth.as_str()) {
+                return Ok(HttpResponse {
+                    status: 404,
+                    headers: vec![("content-type".into(), "application/json".into())],
+                    body: br#"{"message":"Not Found"}"#.to_vec(),
+                });
+            }
+            return Ok(json_ok(serde_json::json!({
+                "number": 57331,
+                "title": "fix(local-path-provisioner): bound runtime",
+                "state": "open",
+                "draft": false,
+                "merged": false,
+                "additions": 12,
+                "deletions": 0,
+                "changed_files": 2,
+                "body": "Use Replace policy for pv-cleanup CronJob.",
+                "user": {"login": "dengliu_microsoft", "avatar_url": "https://avatars.githubusercontent.com/u/99"},
+                "head": {"ref": "fix/pv-cleanup"},
+                "base": {"ref": "main"}
+            })));
+        }
+        // Second private PR #57332: proves saved Keychain credential works automatically with zero prompt!
+        if req.url == "https://api.github.com/repos/infinity-microsoft/mango/pulls/57332" {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str());
+            assert_eq!(auth, Some(expected_auth.as_str()));
+            return Ok(json_ok(serde_json::json!({
+                "number": 57332,
+                "title": "feat(storage): enable NVMe cache tier",
+                "state": "closed",
+                "draft": false,
+                "merged": true,
+                "additions": 88,
+                "deletions": 14,
+                "changed_files": 4,
+                "user": {"login": "dengliu_microsoft", "avatar_url": "https://avatars.githubusercontent.com/u/99"},
+                "head": {"ref": "feat/nvme"},
+                "base": {"ref": "main"}
+            })));
+        }
+        if req.url == "https://avatars.githubusercontent.com/u/99?s=96" {
+            // Never leak GitHub bearer token to avatar CDN host!
+            assert!(!req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("authorization")));
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: png_bytes.clone(),
+            });
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("dm:D_SELF"))
+        .unwrap();
+
+    // Step 1: User pastes private GitHub PR URL -> receives inline Connect GitHub card (no browser opened yet!).
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message(
+                "dm:D_SELF",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://github.com/infinity-microsoft/mango/pull/57331"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert!(
+        host.opened_urls().is_empty(),
+        "must not auto-open browser before user clicks Connect"
+    );
+    let first_preview = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .expect("should emit inline auth card");
+    assert_eq!(first_preview["preview"]["authProvider"], "github");
+    assert!(first_preview["preview"]["imageDataUrl"].is_null());
+
+    // Step 2: User clicks Connect GitHub -> copies code to clipboard, opens browser, emits pending state!
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message(
+                "dm:D_SELF",
+                serde_json::json!({
+                    "op": "connectProvider",
+                    "provider": "github",
+                    "url": "https://github.com/infinity-microsoft/mango/pull/57331"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(host.clipboard().as_deref(), Some("WDJB-MJHT"));
+    assert!(
+        host.opened_urls()
+            .iter()
+            .any(|u| u == "https://github.com/login/device")
+    );
+    let pending_auth = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "providerAuth")
+        .expect("should emit pending providerAuth");
+    assert_eq!(pending_auth["state"]["status"], "pending");
+    assert_eq!(pending_auth["state"]["userCode"], "WDJB-MJHT");
+
+    // Step 3: Drive timer polls (authorization_pending -> slow_down -> authorized).
+    plugin.handle_events(&[Event::Timer("slack-github-device-poll".into())], &inv);
+    assert!(plugin.state.pending_github_auth.is_some());
+    plugin.handle_events(&[Event::Timer("slack-github-device-poll".into())], &inv);
+    assert_eq!(
+        plugin
+            .state
+            .pending_github_auth
+            .as_ref()
+            .unwrap()
+            .interval_sec,
+        10
+    );
+    plugin.handle_events(&[Event::Timer("slack-github-device-poll".into())], &inv);
+    assert!(plugin.state.pending_github_auth.is_none());
+
+    // Token saved securely in OS Keychain (never in storage JSON) and PR #57331 hydrated immediately!
+    let rich_pr = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .expect("should emit rich PR preview after auth");
+    assert_eq!(
+        rich_pr["preview"]["title"],
+        "#57331 fix(local-path-provisioner): bound runtime"
+    );
+    assert_eq!(rich_pr["preview"]["badge"], "Open");
+    assert_eq!(rich_pr["preview"]["authorName"], "@dengliu_microsoft");
+    assert!(rich_pr["preview"]["authProvider"].is_null());
+    assert!(
+        rich_pr["preview"]["thumbDataUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+    );
+
+    // Step 4: Pasting a SECOND private PR URL uses saved Keychain credential automatically with ZERO browser calls!
+    let opened_before = host.opened_urls().len();
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message(
+                "dm:D_SELF",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://github.com/infinity-microsoft/mango/pull/57332"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(host.opened_urls().len(), opened_before);
+    let second_pr = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .expect("should emit second PR preview automatically");
+    assert_eq!(
+        second_pr["preview"]["title"],
+        "#57332 feat(storage): enable NVMe cache tier"
+    );
+    assert_eq!(second_pr["preview"]["badge"], "Merged");
+
+    // Step 5: Disconnect removes the Keychain secret cleanly.
+    plugin.run_command("disconnect-github", &inv, None).unwrap();
+    assert!(!openidea_plugin::host::secret_is_set("github_token"));
+}
+
+#[test]
+fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-dd-e2e");
+    host.set_setting("datadogSite", "\"us3.datadoghq.com\"");
+
+    host.on_fetch(|req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_OPS", "name": "ops", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [{
+                    "ts": "1765900000.000100",
+                    "user": "U_ME",
+                    "text": "Alert fired",
+                    "attachments": [{
+                        "is_app_unfurl": true,
+                        "app_unfurl_url": "https://msi.datadoghq.com/monitors/29684901",
+                        "color": "a30200",
+                        "blocks": [
+                            {"type": "header", "text": {"type": "plain_text", "text": "Triggered: GPU Thermal Alert"}},
+                            {"type": "section", "text": {"type": "mrkdwn", "text": "Cluster node-42 exceeded threshold"}}
+                        ]
+                    }]
+                }]
+            })));
+        }
+        if req.url == "https://api.us3.datadoghq.com/api/v1/monitor/29684902" {
+            let api_key = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("dd-api-key"))
+                .map(|(_, v)| v.as_str());
+            let app_key = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("dd-application-key"))
+                .map(|(_, v)| v.as_str());
+            assert_eq!(api_key, Some("dd-api-secret"));
+            assert_eq!(app_key, Some("dd-app-secret"));
+            return Ok(json_ok(serde_json::json!({
+                "name": "[Cost] Log ingestion surge",
+                "overall_state": "Alert",
+                "type": "metric alert",
+                "message": "Log volume exceeded 5x baseline.",
+                "tags": ["service:souschef-falcon"]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_OPS"))
+        .unwrap();
+
+    // 1. Block Kit app unfurl on channel message parsed into structured attachment.
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_OPS", false));
+    assert_eq!(
+        snap.messages[0].attachments[0].title.as_deref(),
+        Some("Triggered: GPU Thermal Alert")
+    );
+    assert_eq!(
+        snap.messages[0].attachments[0].text.as_deref(),
+        Some("Cluster node-42 exceeded threshold")
+    );
+
+    // 2. Pasting an uncached Datadog monitor URL without keys emits inline Connect Datadog card.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://msi.datadoghq.com/monitors/29684902"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let dd_prompt = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(dd_prompt["preview"]["authProvider"], "datadog");
+
+    // 3. Connect Datadog opens browser keys page, saves API + App keys to Keychain, fetches live Monitor card!
+    host.answer_next_prompt(Some(&["dd-api-secret"]));
+    host.answer_next_prompt(Some(&["dd-app-secret"]));
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "connectProvider",
+                    "provider": "datadog",
+                    "url": "https://msi.datadoghq.com/monitors/29684902"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert!(
+        host.opened_urls()
+            .iter()
+            .any(|u| u == "https://msi.datadoghq.com/organization-settings/application-keys")
+    );
+    let dd_card = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(dd_card["preview"]["title"], "[Cost] Log ingestion surge");
+    assert_eq!(dd_card["preview"]["badge"], "Alert");
 }

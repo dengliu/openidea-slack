@@ -648,4 +648,90 @@ describe("ChatApp", () => {
     expect(root.style.getPropertyValue("--chat-font-size")).toBe("13px");
     expect(posted).toContainEqual({ op: "setChatFontSize", fontSize: null });
   });
+
+  it("supports end-to-end inline Connect GitHub Device Flow and swaps into rich PR preview card", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    const prUrl = "https://github.com/infinity-microsoft/mango/pull/57331";
+
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          draft: { text: prUrl, fromAgent: false, replyBroadcast: false },
+        })}
+      />,
+    );
+
+    // 1. Host detects private GitHub PR -> renders inline Connect GitHub card (no intrusive modal).
+    emit({
+      type: "linkPreview",
+      preview: {
+        url: prUrl,
+        siteName: "GitHub",
+        title: "infinity-microsoft/mango#57331",
+        color: "#24292f",
+        authProvider: "github",
+        authPrompt: "Sign in to GitHub to preview infinity-microsoft/mango#57331",
+      },
+    });
+    expect(screen.getByText("Sign in to GitHub to preview infinity-microsoft/mango#57331")).toBeInTheDocument();
+
+    // 2. User clicks Connect GitHub -> sends connectProvider op to plugin.
+    await user.click(screen.getByRole("button", { name: "Connect GitHub" }));
+    expect(posted).toContainEqual({
+      op: "connectProvider",
+      provider: "github",
+      url: prUrl,
+    });
+
+    // 3. Host emits pending Device Flow code -> card shows code, Copy, Open Browser, and Cancel buttons.
+    emit({
+      type: "providerAuth",
+      state: {
+        provider: "github",
+        status: "pending",
+        url: prUrl,
+        userCode: "WDJB-MJHT",
+        verificationUri: "https://github.com/login/device",
+        message: "Code copied to clipboard — paste it in your browser to authorize.",
+      },
+    });
+    expect(screen.getByLabelText("Device authorization code")).toHaveTextContent("WDJB-MJHT");
+
+    await user.click(screen.getByRole("button", { name: "Copy code" }));
+    expect(posted).toContainEqual({ op: "copyText", text: "WDJB-MJHT" });
+
+    await user.click(screen.getByRole("button", { name: "Open Browser" }));
+    expect(posted).toContainEqual({ op: "openInSlack", url: "https://github.com/login/device" });
+
+    // 4. User finishes authorizing in browser -> host saves token to Keychain & pushes rich PR card!
+    emit({
+      type: "providerAuth",
+      state: { provider: "github", status: "connected", url: prUrl },
+    });
+    emit({
+      type: "linkPreview",
+      preview: {
+        url: prUrl,
+        siteName: "GitHub",
+        title: "#57331 fix(local-path-provisioner): bound runtime",
+        badge: "Open",
+        authorName: "@dengliu_microsoft",
+        fields: ["+12 -0", "2 files", "fix/pv-cleanup -> main"],
+        color: "#1a7f37",
+        footer: "infinity-microsoft/mango",
+        thumbDataUrl: "data:image/png;base64,AUTHOR_AVATAR",
+      },
+    });
+
+    expect(screen.queryByRole("button", { name: "Connect GitHub" })).not.toBeInTheDocument();
+    expect(screen.getByText("#57331 fix(local-path-provisioner): bound runtime")).toBeInTheDocument();
+    expect(screen.getByText("Open")).toBeInTheDocument();
+    expect(screen.getByText("+12 -0")).toBeInTheDocument();
+    expect(screen.getByText("2 files")).toBeInTheDocument();
+    expect(screen.getByAltText("#57331 fix(local-path-provisioner): bound runtime")).toHaveAttribute(
+      "src",
+      "data:image/png;base64,AUTHOR_AVATAR",
+    );
+  });
 });

@@ -71,6 +71,8 @@ export interface LinkPreview {
   text?: string | null;
   siteName?: string | null;
   authorName?: string | null;
+  badge?: string | null;
+  fields?: string[];
   color?: string | null;
   footer?: string | null;
   serviceIconUrl?: string | null;
@@ -81,6 +83,17 @@ export interface LinkPreview {
   imageDataUrl?: string | null;
   isFile?: boolean;
   needsPermission?: boolean;
+  authProvider?: string | null;
+  authPrompt?: string | null;
+}
+
+export interface ProviderAuthState {
+  provider: string;
+  status: string;
+  url?: string | null;
+  userCode?: string | null;
+  verificationUri?: string | null;
+  message?: string | null;
 }
 
 export interface Message {

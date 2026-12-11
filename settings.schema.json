@@ -74,6 +74,18 @@
       "title": "OAuth HTTPS Redirect Bounce URL",
       "description": "HTTPS callback URL forwarding the PKCE code to OpenIDEA's local loopback listener (leave blank for loopback URI).",
       "default": ""
+    },
+    "githubOAuthClientId": {
+      "type": "string",
+      "title": "GitHub OAuth Client ID (optional)",
+      "description": "Custom GitHub OAuth App Client ID for Device Flow private link previews. Leave blank to use the default public GitHub CLI Device Flow client ID.",
+      "default": ""
+    },
+    "datadogSite": {
+      "type": "string",
+      "title": "Datadog API Site (optional)",
+      "description": "Datadog regional site for monitor/dashboard link previews (e.g. us3.datadoghq.com, us5.datadoghq.com, datadoghq.eu, datadoghq.com). Leave blank to auto-detect.",
+      "default": ""
     }
   }
 }

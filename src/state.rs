@@ -67,6 +67,8 @@ pub struct SlackState {
     pub thumb_cache_dirty: bool,
     /// Hosts declined during this session so we never re-prompt via `net:ask`.
     pub declined_preview_hosts: BTreeSet<String>,
+    /// Active non-blocking GitHub OAuth Device Flow (kept in memory only).
+    pub pending_github_auth: Option<crate::provider_auth::PendingGitHubAuth>,
     /// Cached channel member user IDs (`channel_id -> [user_id, ...]`) for `@` mention autocomplete.
     pub channel_members: BTreeMap<String, Vec<String>>,
     /// Tab key waiting for a delayed unfurl refresh after sending a message with a link.
@@ -204,6 +206,9 @@ impl SlackState {
     }
 
     pub fn cache_link_preview(&mut self, mut preview: crate::model::LinkPreview) {
+        if preview.auth_provider.is_some() || preview.needs_permission {
+            return;
+        }
         let key = normalize_preview_url(&preview.url);
         if key.is_empty() {
             return;
@@ -633,6 +638,16 @@ impl SlackState {
             && let Ok(v) = serde_json::from_str::<String>(&raw)
         {
             s.oauth_redirect_proxy_url = v.trim().to_owned();
+        }
+        if let Some(raw) = host::setting("githubOAuthClientId")
+            && let Ok(v) = serde_json::from_str::<String>(&raw)
+        {
+            s.github_oauth_client_id = v.trim().to_owned();
+        }
+        if let Some(raw) = host::setting("datadogSite")
+            && let Ok(v) = serde_json::from_str::<String>(&raw)
+        {
+            s.datadog_site = v.trim().to_owned();
         }
         self.settings = s;
         self.apply_repo_channel_flags();
