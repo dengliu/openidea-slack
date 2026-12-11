@@ -836,12 +836,6 @@ impl SlackState {
         {
             s.redact_secrets_on_share = v;
         }
-        if let Some(raw) = host::setting("agentProvider")
-            && let Ok(v) = serde_json::from_str::<String>(&raw)
-            && !v.trim().is_empty()
-        {
-            s.agent_provider = v;
-        }
         if let Some(raw) = host::setting("oauthClientId")
             && let Ok(v) = serde_json::from_str::<String>(&raw)
         {

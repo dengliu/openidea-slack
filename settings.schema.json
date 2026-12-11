@@ -43,13 +43,6 @@
       "description": "Scan code selections for tokens, API keys, and private keys before sharing to Slack.",
       "default": true
     },
-    "agentProvider": {
-      "type": "string",
-      "title": "Default Coding Agent Provider",
-      "description": "Provider selected when clicking Investigate in Agent on a Slack thread.",
-      "enum": ["claude", "codex", "copilot", "cursor", "gemini"],
-      "default": "claude"
-    },
     "oauthClientId": {
       "type": "string",
       "title": "OAuth Client ID",

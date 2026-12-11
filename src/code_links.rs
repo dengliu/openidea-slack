@@ -1,9 +1,8 @@
 //! Code-centric helpers:
 //! - Parsing Slack permalinks (`https://<team>.slack.com/archives/<CH>/p<TS>[?thread_ts=...]`)
 //! - Extracting clickable file/line anchors from stack traces and path references
-//! - Extracting unified `diff` fenced blocks for OpenIDEA's native Diff Viewer
-//! - Building structured prompts for "Investigate in Agent" (`agents.start-task`).
-use crate::model::{CodeAnchor, DiffBlock, Message};
+//! - Extracting unified `diff` fenced blocks for OpenIDEA's native Diff Viewer.
+use crate::model::{CodeAnchor, DiffBlock};
 
 /// Parsed Slack permalink target.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -333,54 +332,6 @@ fn parse_unified_diff(lines: &[&str]) -> Option<DiffBlock> {
         left: left.join("\n"),
         right: right.join("\n"),
     })
-}
-
-/// Composes a focused, structured prompt for `host::start_agent_task` from a Slack
-/// conversation or thread so the user can review and submit it in OpenIDEA's Agents window.
-pub fn build_agent_investigation_prompt(
-    channel_name: &str,
-    thread_ts: Option<&str>,
-    messages: &[Message],
-) -> String {
-    let mut out = String::new();
-    match thread_ts {
-        Some(ts) => out.push_str(&format!(
-            "Investigate this Slack thread from {channel_name} (thread {ts}) and propose a fix or root-cause analysis.\n\n"
-        )),
-        None => out.push_str(&format!(
-            "Investigate this Slack discussion from {channel_name} and propose next steps.\n\n"
-        )),
-    }
-
-    let mut unique_anchors = Vec::new();
-    for msg in messages {
-        for anchor in &msg.code_anchors {
-            if !unique_anchors.contains(&anchor.label) {
-                unique_anchors.push(anchor.label.clone());
-            }
-        }
-    }
-    if !unique_anchors.is_empty() {
-        out.push_str("Referenced code locations:\n");
-        for a in unique_anchors.iter().take(12) {
-            out.push_str(&format!("- `{a}`\n"));
-        }
-        out.push('\n');
-    }
-
-    out.push_str("Slack transcript:\n");
-    let start = messages.len().saturating_sub(25);
-    for msg in &messages[start..] {
-        let body = msg.text.trim();
-        if body.is_empty() {
-            continue;
-        }
-        out.push_str(&format!(
-            "- **{}** ({}): {}\n",
-            msg.author_name, msg.ts, body
-        ));
-    }
-    out
 }
 
 #[cfg(test)]

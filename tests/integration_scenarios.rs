@@ -1,6 +1,6 @@
 //! Comprehensive integration test suite for `dengliu.slack` covering all
 //! user workflows, sync tiers, tabs, badges, security/redaction, OAuth,
-//! Search Everywhere, Agent handoff, and MCP tools against `MockHost`.
+//! Search Everywhere, and MCP tools against `MockHost`.
 use openidea_plugin::mock::MockHost;
 use openidea_plugin::search::{SearchProvider, SearchTarget};
 use openidea_plugin::views::{TabBadge, TabPlacement, ViewEvent, Views};
@@ -39,7 +39,6 @@ fn slack_host() -> MockHost {
         "project.read",
         "editor.read",
         "vcs.read",
-        "agents",
     ]);
     host.declare_secret("slack_user_token");
     host.declare_secret("slack_refresh_token");
@@ -748,7 +747,7 @@ fn scenario_7_share_selection_redacts_secrets_and_populates_target_tab_draft() {
 }
 
 #[test]
-fn scenario_8_code_anchor_jump_diff_viewer_and_investigate_in_agent() {
+fn scenario_8_code_anchor_jump_and_diff_viewer() {
     let host = slack_host();
     host.add_file(
         "/project/services/orders/OrderService.java",
@@ -789,23 +788,6 @@ fn scenario_8_code_anchor_jump_diff_viewer_and_investigate_in_agent() {
         host.opened_diffs()[0].1.as_deref(),
         Some("OrderService.java")
     );
-
-    // 3. Click "Investigate in Agent" -> creates unsent agent task containing thread transcript & code anchors!
-    plugin
-        .handle(
-            "thread",
-            ViewEvent::from_tab_message(
-                "th:C_ALERTS:1765392100.000100",
-                r#"{"op":"investigateInAgent"}"#,
-            ),
-            &inv,
-        )
-        .unwrap();
-    let tasks = host.agent_tasks();
-    assert_eq!(tasks.len(), 1);
-    assert_eq!(tasks[0].provider, "claude");
-    assert!(tasks[0].prompt.contains("OrderService.java:142"));
-    assert!(tasks[0].prompt.contains("coupon == null"));
 }
 
 #[test]

@@ -145,7 +145,6 @@ pub enum TabCommand {
         left: String,
         right: String,
     },
-    InvestigateInAgent,
     AttachActiveSelection,
     LoadMentions,
     FetchLinkPreview {

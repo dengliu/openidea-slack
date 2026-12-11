@@ -7,7 +7,6 @@ Code-centric Slack inside OpenIDEA — designed with the same **sidebar + keyed 
 - **Code ↔ Slack Workflows:**
   - **Share Selection to Slack** (`Ctrl+Alt+Shift+S` / `Cmd+Alt+Shift+S` or Editor Context Menu) with built-in local **secret scanning & redaction** (AWS, GitHub, Slack, Bearer, PEM, credentials).
   - **Clickable Code Anchors & Diffs:** Stack traces (`OrderService.java:142`, `src/retry.rs:58`, Python tracebacks) jump straight to code (`views.open-location`), and fenced `diff` blocks open in OpenIDEA's native Diff Viewer (`views.open-diff`).
-  - **Investigate in Agent:** One-click handoff (`agents.start-task`) pre-fills an unsent coding-agent task with the thread transcript and referenced code locations.
   - **Scoped MCP Tools:** `slack_list_conversations`, `slack_read_messages` (supports Slack permalinks), `slack_search_messages`, `slack_open_conversation`, and `slack_draft_reply` (populates an unsent local composer draft for human review — never sends automatically).
   - **Search Everywhere:** Find channels, threads, DMs, and cached messages directly in Search Everywhere.
 - **Two-Tier Sync:**

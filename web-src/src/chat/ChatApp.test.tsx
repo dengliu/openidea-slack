@@ -126,9 +126,8 @@ describe("ChatApp", () => {
       split: true,
     });
 
-    // Investigate in Agent button
-    await user.click(screen.getByRole("button", { name: "Investigate in Agent" }));
-    expect(posted).toContainEqual({ op: "investigateInAgent" });
+    // Investigate in Agent header button is removed
+    expect(screen.queryByRole("button", { name: "Investigate in Agent" })).toBeNull();
   });
 
   it("supports Thread replyBroadcast checkbox, AI agent draft banner, @file:line attach, and Enter-to-send", async () => {

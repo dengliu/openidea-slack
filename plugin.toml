@@ -3,11 +3,11 @@ name = "Slack"
 version = "0.1.0"
 icon = "icons/slack.svg"
 icon-dark = "icons/slack_dark.svg"
-description = "Code-centric Slack for OpenIDEA: an Agents-style sidebar managing channels, threads and 1:1 DMs, with each conversation opening as a splittable editor tab, live sync, code-link navigation, secret redaction, and AI agent handoff."
+description = "Code-centric Slack for OpenIDEA: an Agents-style sidebar managing channels, threads and 1:1 DMs, with each conversation opening as a splittable editor tab, live sync, code-link navigation, and secret redaction."
 authors = ["Deng Liu"]
 homepage = "https://github.com/dengliu/openidea-slack"
 license = "Apache-2.0"
-change-notes = "0.1.0 — initial release with sidebar conversation manager, keyed Channel/Thread/DM editor tabs, Tier 1 adaptive polling, Tier 2 Socket Mode, Share Selection with secret redaction, stack-trace/diff navigation, Search Everywhere, Agent handoff, and MCP tools."
+change-notes = "0.1.0 — initial release with sidebar conversation manager, keyed Channel/Thread/DM editor tabs, Tier 1 adaptive polling, Tier 2 Socket Mode, Share Selection with secret redaction, stack-trace/diff navigation, Search Everywhere, and MCP tools."
 categories = ["tools"]
 engines.openidea = "^1.23"
 wasm = "dist/plugin.wasm"
@@ -46,7 +46,6 @@ optional = [
     "project.read",
     "editor.read",
     "vcs.read",
-    "agents",
 ]
 
 [[contributes.secrets]]

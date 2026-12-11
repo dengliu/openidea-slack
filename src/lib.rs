@@ -15,9 +15,7 @@ pub mod slack_files;
 pub mod slack_sections;
 pub mod state;
 
-use crate::code_links::{
-    build_agent_investigation_prompt, extract_code_anchors, extract_diff_blocks,
-};
+use crate::code_links::{extract_code_anchors, extract_diff_blocks};
 use crate::model::{
     ConversationKey, ConversationKind, DraftEntry, LinkPreview, Message, OAuthFlow,
     ProviderAuthState, SlackFile, SlackFileKind, SyncMode,
@@ -40,9 +38,8 @@ use openidea_plugin::host::{WebSocket, WebSocketRequest};
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
 use openidea_plugin::views::{TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch};
 use openidea_plugin::{
-    ContentDiff, Context, Error, Event, EventKind, Invocation, McpProvider, NewTask,
-    NotificationAction, NotificationLevel, PickItem, Plugin, StatusItem, StatusMenuEntry, host,
-    register_plugin,
+    ContentDiff, Context, Error, Event, EventKind, Invocation, McpProvider, NotificationAction,
+    NotificationLevel, PickItem, Plugin, StatusItem, StatusMenuEntry, host, register_plugin,
 };
 use serde_json::Value;
 
@@ -2250,22 +2247,6 @@ impl SlackPlugin {
         );
     }
 
-    fn investigate_in_agent(&self, key: &ConversationKey) -> Result<(), Error> {
-        let snap = self.state.tab_snapshot(key);
-        let prompt = build_agent_investigation_prompt(
-            &snap.channel_name,
-            key.thread_ts.as_deref(),
-            &snap.messages,
-        );
-        let task = NewTask {
-            provider: self.state.settings.agent_provider.clone(),
-            prompt,
-            fork: None,
-        };
-        let _task_id = host::start_agent_task(&task)?;
-        Ok(())
-    }
-
     pub fn search_cached_messages(&self, query: &str, limit: usize) -> Vec<Message> {
         let needle = query.to_ascii_lowercase();
         let mut out = Vec::new();
@@ -2747,18 +2728,6 @@ impl SlackPlugin {
                     title: Some(title),
                 };
                 let _ = host::open_diff(&diff, file_name.as_deref());
-            }
-            TabCommand::InvestigateInAgent => {
-                if let Err(err) = self.investigate_in_agent(key) {
-                    let _ = host::post_tab_message(
-                        key.tab_id(),
-                        &key_str,
-                        &serde_json::to_string(&TabOutbound::Error {
-                            message: format!("Could not start agent task: {err:?}"),
-                        })
-                        .unwrap_or_default(),
-                    );
-                }
             }
             TabCommand::AttachActiveSelection => {
                 self.attach_active_selection(key, ctx);

@@ -32,7 +32,6 @@ import {
   SearchIcon,
   SendIcon,
   SmileIcon,
-  SparkIcon,
   ThreadIcon,
   TrashIcon,
   UserIcon,
@@ -1010,15 +1009,6 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         </div>
 
         <div className="chat-header-actions">
-          <button
-            type="button"
-            className="btn"
-            title="Start a pre-filled Coding Agent task from this conversation"
-            onClick={() => send({ op: "investigateInAgent" })}
-          >
-            <SparkIcon size={13} />
-            <span>Investigate in Agent</span>
-          </button>
           <button
             type="button"
             className={`icon-btn ${findOpen ? "active" : ""}`}
