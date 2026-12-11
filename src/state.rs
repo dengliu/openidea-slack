@@ -1700,12 +1700,17 @@ pub fn is_stale_provider_placeholder(att: &crate::model::LinkPreview) -> bool {
             .text
             .as_deref()
             .is_some_and(|t| t.contains("shortlinks require browser SSO"));
-    // Upgrade older Datadog dashboard/monitor/shortlink cache entries that didn't yet carry a live chart.
+    // Upgrade older Datadog dashboard/monitor/shortlink cache entries that didn't yet carry a real chart.
     let stale_datadog_no_chart = att.site_name.as_deref() == Some("Datadog")
         && (att.url.contains("/dashboard/")
             || att.url.contains("/monitors/")
-            || att.url.contains("/s/"))
+            || att.url.contains("/s/")
+            || att.url.contains("/u/"))
         && ((att.image_url.is_none() && att.thumb_url.is_none())
+            || att
+                .title
+                .as_deref()
+                .is_some_and(|t| t.starts_with("Datadog Widget ("))
             || (att
                 .image_url
                 .as_deref()

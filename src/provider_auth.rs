@@ -273,7 +273,7 @@ pub fn parse_datadog_url(url: &str) -> Option<DatadogTarget> {
             id: segs[1].to_owned(),
         });
     }
-    if !segs.is_empty() && segs[0] == "s" {
+    if !segs.is_empty() && (segs[0] == "s" || segs[0] == "u") {
         return Some(DatadogTarget::ShortLink {
             host,
             path: format!("/{}", path_part.trim_start_matches('/')),
@@ -1112,12 +1112,24 @@ fn fetch_datadog_preview(
         DatadogTarget::ShortLink { host, path } => {
             let meta = effective_datadog_meta(host, configured_site, oauth_meta);
             // 1. Try Datadog MCP `widgets` toolset (`get_widget`), which officially supports
-            // URL resolution of Datadog `/s/...` share links using the user's OAuth 2.1 identity!
-            if has_oauth
-                && let Ok(mut sess) = McpSession::connect(&meta)
-                && let Some(card) = fetch_card_via_get_widget(&mut sess, url, host, None, None)
-            {
-                return card;
+            // URL resolution of Datadog `/s/...` and `/u/...` share links using OAuth 2.1!
+            if has_oauth {
+                match McpSession::connect(&meta) {
+                    Ok(mut sess) => {
+                        if let Some(card) =
+                            fetch_card_via_get_widget(&mut sess, url, host, None, None)
+                        {
+                            return card;
+                        }
+                    }
+                    Err(DatadogErr::Auth) => {
+                        return datadog_auth_card(url, host, &format!("Share Link ({host})"), true);
+                    }
+                    Err(DatadogErr::Denied) => {
+                        return datadog_permission_card(url, &format!("Share Link ({host})"));
+                    }
+                    Err(DatadogErr::Other) => {}
+                }
             }
             // 2. Fallback: probe the shortlink directly with OAuth Bearer in case Datadog redirects it.
             if is_datadog_host(host)
@@ -1414,33 +1426,9 @@ impl McpSession {
     fn has_tool(&mut self, tool_name: &str) -> bool {
         self.tool_schema(tool_name).is_some()
     }
-
-    fn tool_names(&mut self) -> Vec<String> {
-        let _ = self.tool_schema("get_datadog_metric");
-        self.tools_cache
-            .as_ref()
-            .map(|tools| {
-                tools
-                    .iter()
-                    .filter_map(|t| t["name"].as_str().map(str::to_owned))
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
 }
 
-/// Writes a small non-secret diagnostic JSON file into the plugin's private data directory
-/// (`datadog_last_mcp.json`) so unexpected Datadog MCP tool schemas or payload shapes can be diagnosed.
-fn write_datadog_diag(entry: Value) {
-    if let Ok(dir) = host::fs::plugin_dir() {
-        let path = format!("{}/datadog_last_mcp.json", dir.trim_end_matches('/'));
-        if let Ok(pretty) = serde_json::to_string_pretty(&entry) {
-            let _ = host::fs::write_file(&path, &pretty);
-        }
-    }
-}
-
-/// Uses Datadog's official MCP `widgets` toolset (`get_widget`) to resolve a share link (`/s/...`)
+/// Uses Datadog's official MCP `widgets` toolset (`get_widget`) to resolve a share link (`/s/...`, `/u/...`)
 /// or dashboard widget directly into a `LinkPreview` with live chart thumbnail.
 fn fetch_card_via_get_widget(
     sess: &mut McpSession,
@@ -1459,22 +1447,8 @@ fn fetch_card_via_get_widget(
         from_sec,
         to_sec,
     );
-    let rpc = match sess.call_tool("get_widget", args.clone()) {
-        Ok(v) => v,
-        Err(_) => return None,
-    };
-    let parsed = crate::datadog_chart::parse_widget_tool_result(&rpc);
-    let Some(res) = parsed else {
-        let snippet: String = rpc.to_string().chars().take(1800).collect();
-        write_datadog_diag(serde_json::json!({
-            "step": "get_widget_empty",
-            "url": url,
-            "tool_schema": schema,
-            "args": args,
-            "response_snippet": snippet,
-        }));
-        return None;
-    };
+    let rpc = sess.call_tool("get_widget", args).ok()?;
+    let res = crate::datadog_chart::parse_widget_tool_result(&rpc)?;
 
     let title = res
         .title
@@ -1510,17 +1484,23 @@ fn fetch_card_via_get_widget(
         return Some(card);
     }
     if !res.series.is_empty() {
+        let eff_from = if res.from_sec > 0 {
+            res.from_sec
+        } else {
+            from_sec
+        };
+        let eff_to = if res.to_sec > 0 { res.to_sec } else { to_sec };
         let spec = crate::datadog_chart::WidgetSpec {
             id: widget_id.map(str::to_owned),
             title,
             widget_type,
-            display_type: res.display_type.unwrap_or_else(|| "area".into()),
+            display_type: res.display_type.unwrap_or_else(|| "line".into()),
             palette: res.palette,
             data_source: "metrics".into(),
             queries: Vec::new(),
-            markers: Vec::new(),
-            from_sec,
-            to_sec,
+            markers: res.markers,
+            from_sec: eff_from,
+            to_sec: eff_to,
             unit_hint: None,
         };
         let cache_key = format!("widget-{}", url_hash_hex(url));
@@ -1528,14 +1508,6 @@ fn fetch_card_via_get_widget(
         return Some(card);
     }
 
-    let snippet: String = rpc.to_string().chars().take(1800).collect();
-    write_datadog_diag(serde_json::json!({
-        "step": "get_widget_no_series",
-        "url": url,
-        "tool_schema": schema,
-        "args": args,
-        "response_snippet": snippet,
-    }));
     None
 }
 
@@ -1634,7 +1606,6 @@ fn enrich_datadog_widget_thumbnail(
     // Tier 0: Datadog MCP `widgets` toolset (`get_widget`), if available — directly returns
     // interactive widget chart data or native images for dashboards & share links.
     let mut all_series = Vec::new();
-    let mut diag_entries: Vec<Value> = Vec::new();
     if let Some(ref mut sess) = session
         && let Some(gw_schema) = sess.tool_schema("get_widget")
     {
@@ -1650,33 +1621,37 @@ fn enrich_datadog_widget_thumbnail(
             start_sec,
             end_sec,
         );
-        if let Ok(rpc) = sess.call_tool("get_widget", args.clone()) {
-            if let Some(res) = crate::datadog_chart::parse_widget_tool_result(&rpc) {
-                if let Some(img_data) = res.image_data_url {
-                    card.image_url = Some(format!("datadog-chart://{cache_key}"));
-                    card.image_data_url = Some(img_data);
-                    return;
-                }
-                if let Some(img_url) = res.image_url
-                    && is_trusted_datadog_https_url(&img_url)
-                    && let Ok(data_url) = crate::link_preview::fetch_thumbnail_data_url(&img_url)
-                {
-                    card.image_url = Some(img_url);
-                    card.image_data_url = Some(data_url);
-                    return;
-                }
-                if !res.series.is_empty() {
-                    all_series.extend(res.series);
-                }
+        if let Ok(rpc) = sess.call_tool("get_widget", args)
+            && let Some(res) = crate::datadog_chart::parse_widget_tool_result(&rpc)
+        {
+            if let Some(img_data) = res.image_data_url {
+                card.image_url = Some(format!("datadog-chart://{cache_key}"));
+                card.image_data_url = Some(img_data);
+                return;
             }
-            if all_series.is_empty() {
-                let snippet: String = rpc.to_string().chars().take(1200).collect();
-                diag_entries.push(serde_json::json!({
-                    "tool": "get_widget",
-                    "schema": gw_schema,
-                    "args": args,
-                    "response_snippet": snippet,
-                }));
+            if let Some(img_url) = res.image_url
+                && is_trusted_datadog_https_url(&img_url)
+                && let Ok(data_url) = crate::link_preview::fetch_thumbnail_data_url(&img_url)
+            {
+                card.image_url = Some(img_url);
+                card.image_data_url = Some(data_url);
+                return;
+            }
+            if !res.series.is_empty() {
+                if effective_spec.markers.is_empty() && !res.markers.is_empty() {
+                    effective_spec.markers = res.markers;
+                }
+                if let Some(dt) = res.display_type {
+                    effective_spec.display_type = dt;
+                }
+                if effective_spec.palette.is_none() && res.palette.is_some() {
+                    effective_spec.palette = res.palette;
+                }
+                if res.from_sec > 0 && res.to_sec > res.from_sec {
+                    effective_spec.from_sec = res.from_sec;
+                    effective_spec.to_sec = res.to_sec;
+                }
+                all_series.extend(res.series);
             }
         }
     }
@@ -1705,7 +1680,7 @@ fn enrich_datadog_widget_thumbnail(
             && let Some(ref mut sess) = session
             && sess.has_tool("execute_code")
         {
-            let (s_url, code_series, code_diag) = fetch_graph_snapshot_or_series_via_mcp_code(
+            let (s_url, code_series) = fetch_graph_snapshot_or_series_via_mcp_code(
                 sess,
                 first_q,
                 start_sec,
@@ -1714,9 +1689,6 @@ fn enrich_datadog_widget_thumbnail(
             );
             snap_url = s_url;
             all_series.extend(code_series);
-            if let Some(d) = code_diag {
-                diag_entries.push(d);
-            }
         }
 
         if let Some(url_str) = snap_url
@@ -1743,36 +1715,9 @@ fn enrich_datadog_widget_thumbnail(
                 start_sec,
                 end_sec,
             );
-            match sess.call_tool("get_datadog_metric", args.clone()) {
-                Ok(rpc) => {
-                    let parsed = crate::datadog_chart::parse_metric_series(&rpc);
-                    if parsed.is_empty() {
-                        let snippet: String = rpc.to_string().chars().take(1200).collect();
-                        diag_entries.push(serde_json::json!({
-                            "tool": "get_datadog_metric",
-                            "schema": schema,
-                            "args": args,
-                            "response_snippet": snippet,
-                        }));
-                    }
-                    all_series.extend(parsed);
-                }
-                Err(_) => {
-                    diag_entries.push(serde_json::json!({
-                        "tool": "get_datadog_metric",
-                        "schema": schema,
-                        "args": args,
-                        "error": "call_failed",
-                    }));
-                }
+            if let Ok(rpc) = sess.call_tool("get_datadog_metric", args) {
+                all_series.extend(crate::datadog_chart::parse_metric_series(&rpc));
             }
-        }
-        if all_series.is_empty() {
-            write_datadog_diag(serde_json::json!({
-                "url": card.url,
-                "available_tools": sess.tool_names(),
-                "attempts": diag_entries,
-            }));
         }
     }
 
@@ -1804,34 +1749,30 @@ fn fetch_graph_snapshot_or_series_via_mcp_code(
     start_sec: i64,
     end_sec: i64,
     title: &str,
-) -> (
-    Option<String>,
-    Vec<crate::datadog_chart::ChartSeries>,
-    Option<Value>,
-) {
+) -> (Option<String>, Vec<crate::datadog_chart::ChartSeries>) {
     let Ok(q_json) = serde_json::to_string(metric_query) else {
-        return (None, Vec::new(), None);
+        return (None, Vec::new());
     };
     let Ok(t_json) = serde_json::to_string(title) else {
-        return (None, Vec::new(), None);
+        return (None, Vec::new());
     };
     let code = format!(
-        "const out = {{ snapshot_url: null, series: [], dd_keys: Object.keys(dd || {{}}).slice(0, 30) }};\n\
+        "const out = {{ snapshot_url: null, series: [] }};\n\
          try {{\n\
            const snapApi = dd.snapshots || dd.v1?.snapshots;\n\
            if (snapApi && typeof snapApi.getGraphSnapshot === 'function') {{\n\
              const r = await snapApi.getGraphSnapshot({{ metricQuery: {q_json}, start: {start_sec}, end: {end_sec}, title: {t_json}, width: 600, height: 240 }});\n\
              out.snapshot_url = r?.snapshotUrl || r?.snapshot_url || null;\n\
            }}\n\
-         }} catch (e) {{ out.snap_err = String(e); }}\n\
+         }} catch (_e) {{}}\n\
          if (!out.snapshot_url) {{\n\
            try {{\n\
              const mApi = dd.metrics || dd.v1?.metrics;\n\
              if (mApi && typeof mApi.queryMetrics === 'function') {{\n\
                const m = await mApi.queryMetrics({{ from: {start_sec}, to: {end_sec}, query: {q_json} }});\n\
-               out.series = (m?.series || []).slice(0, 5).map(s => ({{ scope: s.scope || s.displayName || s.metric || 'Metric', pointlist: s.pointlist || [] }}));\n\
+               out.series = (m?.series || []).slice(0, 10).map(s => ({{ scope: s.scope || s.displayName || s.metric || 'Metric', pointlist: s.pointlist || [] }}));\n\
              }}\n\
-           }} catch (e) {{ out.metric_err = String(e); }}\n\
+           }} catch (_e) {{}}\n\
          }}\n\
          return out;"
     );
@@ -1849,27 +1790,10 @@ fn fetch_graph_snapshot_or_series_via_mcp_code(
     let mut args = serde_json::Map::new();
     args.insert(code_key, Value::String(code));
     let Ok(rpc) = sess.call_tool("execute_code", Value::Object(args)) else {
-        return (None, Vec::new(), None);
+        return (None, Vec::new());
     };
-    let Some((json, raw)) = extract_mcp_result_payload(&rpc) else {
-        let snippet: String = rpc.to_string().chars().take(900).collect();
-        return (
-            None,
-            Vec::new(),
-            Some(
-                serde_json::json!({ "tool": "execute_code", "schema": schema, "response_snippet": snippet }),
-            ),
-        );
-    };
-    let Some(v) = json else {
-        let snippet: String = raw.unwrap_or_default().chars().take(900).collect();
-        return (
-            None,
-            Vec::new(),
-            Some(
-                serde_json::json!({ "tool": "execute_code", "schema": schema, "raw_text": snippet }),
-            ),
-        );
+    let Some((Some(v), _)) = extract_mcp_result_payload(&rpc) else {
+        return (None, Vec::new());
     };
     let snap = v["snapshot_url"]
         .as_str()
@@ -1878,15 +1802,7 @@ fn fetch_graph_snapshot_or_series_via_mcp_code(
         .filter(|u| is_trusted_datadog_https_url(u))
         .map(str::to_owned);
     let series = crate::datadog_chart::parse_series_from_json(&v);
-    let diag = if snap.is_none() && series.is_empty() {
-        let snippet: String = v.to_string().chars().take(900).collect();
-        Some(
-            serde_json::json!({ "tool": "execute_code", "schema": schema, "json_snippet": snippet }),
-        )
-    } else {
-        None
-    };
-    (snap, series, diag)
+    (snap, series)
 }
 
 /// Parses an MCP Streamable HTTP response (either direct JSON-RPC or SSE `data: {...}` frames).

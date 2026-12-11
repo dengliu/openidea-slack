@@ -548,8 +548,8 @@ pub fn build_metric_tool_args(
 }
 
 /// Builds exact `get_widget` MCP tool arguments (`widgets` toolset) from its live `inputSchema`.
-/// Supports URL mode (including `/s/...` share links, `/dashboard/...`, `/monitors/...`) AND
-/// dashboard_id + widget_id lookup mode.
+/// Supports URL mode (including `/s/...`, `/u/...` share links, and focused/fullscreen `/dashboard/...` URLs)
+/// AND `dashboard_id` + `widget_id` lookup mode.
 pub fn build_get_widget_args(
     tool_schema: Option<&Value>,
     url: &str,
@@ -570,23 +570,37 @@ pub fn build_get_widget_args(
                 Value::String("Rendering widget preview for Slack link".into()),
             );
         }
-
-        // Prefer dashboard_id + widget_id when both are known and supported by schema;
-        // otherwise pass URL (works for `/s/...` share links and full dashboard/monitor URLs!).
-        let has_dash_keys = dashboard_id.is_some()
-            && widget_id.is_some()
-            && props.contains_key("dashboard_id")
-            && props.contains_key("widget_id");
+        if props.contains_key("telemetry") {
+            map.insert(
+                "telemetry".into(),
+                serde_json::json!({
+                    "intent": "Render preview chart for pasted Datadog widget link"
+                }),
+            );
+        }
 
         let url_key = props
             .keys()
             .find(|k| {
                 matches!(
                     k.as_str(),
-                    "url" | "widget_url" | "share_url" | "datadog_url" | "link"
+                    "widget_url" | "url" | "share_url" | "datadog_url" | "link"
                 )
             })
             .cloned();
+
+        // Prefer `widget_url` for `/s/`, `/u/`, or focused/fullscreen dashboard URLs because Datadog's
+        // `get_widget` preserves the URL's exact timeframe, template variables, and focused widget!
+        let url_is_direct_widget = url.contains("/s/")
+            || url.contains("/u/")
+            || url.contains("tile_focus=")
+            || url.contains("fullscreen_widget=");
+
+        let has_dash_keys = !url_is_direct_widget
+            && dashboard_id.is_some()
+            && widget_id.is_some()
+            && props.contains_key("dashboard_id")
+            && props.contains_key("widget_id");
 
         if has_dash_keys {
             if let Some(did) = dashboard_id {
@@ -604,31 +618,15 @@ pub fn build_get_widget_args(
                     map.insert("widget_id".into(), Value::String(wid.to_owned()));
                 }
             }
-            if let Some(mprop) = props.get("mode")
-                && let Some(arr) = mprop["enum"].as_array()
-                && let Some(m) = arr
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .find(|s| s.contains("dash"))
-            {
-                map.insert("mode".into(), Value::String(m.to_owned()));
-            }
         } else if let Some(uk) = url_key {
             map.insert(uk, Value::String(url.to_owned()));
-            if let Some(mprop) = props.get("mode")
-                && let Some(arr) = mprop["enum"].as_array()
-                && let Some(m) = arr
-                    .iter()
-                    .filter_map(|v| v.as_str())
-                    .find(|s| s.contains("url") || s.contains("link"))
-            {
-                map.insert("mode".into(), Value::String(m.to_owned()));
-            }
         } else {
-            map.insert("url".into(), Value::String(url.to_owned()));
+            map.insert("widget_url".into(), Value::String(url.to_owned()));
         }
 
-        if from_sec > 0 && to_sec > from_sec {
+        // Only pass explicit from_ts/to_ts when not using a /s/ or /u/ shortlink (shortlinks embed their own timeframe).
+        let is_shortlink = url.contains("/s/") || url.contains("/u/");
+        if !is_shortlink && from_sec > 0 && to_sec > from_sec {
             for (k, prop) in props {
                 let kl = k.to_ascii_lowercase();
                 let is_from = matches!(
@@ -647,20 +645,20 @@ pub fn build_get_widget_args(
                     .as_str()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if prop_accepts_type(prop, "string") {
-                    map.insert(k.clone(), Value::String(format_iso8601_utc(ts_sec)));
-                } else {
+                if prop_accepts_type(prop, "integer") || prop_accepts_type(prop, "number") {
                     let use_ms =
                         kl.ends_with("_ms") || desc.contains("millisecond") || desc.contains(" ms");
                     let val = if use_ms { ts_sec * 1000 } else { ts_sec };
                     map.insert(k.clone(), Value::Number(val.into()));
+                } else {
+                    map.insert(k.clone(), Value::String(format_iso8601_utc(ts_sec)));
                 }
             }
         }
         return Value::Object(map);
     }
 
-    map.insert("url".into(), Value::String(url.to_owned()));
+    map.insert("widget_url".into(), Value::String(url.to_owned()));
     Value::Object(map)
 }
 
@@ -671,13 +669,16 @@ pub struct WidgetToolResult {
     pub widget_type: Option<String>,
     pub display_type: Option<String>,
     pub palette: Option<String>,
+    pub markers: Vec<ChartMarker>,
+    pub from_sec: i64,
+    pub to_sec: i64,
     pub image_data_url: Option<String>,
     pub image_url: Option<String>,
     pub series: Vec<ChartSeries>,
 }
 
-/// Extracts native MCP images, snapshot URLs, widget metadata, and live timeseries/binned series
-/// from a Datadog MCP `get_widget` JSON-RPC response.
+/// Extracts native MCP images, snapshot URLs, widget metadata (`widget_definition`, `markers`,
+/// `palette`, `from_ts`/`to_ts`), and exact raw timeseries/scalar series from Datadog MCP `get_widget`.
 pub fn parse_widget_tool_result(rpc: &Value) -> Option<WidgetToolResult> {
     let result = rpc.get("result")?;
     if result["isError"].as_bool() == Some(true) {
@@ -709,24 +710,18 @@ pub fn parse_widget_tool_result(rpc: &Value) -> Option<WidgetToolResult> {
     {
         json_roots.push(meta.clone());
     }
+    let mut combined_text = String::new();
     if let Some(arr) = result["content"].as_array() {
-        let mut text = String::new();
         for item in arr {
             if let Some(t) = item["text"].as_str() {
-                if !text.is_empty() {
-                    text.push('\n');
+                if !combined_text.is_empty() {
+                    combined_text.push('\n');
                 }
-                text.push_str(t);
+                combined_text.push_str(t);
             }
         }
-        let trimmed = text.trim();
+        let trimmed = combined_text.trim();
         if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
-            json_roots.push(v);
-        } else if let Some(start) = trimmed.find('{')
-            && let Some(end) = trimmed.rfind('}')
-            && end > start
-            && let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end])
-        {
             json_roots.push(v);
         }
     }
@@ -736,6 +731,15 @@ pub fn parse_widget_tool_result(rpc: &Value) -> Option<WidgetToolResult> {
         if out.series.is_empty() {
             out.series = parse_series_from_json(root);
         }
+    }
+
+    // 3. Fallback: de-quantize Datadog's `<DATA>` quantized sparkline blocks when structured data is absent.
+    if out.series.is_empty() {
+        let data_text = result
+            .get("structuredContent")
+            .and_then(|sc| sc["content_text"].as_str())
+            .unwrap_or(&combined_text);
+        out.series = parse_datadog_quantized_text(data_text, out.from_sec, out.to_sec);
     }
     if out.series.is_empty() {
         out.series = parse_metric_series(rpc);
@@ -753,15 +757,111 @@ pub fn parse_widget_tool_result(rpc: &Value) -> Option<WidgetToolResult> {
 }
 
 fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: usize) {
-    if depth > 4 {
+    if depth > 5 {
         return;
     }
     let Some(obj) = v.as_object() else { return };
+
+    // Time range (`from_ts` / `to_ts` in seconds or ms)
+    if out.from_sec == 0
+        && let Some(ts) = obj.get("from_ts").and_then(|x| x.as_i64())
+    {
+        out.from_sec = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+    }
+    if out.to_sec == 0
+        && let Some(ts) = obj.get("to_ts").and_then(|x| x.as_i64())
+    {
+        out.to_sec = if ts > 100_000_000_000 { ts / 1000 } else { ts };
+    }
+
+    // Direct `widget_definition` (Datadog's exact get_widget structuredContent schema!)
+    if let Some(def) = obj.get("widget_definition").and_then(|x| x.as_object()) {
+        if out.title.is_none()
+            && let Some(t) = def
+                .get("title")
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            out.title = Some(t.to_owned());
+        }
+        if out.widget_type.is_none()
+            && let Some(wt) = def
+                .get("type")
+                .and_then(|x| x.as_str())
+                .filter(|s| !s.is_empty())
+        {
+            out.widget_type = Some(wt.to_ascii_lowercase());
+        }
+        if let Some(reqs) = def.get("requests").and_then(|x| x.as_array()) {
+            for req in reqs {
+                if out.display_type.is_none()
+                    && let Some(dt) = req["display_type"].as_str().filter(|s| !s.is_empty())
+                {
+                    out.display_type = Some(dt.to_ascii_lowercase());
+                }
+                if out.palette.is_none()
+                    && let Some(p) = req["style"]["palette"].as_str().filter(|s| !s.is_empty())
+                {
+                    out.palette = Some(p.to_ascii_lowercase());
+                }
+                // Synthesize a readable title from the metric query when share links leave `title: ""`.
+                if out.title.is_none()
+                    && let Some(q) = req["queries"]
+                        .as_array()
+                        .and_then(|qs| qs.first())
+                        .and_then(|q0| q0["query"].as_str())
+                        .or_else(|| req["q"].as_str())
+                {
+                    out.title = prettify_datadog_query_title(q);
+                }
+            }
+        }
+        if out.markers.is_empty()
+            && let Some(ms) = def.get("markers").and_then(|x| x.as_array())
+        {
+            for m in ms {
+                if let Some(val_str) = m["value"].as_str()
+                    && let Some(val) = parse_marker_value(val_str)
+                {
+                    let dt = m["display_type"].as_str().unwrap_or("");
+                    let color = if dt.contains("error") {
+                        "#dc2626"
+                    } else if dt.contains("warning") {
+                        "#d97706"
+                    } else if dt.contains("ok") {
+                        "#16a34a"
+                    } else {
+                        "#632ca6"
+                    };
+                    out.markers.push(ChartMarker {
+                        value: val,
+                        label: m["label"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        color: color.into(),
+                    });
+                }
+            }
+        }
+    }
+
+    if out.description.is_none()
+        && let Some(rs_txt) = obj
+            .get("render_summary")
+            .and_then(|rs| rs["text"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        out.description = Some(rs_txt.to_owned());
+    }
+
     if out.title.is_none()
         && let Some(t) = obj
             .get("title")
             .or_else(|| obj.get("widget_title"))
-            .or_else(|| obj.get("name"))
             .and_then(|x| x.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -825,6 +925,99 @@ fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: u
             extract_widget_meta_recursive(child, out, depth + 1);
         }
     }
+}
+
+/// Converts a raw Datadog metric query like
+/// `sum:kubernetes_state.pod.count{kube_node:aks-system-*,kube_cluster_name:falcon-phx-ca} by {kube_node}`
+/// into a clean fallback card title like `kubernetes_state.pod.count (falcon-phx-ca)`.
+fn prettify_datadog_query_title(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let before_brace = trimmed.split('{').next().unwrap_or(trimmed);
+    let metric = before_brace
+        .rsplit(':')
+        .next()
+        .unwrap_or(before_brace)
+        .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
+    if metric.is_empty() {
+        return None;
+    }
+    if let Some((_, after)) = trimmed.split_once('{')
+        && let Some((scope, _)) = after.split_once('}')
+    {
+        let tags: Vec<&str> = scope
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != "*")
+            .filter_map(|t| t.split_once(':').map(|(_, v)| v).or(Some(t)))
+            .take(2)
+            .collect();
+        if !tags.is_empty() {
+            return Some(format!("{metric} ({})", tags.join(", ")));
+        }
+    }
+    Some(metric.to_owned())
+}
+
+/// De-quantizes Datadog `get_widget` `<DATA>` text blocks (`quantized[0=min, 99=max]: 7,8,...`)
+/// as a clean fallback if `structuredContent.widget_response` is absent.
+fn parse_datadog_quantized_text(text: &str, from_sec: i64, to_sec: i64) -> Vec<ChartSeries> {
+    let mut out = Vec::new();
+    let mut last_label: Option<String> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("quantized[")
+            && let Some((bounds, vals_str)) = rest.split_once("]:")
+        {
+            let mut min_v: Option<f64> = None;
+            let mut max_v: Option<f64> = None;
+            for part in bounds.split(',') {
+                let p = part.trim();
+                if let Some(v) = p.strip_prefix("0=") {
+                    min_v = v.trim().parse::<f64>().ok();
+                } else if let Some(v) = p.strip_prefix("99=") {
+                    max_v = v.trim().parse::<f64>().ok();
+                }
+            }
+            if let (Some(lo), Some(hi)) = (min_v, max_v) {
+                let raw_vals: Vec<&str> = vals_str.split(',').map(str::trim).collect();
+                let n = raw_vals.len().max(1);
+                let mut points = Vec::new();
+                for (i, tok) in raw_vals.iter().enumerate() {
+                    if let Ok(q) = tok.parse::<f64>()
+                        && q.is_finite()
+                    {
+                        let val = lo + (q / 99.0) * (hi - lo);
+                        let t = if from_sec > 0 && to_sec > from_sec && n > 1 {
+                            from_sec as f64
+                                + (i as f64 / (n - 1) as f64) * (to_sec - from_sec) as f64
+                        } else {
+                            i as f64
+                        };
+                        points.push((t, val));
+                    }
+                }
+                if !points.is_empty() {
+                    out.push(ChartSeries {
+                        label: last_label
+                            .take()
+                            .unwrap_or_else(|| format!("Series {}", out.len() + 1)),
+                        points,
+                    });
+                }
+            }
+        } else if !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.starts_with('<')
+            && trimmed.contains("avg=")
+            && let Some(tok) = trimmed.split_whitespace().next()
+        {
+            last_label = Some(tok.to_owned());
+        }
+    }
+    out
 }
 
 /// Parses timeseries data from a Datadog MCP `get_datadog_metric` JSON-RPC result
@@ -939,39 +1132,121 @@ fn parse_series_from_json_depth(v: &Value, depth: usize) -> Vec<ChartSeries> {
         }
     }
 
-    // Format 2: Datadog v2 `data.attributes.{times: [ms...], values: [[v...]], series: [{group_tags: [...]}]}`
+    // Format 2: Datadog v2 `data.attributes.{times, values, series}` OR `data[0].attributes.{times | from_date+interval, values, series}`
+    // (Datadog's `get_widget` returns `widget_response.data` as a 1-element array!).
     let attrs = v
         .get("data")
-        .and_then(|d| d.get("attributes"))
+        .and_then(|d| {
+            d.get("attributes").or_else(|| {
+                d.as_array()
+                    .and_then(|a| a.first())
+                    .and_then(|x| x.get("attributes"))
+            })
+        })
         .or_else(|| v.get("attributes"))
         .unwrap_or(v);
     let times_opt = attrs["times"]
         .as_array()
         .or_else(|| attrs["timestamps"].as_array());
-    if let (Some(times), Some(values)) = (times_opt, attrs["values"].as_array()) {
-        let meta_series = attrs["series"].as_array();
-        for (s_idx, row) in values.iter().enumerate() {
-            let Some(vals) = row.as_array() else { continue };
-            let label = meta_series
-                .and_then(|ms| ms.get(s_idx))
-                .map(series_label_from_obj)
-                .unwrap_or_else(|| format!("Series {}", s_idx + 1));
-            let mut points = Vec::new();
-            for (i, v_item) in vals.iter().enumerate() {
-                if let (Some(t), Some(val)) = (
-                    times.get(i).and_then(parse_timestamp_value),
-                    v_item.as_f64(),
-                ) && val.is_finite()
-                {
-                    points.push((t, val));
+    if let Some(values) = attrs["values"].as_array() {
+        let start_sec_fallback = attrs["intervals"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|x| x["start_time"].as_f64())
+            .or_else(|| attrs["from_date"].as_f64())
+            .map(normalize_ts_sec_f64);
+        let step_sec_fallback = attrs["intervals"]
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|x| x["milliseconds"].as_f64())
+            .or_else(|| attrs["interval"].as_f64())
+            .map(|ms| if ms > 1000.0 { ms / 1000.0 } else { ms });
+
+        if times_opt.is_some() || (start_sec_fallback.is_some() && step_sec_fallback.is_some()) {
+            let meta_series = attrs["series"].as_array();
+            for (s_idx, row) in values.iter().enumerate() {
+                let Some(vals) = row.as_array() else { continue };
+                let label = meta_series
+                    .and_then(|ms| ms.get(s_idx))
+                    .map(series_label_from_obj)
+                    .unwrap_or_else(|| format!("Series {}", s_idx + 1));
+                let mut points = Vec::new();
+                for (i, v_item) in vals.iter().enumerate() {
+                    let t_opt = if let Some(times) = times_opt {
+                        times.get(i).and_then(parse_timestamp_value)
+                    } else if let (Some(s0), Some(step)) = (start_sec_fallback, step_sec_fallback) {
+                        Some(s0 + (i as f64) * step)
+                    } else {
+                        None
+                    };
+                    if let (Some(t), Some(val)) = (t_opt, v_item.as_f64())
+                        && val.is_finite()
+                    {
+                        points.push((t, val));
+                    }
+                }
+                if !points.is_empty() {
+                    out.push(ChartSeries { label, points });
                 }
             }
-            if !points.is_empty() {
-                out.push(ChartSeries { label, points });
+            if !out.is_empty() {
+                return out;
             }
         }
-        if !out.is_empty() {
-            return out;
+    }
+
+    // Format 2b: Datadog v2 scalar response `data[0].attributes.columns` (query_value / toplist)
+    if let Some(cols) = attrs["columns"].as_array() {
+        let mut group_labels: Option<Vec<String>> = None;
+        let mut num_vals: Option<(String, Vec<f64>)> = None;
+        for col in cols {
+            let ctype = col["type"].as_str().unwrap_or("");
+            if ctype == "group"
+                && let Some(vals) = col["values"].as_array()
+            {
+                let labels: Vec<String> = vals
+                    .iter()
+                    .map(|item| {
+                        item.as_array()
+                            .and_then(|a| a.first())
+                            .and_then(|x| x.as_str())
+                            .or_else(|| item.as_str())
+                            .unwrap_or("Group")
+                            .to_owned()
+                    })
+                    .collect();
+                group_labels = Some(labels);
+            } else if ctype == "number"
+                && let Some(vals) = col["values"].as_array()
+            {
+                let name = col["name"].as_str().unwrap_or("Value").to_owned();
+                let nums: Vec<f64> = vals.iter().filter_map(|x| x.as_f64()).collect();
+                if !nums.is_empty() {
+                    num_vals = Some((name, nums));
+                }
+            }
+        }
+        if let Some((col_name, nums)) = num_vals {
+            if let Some(labels) = group_labels {
+                for (i, val) in nums.into_iter().enumerate() {
+                    let lbl = labels
+                        .get(i)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Item {}", i + 1));
+                    out.push(ChartSeries {
+                        label: lbl,
+                        points: vec![(i as f64, val)],
+                    });
+                }
+            } else if let Some(&first) = nums.first() {
+                out.push(ChartSeries {
+                    label: col_name,
+                    points: vec![(0.0, first)],
+                });
+            }
+            if !out.is_empty() {
+                return out;
+            }
         }
     }
 
@@ -981,9 +1256,10 @@ fn parse_series_from_json_depth(v: &Value, depth: usize) -> Vec<ChartSeries> {
         return out;
     }
 
-    // Format 4: Recursively unwrap common nested envelopes (`widget`, `response`, `payload`, `query_results`, etc.).
+    // Format 4: Recursively unwrap common nested envelopes (`widget_response`, `widget`, `response`, `payload`, etc.).
     if let Some(obj) = v.as_object() {
         for key in [
+            "widget_response",
             "data",
             "result",
             "results",
@@ -1151,10 +1427,11 @@ fn normalize_ts_sec_f64(t: f64) -> f64 {
     if t > 100_000_000_000.0 { t / 1000.0 } else { t }
 }
 
-/// Fallback text parser for tabular / bullet timeseries responses (`<iso-or-epoch> : <val>`).
+/// Strict fallback text parser for genuine timestamped tabular timeseries (`<iso-or-epoch> | <val>`).
+/// Never scrapes arbitrary non-timestamped numbers from prose or quantized summaries.
 fn parse_series_from_text(text: &str) -> Vec<ChartSeries> {
     let mut points = Vec::new();
-    for (idx, line) in text.lines().enumerate() {
+    for line in text.lines() {
         let trimmed = line.trim().trim_matches('|').trim();
         let parts: Vec<&str> = trimmed
             .split(['|', '\t', ','])
@@ -1162,13 +1439,10 @@ fn parse_series_from_text(text: &str) -> Vec<ChartSeries> {
             .filter(|s| !s.is_empty())
             .collect();
         if parts.len() >= 2
+            && let Some(ts) = parse_str_timestamp(parts[0])
             && let Ok(val) = parts[parts.len() - 1].replace(',', "").parse::<f64>()
             && val.is_finite()
         {
-            let ts = parts[0]
-                .parse::<f64>()
-                .map(normalize_ts_sec_f64)
-                .unwrap_or(idx as f64);
             points.push((ts, val));
         }
     }
@@ -1180,6 +1454,15 @@ fn parse_series_from_text(text: &str) -> Vec<ChartSeries> {
     } else {
         Vec::new()
     }
+}
+
+fn parse_str_timestamp(s: &str) -> Option<f64> {
+    if let Ok(n) = s.parse::<f64>()
+        && n > 1_000_000_000.0
+    {
+        return Some(normalize_ts_sec_f64(n));
+    }
+    parse_iso8601_utc(s).map(|sec| sec as f64)
 }
 
 /// Renders a crisp Datadog-style SVG graph thumbnail and returns a `data:image/svg+xml;base64,...` URL
@@ -1254,17 +1537,18 @@ pub fn render_widget_svg(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
         return svg;
     }
 
-    // Timeseries / Area / Bars plot
-    let plot_x = 50.0_f64;
+    // Timeseries / Area / Bars plot (supports up to 10 series, matching Datadog's Top-10 charts!)
+    let plot_x = 46.0_f64;
     let plot_y = 38.0_f64;
-    let plot_w = width - plot_x - 16.0;
+    let plot_w = width - plot_x - 14.0;
     let plot_h = 132.0_f64;
+    let max_series = 10usize;
 
     let mut min_x = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for s in non_empty.iter().take(5) {
+    for s in non_empty.iter().take(max_series) {
         for &(x, y) in &s.points {
             min_x = min_x.min(x);
             max_x = max_x.max(x);
@@ -1276,24 +1560,22 @@ pub fn render_widget_svg(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
         min_y = min_y.min(m.value);
         max_y = max_y.max(m.value);
     }
-    // Anchor Y axis to 0 when all points are non-negative (Datadog default).
+    // Anchor Y axis to 0 when all points are non-negative (Datadog default) and compute clean tick bounds.
     if min_y > 0.0 {
         min_y = 0.0;
     }
-    if (max_y - min_y).abs() < 1e-9 {
-        max_y = min_y + 1.0;
-    } else {
-        max_y += (max_y - min_y) * 0.08;
-    }
+    let (axis_min_y, axis_max_y, y_ticks) = nice_y_axis(min_y, max_y);
     if (max_x - min_x).abs() < 1e-9 {
         max_x = min_x + 1.0;
     }
 
-    // Horizontal gridlines & Y-axis labels (4 ticks)
-    for i in 0..=3 {
-        let frac = i as f64 / 3.0;
-        let y = plot_y + plot_h * (1.0 - frac);
-        let val = min_y + (max_y - min_y) * frac;
+    let map_x = |x: f64| plot_x + ((x - min_x) / (max_x - min_x)) * plot_w;
+    let map_y = |y: f64| plot_y + plot_h - ((y - axis_min_y) / (axis_max_y - axis_min_y)) * plot_h;
+    let base_y = map_y(axis_min_y.max(0.0).min(axis_max_y));
+
+    // Horizontal gridlines & clean Y-axis labels (e.g. 0, 100, 200, 300, 400)
+    for (i, &val) in y_ticks.iter().enumerate() {
+        let y = map_y(val);
         let stroke = if i == 0 { "#cbd5e1" } else { "#f1f5f9" };
         svg.push_str(&format!(
             r##"<line x1="{plot_x:.1}" y1="{y:.1}" x2="{:.1}" y2="{y:.1}" stroke="{stroke}" stroke-width="1"/>"##,
@@ -1307,16 +1589,12 @@ pub fn render_widget_svg(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
         ));
     }
 
-    let map_x = |x: f64| plot_x + ((x - min_x) / (max_x - min_x)) * plot_w;
-    let map_y = |y: f64| plot_y + plot_h - ((y - min_y) / (max_y - min_y)) * plot_h;
-    let base_y = map_y(min_y.max(0.0).min(max_y));
-
     let is_bars = spec.display_type == "bars" || spec.display_type == "bar";
-    let is_area = spec.display_type == "area" || non_empty.len() == 1;
+    let is_area = spec.display_type == "area";
 
-    for (idx, s) in non_empty.iter().take(5).enumerate() {
+    for (idx, s) in non_empty.iter().take(max_series).enumerate() {
         let color = palette[idx % palette.len()];
-        let sampled = downsample_points(&s.points, 120);
+        let sampled = downsample_points(&s.points, 140);
         if is_bars {
             let bar_w = (plot_w / (sampled.len().max(1) as f64) * 0.72).clamp(2.0, 14.0);
             for &(x, y) in &sampled {
@@ -1324,7 +1602,7 @@ pub fn render_widget_svg(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
                 let py = map_y(y);
                 let bh = (base_y - py).abs().max(1.0);
                 svg.push_str(&format!(
-                    r#"<rect x="{px:.1}" y="{:.1}" width="{bar_w:.1}" height="{bh:.1}" fill="{color}" fill-opacity="0.82" rx="1"/>"#,
+                    r#"<rect x="{px:.1}" y="{:.1}" width="{bar_w:.1}" height="{bh:.1}" fill="{color}" fill-opacity="0.85" rx="1"/>"#,
                     py.min(base_y)
                 ));
             }
@@ -1339,38 +1617,49 @@ pub fn render_widget_svg(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
             if is_area && sampled.len() >= 2 {
                 let first_x = map_x(sampled[0].0);
                 let last_x = map_x(sampled[sampled.len() - 1].0);
-                let opacity = if non_empty.len() == 1 { "0.78" } else { "0.22" };
+                let opacity = if non_empty.len() == 1 { "0.86" } else { "0.24" };
                 svg.push_str(&format!(
                     r#"<polygon points="{first_x:.1},{base_y:.1} {poly} {last_x:.1},{base_y:.1}" fill="{color}" fill-opacity="{opacity}"/>"#
                 ));
             }
+            let sw = if non_empty.len() > 4 { "1.35" } else { "1.8" };
             svg.push_str(&format!(
-                r#"<polyline points="{poly}" fill="none" stroke="{color}" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>"#
+                r#"<polyline points="{poly}" fill="none" stroke="{color}" stroke-width="{sw}" stroke-linejoin="round" stroke-linecap="round"/>"#
             ));
         }
     }
 
-    // Threshold markers (e.g. monitor alert / warning lines)
-    for m in spec.markers.iter().take(2) {
+    // Threshold markers with Datadog-style colored labels (e.g. "Allocatable pod cap (250)")
+    for m in spec.markers.iter().take(3) {
         let my = map_y(m.value);
         if my >= plot_y && my <= plot_y + plot_h {
             svg.push_str(&format!(
-                r#"<line x1="{plot_x:.1}" y1="{my:.1}" x2="{:.1}" y2="{my:.1}" stroke="{}" stroke-width="1.2" stroke-dasharray="4 3"/>"#,
+                r#"<line x1="{plot_x:.1}" y1="{my:.1}" x2="{:.1}" y2="{my:.1}" stroke="{}" stroke-width="1.15" stroke-dasharray="4 3" stroke-opacity="0.85"/>"#,
                 plot_x + plot_w,
                 m.color
             ));
+            if let Some(ref lbl) = m.label {
+                svg.push_str(&format!(
+                    r#"<text x="{:.1}" y="{:.1}" font-size="8.8" font-weight="600" fill="{}" fill-opacity="0.92">{}</text>"#,
+                    plot_x + 4.0,
+                    (my - 3.0).max(plot_y + 9.0),
+                    m.color,
+                    xml_escape(&truncate_chars(lbl, 36))
+                ));
+            }
         }
     }
 
-    // X-axis time ticks (3 ticks: start, middle, end)
+    // X-axis time ticks (5 evenly spaced ticks across the window)
     let x_y = plot_y + plot_h + 13.0;
     if max_x > 1_000_000_000.0 {
-        for (ti, frac) in [(0, 0.0), (1, 0.5), (2, 1.0)] {
+        for ti in 0..=4 {
+            let frac = ti as f64 / 4.0;
             let ts = (min_x + (max_x - min_x) * frac) as i64;
             let tx = plot_x + plot_w * frac;
             let anchor = match ti {
                 0 => "start",
-                2 => "end",
+                4 => "end",
                 _ => "middle",
             };
             let span_sec = (max_x - min_x) as i64;
@@ -1382,18 +1671,21 @@ pub fn render_widget_svg(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
         }
     }
 
-    // Bottom legend with color swatches and latest values
+    // Bottom legend with color swatches, compact tag names, latest values, and "+N more"
     let legend_y = height - 11.0;
     let mut lx = plot_x;
-    for (idx, s) in non_empty.iter().take(3).enumerate() {
+    let mut shown = 0usize;
+    for (idx, s) in non_empty.iter().take(4).enumerate() {
         let color = palette[idx % palette.len()];
         let latest = s.points.last().map(|p| p.1).unwrap_or(0.0);
+        let short_name = compact_series_label(&s.label);
         let item_txt = format!(
             "{} ({})",
-            truncate_chars(&s.label, 20),
+            middle_truncate(&short_name, 18),
             format_compact_number(latest)
         );
-        if lx + 120.0 > width - 12.0 && idx > 0 {
+        let est_w = (item_txt.len() as f64) * 5.4 + 22.0;
+        if lx + est_w > width - 64.0 && idx > 0 {
             break;
         }
         svg.push_str(&format!(
@@ -1405,7 +1697,15 @@ pub fn render_widget_svg(spec: &WidgetSpec, series: &[ChartSeries]) -> String {
             lx + 11.0,
             xml_escape(&item_txt)
         ));
-        lx += (item_txt.len() as f64) * 5.6 + 24.0;
+        lx += est_w;
+        shown += 1;
+    }
+    if non_empty.len() > shown {
+        let more = format!("+{} more", non_empty.len() - shown);
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="{legend_y:.1}" font-size="9.5" fill="#64748b" text-anchor="end">{more}</text>"##,
+            width - 14.0
+        ));
     }
 
     svg.push_str("</svg>");
@@ -1566,22 +1866,71 @@ pub fn attach_widget_preview(
     card.image_data_url = Some(data_url);
 }
 
-fn choose_palette(name: Option<&str>) -> [&'static str; 6] {
+fn nice_y_axis(min_y: f64, max_y: f64) -> (f64, f64, Vec<f64>) {
+    let lo = min_y.min(0.0);
+    let raw_span = (max_y - lo).max(1e-6);
+    let raw_step = raw_span / 4.0;
+    let mag = 10.0_f64.powf(raw_step.log10().floor());
+    let norm = raw_step / mag;
+    let step = if norm <= 1.0 {
+        mag
+    } else if norm <= 2.0 {
+        2.0 * mag
+    } else if norm <= 2.5 {
+        2.5 * mag
+    } else if norm <= 5.0 {
+        5.0 * mag
+    } else {
+        10.0 * mag
+    };
+    let axis_min = (lo / step).floor() * step;
+    let mut axis_max = ((max_y / step).ceil() * step).max(axis_min + step);
+    if axis_max < max_y {
+        axis_max += step;
+    }
+    let mut ticks = Vec::new();
+    let mut cur = axis_min;
+    for _ in 0..8 {
+        ticks.push(cur);
+        if cur >= axis_max - step * 1e-6 {
+            break;
+        }
+        cur += step;
+    }
+    (axis_min, axis_max, ticks)
+}
+
+fn compact_series_label(raw: &str) -> String {
+    if let Some((_, val)) = raw.split_once(':')
+        && !val.is_empty()
+    {
+        return val.to_owned();
+    }
+    raw.to_owned()
+}
+
+fn choose_palette(name: Option<&str>) -> [&'static str; 10] {
     match name {
         Some("warm" | "red") => [
-            "#c8102e", "#e11d48", "#f97316", "#eab308", "#be123c", "#fb7185",
+            "#c8102e", "#e11d48", "#f97316", "#eab308", "#be123c", "#fb7185", "#ea580c", "#d97706",
+            "#9f1239", "#f43f5e",
         ],
         Some("cool" | "blue") => [
-            "#2563eb", "#0ea5e9", "#06b6d4", "#6366f1", "#14b8a6", "#3b82f6",
+            "#2563eb", "#0ea5e9", "#06b6d4", "#6366f1", "#14b8a6", "#3b82f6", "#0284c7", "#4f46e5",
+            "#0891b2", "#60a5fa",
         ],
         Some("green") => [
-            "#16a34a", "#10b981", "#22c55e", "#14b8a6", "#84cc16", "#059669",
+            "#16a34a", "#10b981", "#22c55e", "#14b8a6", "#84cc16", "#059669", "#15803d", "#0d9488",
+            "#4ade80", "#65a30d",
         ],
         Some("purple") => [
-            "#632ca6", "#7c3aed", "#a855f7", "#c084fc", "#4f46e5", "#9333ea",
+            "#632ca6", "#7c3aed", "#a855f7", "#c084fc", "#4f46e5", "#9333ea", "#6d28d9", "#8b5cf6",
+            "#5b21b6", "#a78bfa",
         ],
+        // Datadog `dog_classic` 10-color palette (blues, purples, golds, teals)
         _ => [
-            "#632ca6", "#2563eb", "#14b8a6", "#f59e0b", "#e11d48", "#10b981",
+            "#2563eb", "#632ca6", "#eab308", "#38bdf8", "#8b5cf6", "#f59e0b", "#14b8a6", "#4f46e5",
+            "#0ea5e9", "#ec4899",
         ],
     }
 }
@@ -1688,6 +2037,19 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+/// Preserves both prefix and distinguishing suffix (e.g. `aks-sys…vmss000056`).
+fn middle_truncate(s: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.len() <= max_chars || max_chars < 6 {
+        return s.to_owned();
+    }
+    let tail_len = (max_chars - 1) * 3 / 5;
+    let head_len = max_chars - 1 - tail_len;
+    let head: String = chars[..head_len].iter().collect();
+    let tail: String = chars[chars.len() - tail_len..].iter().collect();
+    format!("{head}…{tail}")
 }
 
 fn xml_escape(s: &str) -> String {
@@ -1891,5 +2253,93 @@ mod tests {
         assert_eq!(parsed[0].label, "cluster:falcon");
         assert_eq!(parsed[0].points.len(), 2);
         assert_eq!(parsed[0].points[1].1, 2100.0);
+    }
+
+    #[test]
+    fn parses_real_datadog_get_widget_structured_content_with_markers_and_line_series() {
+        let rpc = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": "Rendered timeseries\n  quantized[0=84, 99=349.7]: 7,8,9,0\n  quantized[0=54, 99=344.8]: 26,10"
+                }],
+                "structuredContent": {
+                    "from_ts": 1794378947,
+                    "to_ts": 1796970947,
+                    "render_summary": {
+                        "text": "Rendered timeseries with 2 series over 3 points (last 30d)."
+                    },
+                    "widget_definition": {
+                        "title": "",
+                        "type": "timeseries",
+                        "markers": [
+                            { "display_type": "error dashed", "label": "Allocatable pod cap (250)", "value": "y = 250" },
+                            { "display_type": "warning dashed", "label": "80% saturation (200)", "value": "y = 200" }
+                        ],
+                        "requests": [{
+                            "display_type": "line",
+                            "style": { "palette": "dog_classic" },
+                            "queries": [{
+                                "data_source": "metrics",
+                                "query": "sum:kubernetes_state.pod.count{kube_node:aks-system-*,kube_cluster_name:falcon-phx-ca} by {kube_node}"
+                            }]
+                        }]
+                    },
+                    "widget_response": {
+                        "data": [{
+                            "attributes": {
+                                "times": [1794378947000_i64, 1795674947000_i64, 1796970947000_i64],
+                                "values": [
+                                    [140.0, 349.7, 84.0],
+                                    [120.0, 344.8, 91.0]
+                                ],
+                                "series": [
+                                    { "group_tags": ["kube_node:aks-system-42717909-vmss000056"] },
+                                    { "group_tags": ["kube_node:aks-system-42717909-vmss000004"] }
+                                ]
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let res = parse_widget_tool_result(&rpc).expect("should parse structuredContent");
+        assert_eq!(
+            res.title.as_deref(),
+            Some("kubernetes_state.pod.count (aks-system-*, falcon-phx-ca)")
+        );
+        assert_eq!(res.display_type.as_deref(), Some("line"));
+        assert_eq!(res.palette.as_deref(), Some("dog_classic"));
+        assert_eq!(res.markers.len(), 2);
+        assert_eq!(res.from_sec, 1794378947);
+        assert_eq!(res.to_sec, 1796970947);
+        assert_eq!(res.series.len(), 2);
+        assert_eq!(res.series[0].points[1].1, 349.7);
+        assert_eq!(res.series[1].points[2].1, 91.0);
+
+        let spec = WidgetSpec {
+            id: None,
+            title: res.title.unwrap(),
+            widget_type: "timeseries".into(),
+            display_type: res.display_type.unwrap(),
+            palette: res.palette,
+            data_source: "metrics".into(),
+            queries: Vec::new(),
+            markers: res.markers,
+            from_sec: res.from_sec,
+            to_sec: res.to_sec,
+            unit_hint: None,
+        };
+        let svg = render_widget_svg(&spec, &res.series);
+        assert!(
+            !svg.contains("<polygon "),
+            "line display_type must not draw area polygon"
+        );
+        assert!(svg.contains("Allocatable pod cap (250)"));
+        assert!(svg.contains("80% saturation (200)"));
+        assert!(svg.contains("400")); // clean rounded Y-axis top tick!
+        assert!(svg.contains("vmss000056")); // middle-truncated legend preserves distinguishing node suffix!
     }
 }
