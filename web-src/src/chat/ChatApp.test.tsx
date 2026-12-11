@@ -784,29 +784,25 @@ describe("ChatApp", () => {
       url: ddUrl,
     });
 
-    // Pending state renders inline Keychain API/App key inputs without modal timeout.
+    // Pending OAuth state shows waiting prompt + Open Browser + Cancel (zero API key inputs!).
     emit({
       type: "providerAuth",
       state: {
         provider: "datadog",
         status: "pending",
         url: ddUrl,
-        verificationUri: "https://msi.datadoghq.com/organization-settings/application-keys",
-        message: "Opened Datadog in your browser — paste keys below.",
+        verificationUri: "https://msi.datadoghq.com/oauth2/v1/authorize?client_id=dd-dcr",
+        message: "Opened Datadog in your browser — click Authorize to connect (no API keys needed).",
       },
     });
-    await user.type(screen.getByLabelText("Datadog API Key"), "dd-api-123");
-    await user.type(screen.getByLabelText("Datadog Application Key"), "dd-app-456");
-    await user.click(screen.getByRole("button", { name: "Save to Keychain" }));
+    expect(screen.queryByLabelText("Datadog API Key")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Open Browser" }));
     expect(posted).toContainEqual({
-      op: "saveProviderKeys",
-      provider: "datadog",
-      apiKey: "dd-api-123",
-      appKey: "dd-app-456",
-      url: ddUrl,
+      op: "openInSlack",
+      url: "https://msi.datadoghq.com/oauth2/v1/authorize?client_id=dd-dcr",
     });
 
-    // Text-only card after connect also never shows a bogus Load thumbnail button.
+    // Connected card never shows a bogus Load thumbnail button.
     emit({
       type: "providerAuth",
       state: { provider: "datadog", status: "connected", url: ddUrl },
@@ -817,7 +813,7 @@ describe("ChatApp", () => {
         url: ddUrl,
         siteName: "Datadog",
         title: "Datadog Share Link (msi.datadoghq.com)",
-        badge: "Datadog",
+        badge: "Connected",
         color: "#632ca6",
       },
     });

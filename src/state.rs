@@ -52,6 +52,8 @@ pub struct PersistedState {
     /// User-configured chat text font size in px (`10..=24`), shared across all Slack chat tabs.
     #[serde(default)]
     pub chat_font_size: Option<u8>,
+    #[serde(default)]
+    pub datadog_oauth: Option<crate::model::DatadogOAuthMeta>,
     /// Cached messages keyed by `ConversationKey::as_key_string()` (`ch:...`, `th:...`, `dm:...`).
     pub messages: BTreeMap<String, Vec<Message>>,
 }

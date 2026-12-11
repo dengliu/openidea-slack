@@ -5,11 +5,12 @@
 //!   OpenIDEA's OS Keychain (`github_token`, injected only on egress to `api.github.com`).
 //! - **Datadog** (`*.datadoghq.com` → `api.<site>`): previews live monitors & dashboards
 //!   when `datadog_api_key` + `datadog_app_key` are connected in OS Keychain.
-use crate::model::LinkPreview;
+use crate::model::{DatadogOAuthMeta, LinkPreview};
 use openidea_plugin::{HttpRequest, host};
 use serde_json::Value;
 
 pub const SECRET_GITHUB_TOKEN: &str = "github_token";
+pub const SECRET_DATADOG_OAUTH_TOKEN: &str = "datadog_oauth_token";
 pub const SECRET_DATADOG_API_KEY: &str = "datadog_api_key";
 pub const SECRET_DATADOG_APP_KEY: &str = "datadog_app_key";
 
@@ -85,8 +86,26 @@ impl GitHubTarget {
 pub enum DatadogTarget {
     Monitor { host: String, id: String },
     Dashboard { host: String, id: String },
+    Notebook { host: String, id: String },
+    Incident { host: String, id: String },
     ShortLink { host: String, path: String },
     Resource { host: String, section: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatadogOAuthDiscovery {
+    pub site: String,
+    pub authorization_endpoint: String,
+    pub token_endpoint: String,
+    pub registration_endpoint: String,
+    pub mcp_endpoint: String,
+    pub scope: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DatadogOAuthToken {
+    pub access_token: String,
+    pub refresh_token: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -239,6 +258,21 @@ pub fn parse_datadog_url(url: &str) -> Option<DatadogTarget> {
             id: segs[1].to_owned(),
         });
     }
+    if segs.len() >= 2
+        && (segs[0] == "notebook" || segs[0] == "notebooks")
+        && segs[1].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(DatadogTarget::Notebook {
+            host,
+            id: segs[1].to_owned(),
+        });
+    }
+    if segs.len() >= 2 && segs[0] == "incidents" && !segs[1].is_empty() {
+        return Some(DatadogTarget::Incident {
+            host,
+            id: segs[1].to_owned(),
+        });
+    }
     if !segs.is_empty() && segs[0] == "s" {
         return Some(DatadogTarget::ShortLink {
             host,
@@ -346,7 +380,11 @@ pub fn extract_dd_site_from_csp(header: &str) -> Option<String> {
 
 /// Attempts to fetch a specialized rich preview for GitHub or Datadog links.
 /// Returns `ProviderFetchResult::NotMatched` for all other URLs.
-pub fn fetch_provider_preview(url: &str, datadog_site: &str) -> ProviderFetchResult {
+pub fn fetch_provider_preview(
+    url: &str,
+    datadog_site: &str,
+    datadog_oauth: Option<&DatadogOAuthMeta>,
+) -> ProviderFetchResult {
     if let Some(target) = parse_github_url(url) {
         return ProviderFetchResult::Preview(Box::new(fetch_github_preview(url, &target)));
     }
@@ -355,6 +393,7 @@ pub fn fetch_provider_preview(url: &str, datadog_site: &str) -> ProviderFetchRes
             url,
             &target,
             datadog_site,
+            datadog_oauth,
         )));
     }
     ProviderFetchResult::NotMatched
@@ -606,28 +645,395 @@ fn compact_avatar_url(raw: &str) -> String {
     }
 }
 
-fn fetch_datadog_preview(url: &str, target: &DatadogTarget, configured_site: &str) -> LinkPreview {
+pub fn has_datadog_credentials() -> bool {
+    host::secret_is_set(SECRET_DATADOG_OAUTH_TOKEN)
+        || (host::secret_is_set(SECRET_DATADOG_API_KEY)
+            && host::secret_is_set(SECRET_DATADOG_APP_KEY))
+}
+
+/// Discovers Datadog's official MCP OAuth 2.1 metadata (RFC 8414) for `site` (e.g. `us3.datadoghq.com`),
+/// falling back cleanly to Datadog's standard OAuth 2.1 endpoints for that site.
+pub fn discover_datadog_oauth(site: &str) -> DatadogOAuthDiscovery {
+    let clean_site = normalize_datadog_site(site).unwrap_or_else(|| "datadoghq.com".into());
+    let default_mcp = format!("https://mcp.{clean_site}/api/unstable/mcp-server/mcp");
+    let default_auth = format!("https://{clean_site}/oauth2/v1/authorize");
+    let default_token = format!("https://{clean_site}/api/v2/oauth2/token");
+    let default_reg = format!("https://{clean_site}/api/v2/oauth2/register");
+
+    if let Ok(resp) = host::fetch(&HttpRequest {
+        method: "GET".into(),
+        url: format!("https://mcp.{clean_site}/.well-known/oauth-authorization-server"),
+        headers: vec![("Accept".into(), "application/json".into())],
+        body: None,
+        timeout_ms: Some(5_000),
+    }) && resp.status < 300
+        && let Ok(v) = serde_json::from_slice::<Value>(&resp.body)
+    {
+        let auth_ep = v["authorization_endpoint"]
+            .as_str()
+            .filter(|u| is_trusted_datadog_https_url(u))
+            .map(str::to_owned)
+            .unwrap_or(default_auth);
+        let token_ep = v["token_endpoint"]
+            .as_str()
+            .filter(|u| is_trusted_datadog_https_url(u))
+            .map(str::to_owned)
+            .unwrap_or(default_token);
+        let reg_ep = v["registration_endpoint"]
+            .as_str()
+            .filter(|u| is_trusted_datadog_https_url(u))
+            .map(str::to_owned)
+            .unwrap_or(default_reg);
+        let scope = v["scopes_supported"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|s| s.as_str())
+            .unwrap_or("mcp_all")
+            .to_owned();
+        return DatadogOAuthDiscovery {
+            site: clean_site,
+            authorization_endpoint: auth_ep,
+            token_endpoint: token_ep,
+            registration_endpoint: reg_ep,
+            mcp_endpoint: default_mcp,
+            scope,
+        };
+    }
+
+    DatadogOAuthDiscovery {
+        site: clean_site,
+        authorization_endpoint: default_auth,
+        token_endpoint: default_token,
+        registration_endpoint: default_reg,
+        mcp_endpoint: default_mcp,
+        scope: "mcp_all".into(),
+    }
+}
+
+fn is_trusted_datadog_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+    is_datadog_host(host)
+}
+
+/// Registers an RFC 7591 public PKCE OAuth 2.1 client with Datadog (`token_endpoint_auth_method: "none"`).
+pub fn register_datadog_oauth_client(
+    registration_endpoint: &str,
+    redirect_uri: &str,
+    scope: &str,
+) -> Result<String, String> {
+    if !is_trusted_datadog_https_url(registration_endpoint) {
+        return Err("Refused untrusted Datadog OAuth registration endpoint.".into());
+    }
+    let payload = serde_json::json!({
+        "client_name": "OpenIDEA Slack Link Previews",
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+        "scope": scope,
+    });
+    let resp = host::fetch(&HttpRequest {
+        method: "POST".into(),
+        url: registration_endpoint.to_owned(),
+        headers: vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json".into()),
+        ],
+        body: Some(payload.to_string().into_bytes()),
+        timeout_ms: Some(10_000),
+    })
+    .map_err(|e| format!("Datadog OAuth client registration failed: {e:?}"))?;
+
+    if resp.status >= 400 {
+        return Err(format!(
+            "Datadog OAuth registration returned HTTP {}.",
+            resp.status
+        ));
+    }
+    let json: Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("Invalid Datadog registration JSON: {e}"))?;
+    json["client_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "Datadog registration response missing client_id.".into())
+}
+
+/// Exchanges an OAuth 2.1 PKCE authorization code for Datadog access + refresh tokens.
+pub fn exchange_datadog_oauth_code(
+    token_endpoint: &str,
+    client_id: &str,
+    code: &str,
+    redirect_uri: &str,
+    code_verifier: &str,
+    resource: &str,
+) -> Result<DatadogOAuthToken, String> {
+    if !is_trusted_datadog_https_url(token_endpoint) {
+        return Err("Refused untrusted Datadog OAuth token endpoint.".into());
+    }
+    let body = format!(
+        "grant_type=authorization_code&client_id={}&code={}&redirect_uri={}&code_verifier={}&resource={}",
+        crate::slack_api::url_encode(client_id),
+        crate::slack_api::url_encode(code),
+        crate::slack_api::url_encode(redirect_uri),
+        crate::slack_api::url_encode(code_verifier),
+        crate::slack_api::url_encode(resource),
+    );
+    let resp = host::fetch(&HttpRequest {
+        method: "POST".into(),
+        url: token_endpoint.to_owned(),
+        headers: vec![
+            (
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded".into(),
+            ),
+            ("Accept".into(), "application/json".into()),
+        ],
+        body: Some(body.into_bytes()),
+        timeout_ms: Some(10_000),
+    })
+    .map_err(|e| format!("Datadog OAuth token exchange failed: {e:?}"))?;
+
+    if resp.status >= 400 {
+        let msg = serde_json::from_slice::<Value>(&resp.body)
+            .ok()
+            .and_then(|v| {
+                v["error_description"]
+                    .as_str()
+                    .or_else(|| v["error"].as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| format!("HTTP {}", resp.status));
+        return Err(format!("Datadog OAuth token exchange failed: {msg}"));
+    }
+    let json: Value = serde_json::from_slice(&resp.body)
+        .map_err(|e| format!("Invalid Datadog token JSON: {e}"))?;
+    let access_token = json["access_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Datadog token response missing access_token.".to_owned())?
+        .to_owned();
+    let refresh_token = json["refresh_token"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok(DatadogOAuthToken {
+        access_token,
+        refresh_token,
+    })
+}
+
+fn effective_datadog_meta(
+    host_name: &str,
+    configured_site: &str,
+    oauth_meta: Option<&DatadogOAuthMeta>,
+) -> DatadogOAuthMeta {
+    if let Some(m) = oauth_meta
+        && !m.site.is_empty()
+        && !m.mcp_endpoint.is_empty()
+    {
+        return m.clone();
+    }
+    let site = resolve_datadog_site(host_name, configured_site);
+    DatadogOAuthMeta {
+        mcp_endpoint: format!("https://mcp.{site}/api/unstable/mcp-server/mcp"),
+        token_endpoint: format!("https://{site}/api/v2/oauth2/token"),
+        client_id: String::new(),
+        site,
+    }
+}
+
+fn fetch_datadog_preview(
+    url: &str,
+    target: &DatadogTarget,
+    configured_site: &str,
+    oauth_meta: Option<&DatadogOAuthMeta>,
+) -> LinkPreview {
+    let has_oauth = host::secret_is_set(SECRET_DATADOG_OAUTH_TOKEN);
     let has_keys =
         host::secret_is_set(SECRET_DATADOG_API_KEY) && host::secret_is_set(SECRET_DATADOG_APP_KEY);
-    match target {
-        DatadogTarget::ShortLink { host, path } => {
-            if !has_keys {
-                return datadog_auth_card(url, host, &format!("Share Link ({host})"), false);
+    if !has_oauth && !has_keys {
+        let (host, label) = match target {
+            DatadogTarget::Monitor { host, id } => (host.as_str(), format!("Monitor #{id}")),
+            DatadogTarget::Dashboard { host, id } => (host.as_str(), format!("Dashboard {id}")),
+            DatadogTarget::Notebook { host, id } => (host.as_str(), format!("Notebook #{id}")),
+            DatadogTarget::Incident { host, id } => (host.as_str(), format!("Incident {id}")),
+            DatadogTarget::ShortLink { host, .. } => {
+                (host.as_str(), format!("Share Link ({host})"))
             }
-            // Best-effort probe of the /s/ share link with Datadog API keys in case it redirects
-            // to a /monitors/ or /dashboard/ URL we can fetch live via API.
+            DatadogTarget::Resource { host, section } => {
+                (host.as_str(), format!("{section} ({host})"))
+            }
+        };
+        return datadog_auth_card(url, host, &label, false);
+    }
+
+    match target {
+        DatadogTarget::Monitor { host, id } => {
+            let meta = effective_datadog_meta(host, configured_site, oauth_meta);
+            // 1. Direct REST API when API keys or OAuth Bearer are accepted.
+            let api_url = format!("https://api.{}/api/v1/monitor/{id}", meta.site);
+            if has_keys
+                && let Ok(json) = datadog_api_get_with_keys(&api_url)
+                && let Some(card) = parse_datadog_monitor(url, id, &json)
+            {
+                return card;
+            }
+            // 2. Datadog OAuth 2.1 + MCP Server (`search_datadog_monitors`, zero API keys!).
+            if has_oauth {
+                match call_datadog_mcp_tool(
+                    &meta,
+                    "search_datadog_monitors",
+                    serde_json::json!({ "query": format!("id:{id}") }),
+                ) {
+                    Ok(val) => {
+                        if let Some(card) = parse_datadog_mcp_monitor(url, id, &val) {
+                            return card;
+                        }
+                    }
+                    Err(DatadogErr::Auth) => {
+                        return datadog_auth_card(url, host, &format!("Monitor #{id}"), true);
+                    }
+                    Err(DatadogErr::Denied) => {
+                        return datadog_permission_card(url, &format!("Monitor #{id}"));
+                    }
+                    Err(DatadogErr::Other) => {}
+                }
+            }
+            LinkPreview {
+                url: url.to_owned(),
+                site_name: Some("Datadog".into()),
+                title: Some(format!("Datadog Monitor #{id}")),
+                badge: Some("Monitor".into()),
+                color: Some("#632ca6".into()),
+                footer: Some(host.clone()),
+                ..LinkPreview::default()
+            }
+        }
+        DatadogTarget::Dashboard { host, id } => {
+            let meta = effective_datadog_meta(host, configured_site, oauth_meta);
+            let api_url = format!("https://api.{}/api/v1/dashboard/{id}", meta.site);
+            if has_keys
+                && let Ok(json) = datadog_api_get_with_keys(&api_url)
+                && let Some(card) = parse_datadog_dashboard(url, id, &json)
+            {
+                return card;
+            }
+            if has_oauth {
+                match call_datadog_mcp_tool(
+                    &meta,
+                    "get_datadog_dashboard",
+                    serde_json::json!({ "dashboard_id": id }),
+                ) {
+                    Ok(val) => {
+                        if let Some(card) = parse_datadog_mcp_dashboard(url, id, &val) {
+                            return card;
+                        }
+                    }
+                    Err(DatadogErr::Auth) => {
+                        return datadog_auth_card(url, host, &format!("Dashboard {id}"), true);
+                    }
+                    Err(DatadogErr::Denied) => {
+                        return datadog_permission_card(url, &format!("Dashboard {id}"));
+                    }
+                    Err(DatadogErr::Other) => {}
+                }
+            }
+            LinkPreview {
+                url: url.to_owned(),
+                site_name: Some("Datadog".into()),
+                title: Some(format!("Datadog Dashboard {id}")),
+                badge: Some("Dashboard".into()),
+                color: Some("#632ca6".into()),
+                footer: Some(host.clone()),
+                ..LinkPreview::default()
+            }
+        }
+        DatadogTarget::Notebook { host, id } => {
+            let meta = effective_datadog_meta(host, configured_site, oauth_meta);
+            if has_oauth {
+                let nb_id = id.parse::<u64>().ok();
+                let args = match nb_id {
+                    Some(n) => serde_json::json!({ "notebook_id": n }),
+                    None => serde_json::json!({ "notebook_id": id }),
+                };
+                match call_datadog_mcp_tool(&meta, "get_datadog_notebook", args) {
+                    Ok(val) => {
+                        if let Some(card) = parse_datadog_mcp_generic(url, "Notebook", id, &val) {
+                            return card;
+                        }
+                    }
+                    Err(DatadogErr::Auth) => {
+                        return datadog_auth_card(url, host, &format!("Notebook #{id}"), true);
+                    }
+                    Err(DatadogErr::Denied) => {
+                        return datadog_permission_card(url, &format!("Notebook #{id}"));
+                    }
+                    Err(DatadogErr::Other) => {}
+                }
+            }
+            LinkPreview {
+                url: url.to_owned(),
+                site_name: Some("Datadog".into()),
+                title: Some(format!("Datadog Notebook #{id}")),
+                badge: Some("Notebook".into()),
+                color: Some("#632ca6".into()),
+                footer: Some(host.clone()),
+                ..LinkPreview::default()
+            }
+        }
+        DatadogTarget::Incident { host, id } => {
+            let meta = effective_datadog_meta(host, configured_site, oauth_meta);
+            if has_oauth {
+                match call_datadog_mcp_tool(
+                    &meta,
+                    "get_datadog_incident",
+                    serde_json::json!({ "incident_id": id }),
+                ) {
+                    Ok(val) => {
+                        if let Some(card) = parse_datadog_mcp_generic(url, "Incident", id, &val) {
+                            return card;
+                        }
+                    }
+                    Err(DatadogErr::Auth) => {
+                        return datadog_auth_card(url, host, &format!("Incident {id}"), true);
+                    }
+                    Err(DatadogErr::Denied) => {
+                        return datadog_permission_card(url, &format!("Incident {id}"));
+                    }
+                    Err(DatadogErr::Other) => {}
+                }
+            }
+            LinkPreview {
+                url: url.to_owned(),
+                site_name: Some("Datadog".into()),
+                title: Some(format!("Datadog Incident {id}")),
+                badge: Some("Incident".into()),
+                color: Some("#e01e5a".into()),
+                footer: Some(host.clone()),
+                ..LinkPreview::default()
+            }
+        }
+        DatadogTarget::ShortLink { host, path } => {
+            // Try probing the shortlink with OAuth Bearer token in case Datadog resolves/redirects it.
             if is_datadog_host(host)
+                && has_oauth
                 && let Ok(resp) = host::fetch(&HttpRequest {
                     method: "GET".into(),
                     url: format!("https://{host}{path}"),
                     headers: vec![
                         (
-                            "DD-API-KEY".into(),
-                            format!("{{{{secret:{SECRET_DATADOG_API_KEY}}}}}"),
-                        ),
-                        (
-                            "DD-APPLICATION-KEY".into(),
-                            format!("{{{{secret:{SECRET_DATADOG_APP_KEY}}}}}"),
+                            "Authorization".into(),
+                            format!("Bearer {{{{secret:{SECRET_DATADOG_OAUTH_TOKEN}}}}}"),
                         ),
                         ("Accept".into(), "text/html,application/json".into()),
                     ],
@@ -643,7 +1049,8 @@ fn fetch_datadog_preview(url: &str, target: &DatadogTarget, configured_site: &st
                     && let Some(resolved) = parse_datadog_url(loc)
                     && !matches!(resolved, DatadogTarget::ShortLink { .. })
                 {
-                    let mut card = fetch_datadog_preview(loc, &resolved, configured_site);
+                    let mut card =
+                        fetch_datadog_preview(loc, &resolved, configured_site, oauth_meta);
                     card.url = url.to_owned();
                     return card;
                 }
@@ -651,130 +1058,102 @@ fn fetch_datadog_preview(url: &str, target: &DatadogTarget, configured_site: &st
                     let body = String::from_utf8_lossy(&resp.body);
                     if let Some(mut og) = crate::link_preview::parse_opengraph_html(url, &body) {
                         og.site_name.get_or_insert_with(|| "Datadog".into());
+                        og.badge.get_or_insert_with(|| "Datadog".into());
                         og.color.get_or_insert_with(|| "#632ca6".into());
                         return og;
                     }
                 }
             }
+            let meta = effective_datadog_meta(host, configured_site, oauth_meta);
             LinkPreview {
                 url: url.to_owned(),
                 site_name: Some("Datadog".into()),
                 title: Some(format!("Datadog Share Link ({host})")),
-                text: Some(
-                    "Datadog /s/ shortlinks require browser SSO to resolve; paste a /monitors/ or /dashboard/ URL for live API previews.".into(),
-                ),
-                badge: Some("Datadog".into()),
+                text: Some(format!(
+                    "Connected to Datadog ({}) via OAuth. Note: /s/ shortlinks resolve only via browser session — paste a /monitors/, /dashboard/, /notebook/, or /incidents/ URL for live Datadog MCP previews.",
+                    meta.site
+                )),
+                badge: Some("Connected".into()),
                 color: Some("#632ca6".into()),
                 footer: Some(host.clone()),
                 ..LinkPreview::default()
             }
         }
         DatadogTarget::Resource { host, section } => {
-            if !has_keys {
-                return datadog_auth_card(url, host, &format!("{section} ({host})"), false);
+            let mut fields = Vec::new();
+            if let Some(q) = extract_url_query_param(url, "query")
+                && !q.is_empty()
+            {
+                let truncated: String = q.chars().take(60).collect();
+                fields.push(truncated);
             }
             LinkPreview {
                 url: url.to_owned(),
                 site_name: Some("Datadog".into()),
                 title: Some(format!("Datadog {section}")),
                 badge: Some(section.clone()),
+                fields,
                 color: Some("#632ca6".into()),
                 footer: Some(host.clone()),
                 ..LinkPreview::default()
             }
         }
-        DatadogTarget::Monitor { host, id } => {
-            if !has_keys {
-                return datadog_auth_card(url, host, &format!("Monitor #{id}"), false);
-            }
-            let site = resolve_datadog_site(host, configured_site);
-            let api_url = format!("https://api.{site}/api/v1/monitor/{id}");
-            match datadog_api_get(&api_url) {
-                Ok(json) => parse_datadog_monitor(url, id, &json).unwrap_or_else(|| {
-                    datadog_auth_card(url, host, &format!("Monitor #{id}"), true)
-                }),
-                Err(DatadogErr::Auth) => {
-                    datadog_auth_card(url, host, &format!("Monitor #{id}"), true)
-                }
-                Err(DatadogErr::Denied) => LinkPreview {
-                    url: url.to_owned(),
-                    site_name: Some("Datadog".into()),
-                    title: Some(format!("Monitor #{id}")),
-                    color: Some("#632ca6".into()),
-                    needs_permission: true,
-                    ..LinkPreview::default()
-                },
-            }
-        }
-        DatadogTarget::Dashboard { host, id } => {
-            if !has_keys {
-                return datadog_auth_card(url, host, &format!("Dashboard {id}"), false);
-            }
-            let site = resolve_datadog_site(host, configured_site);
-            let api_url = format!("https://api.{site}/api/v1/dashboard/{id}");
-            match datadog_api_get(&api_url) {
-                Ok(json) => parse_datadog_dashboard(url, id, &json).unwrap_or_else(|| {
-                    datadog_auth_card(url, host, &format!("Dashboard {id}"), true)
-                }),
-                Err(DatadogErr::Auth) => {
-                    datadog_auth_card(url, host, &format!("Dashboard {id}"), true)
-                }
-                Err(DatadogErr::Denied) => LinkPreview {
-                    url: url.to_owned(),
-                    site_name: Some("Datadog".into()),
-                    title: Some(format!("Dashboard {id}")),
-                    color: Some("#632ca6".into()),
-                    needs_permission: true,
-                    ..LinkPreview::default()
-                },
-            }
-        }
     }
 }
 
-/// Validates saved Datadog API keys against `https://api.<site>/api/v1/validate`.
-pub fn validate_datadog_keys(host_name: &str, configured_site: &str) -> Result<String, String> {
-    let site = resolve_datadog_site(host_name, configured_site);
-    let api_url = format!("https://api.{site}/api/v1/validate");
-    match host::fetch(&HttpRequest {
-        method: "GET".into(),
-        url: api_url,
-        headers: vec![
-            (
-                "DD-API-KEY".into(),
-                format!("{{{{secret:{SECRET_DATADOG_API_KEY}}}}}"),
-            ),
-            (
-                "DD-APPLICATION-KEY".into(),
-                format!("{{{{secret:{SECRET_DATADOG_APP_KEY}}}}}"),
-            ),
-            ("Accept".into(), "application/json".into()),
-        ],
-        body: None,
-        timeout_ms: Some(8_000),
-    }) {
-        Ok(resp) if resp.status < 300 => Ok(site),
-        Ok(resp) if matches!(resp.status, 401 | 403) => Err(format!(
-            "Datadog rejected the keys for {site} (HTTP {}). Check your API/App keys or set `datadogSite` in settings.",
-            resp.status
-        )),
-        Ok(resp) => Err(format!(
-            "Datadog validation failed (HTTP {}) for {site}.",
-            resp.status
-        )),
-        Err(openidea_plugin::Error::Denied(_)) => Err(format!(
-            "Network permission for api.{site} was declined — allow it to validate Datadog previews."
-        )),
-        Err(err) => Err(format!("Could not reach api.{site}: {err:?}")),
+fn extract_url_query_param(url: &str, name: &str) -> Option<String> {
+    let query = url.split_once('?')?.1.split('#').next()?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == name
+        {
+            return Some(percent_decode(v));
+        }
+    }
+    None
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn datadog_permission_card(url: &str, title: &str) -> LinkPreview {
+    LinkPreview {
+        url: url.to_owned(),
+        site_name: Some("Datadog".into()),
+        title: Some(title.to_owned()),
+        color: Some("#632ca6".into()),
+        needs_permission: true,
+        ..LinkPreview::default()
     }
 }
 
 enum DatadogErr {
     Auth,
     Denied,
+    Other,
 }
 
-fn datadog_api_get(api_url: &str) -> Result<Value, DatadogErr> {
+fn datadog_api_get_with_keys(api_url: &str) -> Result<Value, DatadogErr> {
     let headers = vec![
         ("Accept".into(), "application/json".into()),
         (
@@ -794,18 +1173,284 @@ fn datadog_api_get(api_url: &str) -> Result<Value, DatadogErr> {
         timeout_ms: Some(8_000),
     }) {
         Ok(resp) if resp.status < 300 => {
-            serde_json::from_slice::<Value>(&resp.body).map_err(|_| DatadogErr::Auth)
+            serde_json::from_slice::<Value>(&resp.body).map_err(|_| DatadogErr::Other)
         }
+        Ok(resp) if matches!(resp.status, 401 | 403) => Err(DatadogErr::Auth),
         Err(openidea_plugin::Error::Denied(_)) => Err(DatadogErr::Denied),
-        _ => Err(DatadogErr::Auth),
+        _ => Err(DatadogErr::Other),
     }
+}
+
+/// Calls a tool on Datadog's official remote MCP Server (Streamable HTTP JSON-RPC 2.0)
+/// using the OS Keychain OAuth 2.1 Bearer token.
+fn call_datadog_mcp_tool(
+    meta: &DatadogOAuthMeta,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, DatadogErr> {
+    if !is_trusted_datadog_https_url(&meta.mcp_endpoint) {
+        return Err(DatadogErr::Other);
+    }
+    call_datadog_mcp_tool_once(&meta.mcp_endpoint, tool_name, arguments)
+}
+
+fn call_datadog_mcp_tool_once(
+    mcp_endpoint: &str,
+    tool_name: &str,
+    arguments: Value,
+) -> Result<Value, DatadogErr> {
+    // MCP Streamable HTTP handshake (captures optional `Mcp-Session-Id`).
+    let init_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "openidea-slack", "version": "0.1.0" }
+        }
+    });
+    let init_resp = host::fetch(&HttpRequest {
+        method: "POST".into(),
+        url: mcp_endpoint.to_owned(),
+        headers: vec![
+            (
+                "Authorization".into(),
+                format!("Bearer {{{{secret:{SECRET_DATADOG_OAUTH_TOKEN}}}}}"),
+            ),
+            ("Content-Type".into(), "application/json".into()),
+            (
+                "Accept".into(),
+                "application/json, text/event-stream".into(),
+            ),
+            ("MCP-Protocol-Version".into(), "2025-03-26".into()),
+        ],
+        body: Some(init_req.to_string().into_bytes()),
+        timeout_ms: Some(8_000),
+    });
+    let session_id = match init_resp {
+        Ok(r) if matches!(r.status, 401 | 403) => return Err(DatadogErr::Auth),
+        Ok(r) if r.status < 300 => r
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
+            .map(|(_, v)| v.clone()),
+        Err(openidea_plugin::Error::Denied(_)) => return Err(DatadogErr::Denied),
+        _ => None,
+    };
+
+    let call_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments,
+        }
+    });
+    let mut headers = vec![
+        (
+            "Authorization".into(),
+            format!("Bearer {{{{secret:{SECRET_DATADOG_OAUTH_TOKEN}}}}}"),
+        ),
+        ("Content-Type".into(), "application/json".into()),
+        (
+            "Accept".into(),
+            "application/json, text/event-stream".into(),
+        ),
+        ("MCP-Protocol-Version".into(), "2025-03-26".into()),
+    ];
+    if let Some(sid) = session_id {
+        headers.push(("Mcp-Session-Id".into(), sid));
+    }
+    let resp = match host::fetch(&HttpRequest {
+        method: "POST".into(),
+        url: mcp_endpoint.to_owned(),
+        headers,
+        body: Some(call_req.to_string().into_bytes()),
+        timeout_ms: Some(10_000),
+    }) {
+        Ok(r) if matches!(r.status, 401 | 403) => return Err(DatadogErr::Auth),
+        Ok(r) if r.status < 300 => r,
+        Err(openidea_plugin::Error::Denied(_)) => return Err(DatadogErr::Denied),
+        _ => return Err(DatadogErr::Other),
+    };
+
+    parse_mcp_jsonrpc_body(&resp.body).ok_or(DatadogErr::Other)
+}
+
+/// Parses an MCP Streamable HTTP response (either direct JSON-RPC or SSE `data: {...}` frames).
+pub fn parse_mcp_jsonrpc_body(body: &[u8]) -> Option<Value> {
+    if let Ok(v) = serde_json::from_slice::<Value>(body) {
+        return Some(v);
+    }
+    let text = std::str::from_utf8(body).ok()?;
+    let mut last_json = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(data) = trimmed.strip_prefix("data:")
+            && let Ok(v) = serde_json::from_str::<Value>(data.trim())
+        {
+            if v.get("result").is_some() || v.get("error").is_some() {
+                return Some(v);
+            }
+            last_json = Some(v);
+        }
+    }
+    last_json
+}
+
+fn extract_mcp_result_payload(rpc: &Value) -> Option<(Option<Value>, Option<String>)> {
+    let result = rpc.get("result")?;
+    if result["isError"].as_bool() == Some(true) {
+        return None;
+    }
+    if let Some(sc) = result.get("structuredContent")
+        && !sc.is_null()
+    {
+        return Some((Some(sc.clone()), None));
+    }
+    let text = result["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if text.trim().is_empty() {
+        return None;
+    }
+    let parsed = serde_json::from_str::<Value>(text.trim()).ok();
+    Some((parsed, Some(text)))
+}
+
+pub fn parse_datadog_mcp_monitor(url: &str, id: &str, rpc: &Value) -> Option<LinkPreview> {
+    let (json, raw_text) = extract_mcp_result_payload(rpc)?;
+    if let Some(v) = json {
+        let target_obj = v
+            .as_array()
+            .and_then(|arr| arr.first())
+            .or_else(|| v["monitors"].as_array().and_then(|arr| arr.first()))
+            .or_else(|| v["data"].as_array().and_then(|arr| arr.first()))
+            .unwrap_or(&v);
+        if let Some(card) = parse_datadog_monitor(url, id, target_obj) {
+            return Some(card);
+        }
+    }
+    let text = raw_text?;
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .trim_start_matches('#')
+        .trim()
+        .to_owned();
+    Some(LinkPreview {
+        url: url.to_owned(),
+        title: Some(first_line),
+        text: clean_excerpt(Some(&text), 180),
+        site_name: Some("Datadog".into()),
+        badge: Some("Monitor".into()),
+        color: Some("#632ca6".into()),
+        footer: Some(format!("Monitor #{id}")),
+        ..LinkPreview::default()
+    })
+}
+
+pub fn parse_datadog_mcp_dashboard(url: &str, id: &str, rpc: &Value) -> Option<LinkPreview> {
+    let (json, raw_text) = extract_mcp_result_payload(rpc)?;
+    if let Some(v) = json
+        && let Some(card) = parse_datadog_dashboard(url, id, &v)
+    {
+        return Some(card);
+    }
+    let text = raw_text?;
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .trim_start_matches('#')
+        .trim()
+        .to_owned();
+    Some(LinkPreview {
+        url: url.to_owned(),
+        title: Some(first_line),
+        text: clean_excerpt(Some(&text), 180),
+        site_name: Some("Datadog".into()),
+        badge: Some("Dashboard".into()),
+        color: Some("#632ca6".into()),
+        footer: Some(format!("Dashboard {id}")),
+        ..LinkPreview::default()
+    })
+}
+
+fn parse_datadog_mcp_generic(url: &str, kind: &str, id: &str, rpc: &Value) -> Option<LinkPreview> {
+    let (json, raw_text) = extract_mcp_result_payload(rpc)?;
+    if let Some(v) = json {
+        let attrs = v
+            .get("data")
+            .and_then(|d| d.get("attributes"))
+            .unwrap_or(&v);
+        let title = attrs["name"]
+            .as_str()
+            .or_else(|| attrs["title"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(t) = title {
+            let badge = attrs["state"]
+                .as_str()
+                .or_else(|| attrs["severity"].as_str())
+                .or_else(|| attrs["status"].as_str())
+                .unwrap_or(kind)
+                .to_owned();
+            return Some(LinkPreview {
+                url: url.to_owned(),
+                title: Some(t),
+                text: clean_excerpt(
+                    attrs["summary"]
+                        .as_str()
+                        .or_else(|| attrs["description"].as_str()),
+                    180,
+                ),
+                site_name: Some("Datadog".into()),
+                author_name: attrs["author"]["handle"]
+                    .as_str()
+                    .or_else(|| attrs["author_handle"].as_str())
+                    .map(str::to_owned),
+                badge: Some(badge),
+                color: Some("#632ca6".into()),
+                footer: Some(format!("{kind} {id}")),
+                ..LinkPreview::default()
+            });
+        }
+    }
+    let text = raw_text?;
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?
+        .trim_start_matches('#')
+        .trim()
+        .to_owned();
+    Some(LinkPreview {
+        url: url.to_owned(),
+        title: Some(first_line),
+        text: clean_excerpt(Some(&text), 180),
+        site_name: Some("Datadog".into()),
+        badge: Some(kind.to_owned()),
+        color: Some("#632ca6".into()),
+        footer: Some(format!("{kind} {id}")),
+        ..LinkPreview::default()
+    })
 }
 
 fn datadog_auth_card(url: &str, host: &str, label: &str, already_connected: bool) -> LinkPreview {
     let prompt = if already_connected {
-        format!("Reconnect Datadog API keys (or verify datadogSite setting) to preview {label}")
+        format!("Datadog session expired — sign in again in your browser to preview {label}")
     } else {
-        format!("Connect Datadog API keys to preview {label} on {host}")
+        format!(
+            "Sign in to Datadog in your browser to preview {label} on {host} (OAuth 2.1 — no API keys needed)"
+        )
     };
     LinkPreview {
         url: url.to_owned(),
@@ -820,7 +1465,10 @@ fn datadog_auth_card(url: &str, host: &str, label: &str, already_connected: bool
 
 pub fn parse_datadog_monitor(url: &str, id: &str, v: &Value) -> Option<LinkPreview> {
     let name = v["name"].as_str()?.trim();
-    let state = v["overall_state"].as_str().unwrap_or("Unknown");
+    let state = v["overall_state"]
+        .as_str()
+        .or_else(|| v["status"].as_str())
+        .unwrap_or("Unknown");
     let color = match state {
         "Alert" => "#e01e5a",
         "Warn" => "#ecb22e",

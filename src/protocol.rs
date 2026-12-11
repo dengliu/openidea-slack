@@ -140,14 +140,6 @@ pub enum TabCommand {
         #[serde(default)]
         message_ts: Option<String>,
     },
-    SaveProviderKeys {
-        provider: String,
-        api_key: String,
-        app_key: String,
-        url: String,
-        #[serde(default)]
-        message_ts: Option<String>,
-    },
     CancelProviderAuth {
         provider: String,
     },

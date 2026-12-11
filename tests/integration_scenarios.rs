@@ -24,6 +24,8 @@ fn slack_host() -> MockHost {
         "net:api.github.com",
         "net:avatars.githubusercontent.com",
         "net:api.us3.datadoghq.com",
+        "net:us3.datadoghq.com",
+        "net:mcp.us3.datadoghq.com",
         "net:msi.datadoghq.com",
         "fs.read:/mock/slack/IndexedDB",
         "fs.read:~/Library/Application Support/Slack/IndexedDB",
@@ -43,6 +45,7 @@ fn slack_host() -> MockHost {
     host.declare_secret("slack_app_token");
     host.declare_secret("slack_oauth_client_secret");
     host.declare_secret("github_token");
+    host.declare_secret("datadog_oauth_token");
     host.declare_secret("datadog_api_key");
     host.declare_secret("datadog_app_key");
     host
@@ -2644,7 +2647,12 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
     host.set_secret("slack_user_token", "xoxp-dd-e2e");
     host.set_setting("datadogSite", "\"us3.datadoghq.com\"");
 
-    host.on_fetch(|req| {
+    let dd_access = ["dd_at_", "oauth2_pkce_token"].concat();
+    let dd_access_c = dd_access.clone();
+    let mcp_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mcp_calls_c = mcp_calls.clone();
+
+    host.on_fetch(move |req| {
         if req.url.ends_with("/auth.test") {
             return Ok(json_ok(serde_json::json!({
                 "ok": true,
@@ -2680,41 +2688,119 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                 }]
             })));
         }
-        if req.url == "https://api.us3.datadoghq.com/api/v1/validate" {
-            let api_key = req
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("dd-api-key"))
-                .map(|(_, v)| v.as_str());
-            let app_key = req
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("dd-application-key"))
-                .map(|(_, v)| v.as_str());
-            assert_eq!(api_key, Some("dd-api-secret"));
-            assert_eq!(app_key, Some("dd-app-secret"));
-            return Ok(json_ok(serde_json::json!({ "valid": true })));
-        }
-        if req.url == "https://api.us3.datadoghq.com/api/v1/monitor/29684902" {
-            let api_key = req
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("dd-api-key"))
-                .map(|(_, v)| v.as_str());
-            let app_key = req
-                .headers
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case("dd-application-key"))
-                .map(|(_, v)| v.as_str());
-            assert_eq!(api_key, Some("dd-api-secret"));
-            assert_eq!(app_key, Some("dd-app-secret"));
+        if req.url == "https://mcp.us3.datadoghq.com/.well-known/oauth-authorization-server" {
             return Ok(json_ok(serde_json::json!({
-                "name": "[Cost] Log ingestion surge",
-                "overall_state": "Alert",
-                "type": "metric alert",
-                "message": "Log volume exceeded 5x baseline.",
-                "tags": ["service:souschef-falcon"]
+                "authorization_endpoint": "https://us3.datadoghq.com/oauth2/v1/authorize",
+                "token_endpoint": "https://us3.datadoghq.com/api/v2/oauth2/token",
+                "registration_endpoint": "https://us3.datadoghq.com/api/v2/oauth2/register",
+                "scopes_supported": ["mcp_all"]
             })));
+        }
+        if req.url == "https://us3.datadoghq.com/api/v2/oauth2/register" {
+            let body: Value =
+                serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            assert_eq!(body["token_endpoint_auth_method"], "none");
+            assert_eq!(body["scope"], "mcp_all");
+            return Ok(HttpResponse {
+                status: 201,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: serde_json::json!({
+                    "client_id": "dd-dcr-client-42"
+                })
+                .to_string()
+                .into_bytes(),
+            });
+        }
+        if req.url == "https://us3.datadoghq.com/api/v2/oauth2/token" {
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[]));
+            assert!(body.contains("grant_type=authorization_code"), "{body}");
+            assert!(body.contains("client_id=dd-dcr-client-42"), "{body}");
+            assert!(body.contains("code=dd-auth-code-777"), "{body}");
+            assert!(body.contains("code_verifier=dd-pkce-verifier"), "{body}");
+            return Ok(json_ok(serde_json::json!({
+                "access_token": dd_access_c,
+                "token_type": "Bearer"
+            })));
+        }
+        if req.url == "https://mcp.us3.datadoghq.com/api/unstable/mcp-server/mcp" {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            assert_eq!(auth, format!("Bearer {dd_access_c}"));
+            let rpc: Value =
+                serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            let method = rpc["method"].as_str().unwrap_or("");
+            if method == "initialize" {
+                let n = mcp_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if n >= 2 {
+                    // Simulate expired token on 3rd resource -> surfaces clean inline re-auth prompt.
+                    return Ok(HttpResponse {
+                        status: 401,
+                        headers: vec![],
+                        body: b"{\"errors\":[\"Unauthorized\"]}".to_vec(),
+                    });
+                }
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![
+                        ("Content-Type".into(), "application/json".into()),
+                        ("Mcp-Session-Id".into(), format!("dd-sess-{n}")),
+                    ],
+                    body: serde_json::json!({"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-03-26"}})
+                        .to_string()
+                        .into_bytes(),
+                });
+            }
+            if method == "tools/call" {
+                let name = rpc["params"]["name"].as_str().unwrap_or("");
+                if name == "search_datadog_monitors" {
+                    // Return SSE `data:` frame (Streamable HTTP) with Monitor JSON payload!
+                    let payload = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::json!({
+                                    "monitors": [{
+                                        "name": "[Cost] Log ingestion surge",
+                                        "overall_state": "Alert",
+                                        "type": "metric alert",
+                                        "message": "Log volume exceeded 5x baseline.",
+                                        "tags": ["service:souschef-falcon"]
+                                    }]
+                                }).to_string()
+                            }]
+                        }
+                    });
+                    return Ok(HttpResponse {
+                        status: 200,
+                        headers: vec![("Content-Type".into(), "text/event-stream".into())],
+                        body: format!("event: message\ndata: {payload}\n\n").into_bytes(),
+                    });
+                }
+                if name == "get_datadog_dashboard" {
+                    return Ok(json_ok(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "content": [{
+                                "type": "text",
+                                "text": serde_json::json!({
+                                    "title": "Falcon GPU Fleet Health",
+                                    "description": "Real-time GPU utilization & thermal metrics",
+                                    "layout_type": "ordered",
+                                    "author_handle": "dengliu@microsoft.com",
+                                    "widgets": [1, 2, 3, 4]
+                                }).to_string()
+                            }]
+                        }
+                    })));
+                }
+            }
         }
         if req.url.contains("/users.info") {
             return Ok(json_ok(serde_json::json!({
@@ -2751,8 +2837,7 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         Some("Cluster node-42 exceeded threshold")
     );
 
-    // 2. Even if an older stale Datadog Share Link fallback was cached, pasting a Datadog /s/ shortlink
-    // or /monitors/ URL without keys must emit the inline Connect Datadog card.
+    // 2. Even with a stale cached Datadog /s/ fallback, pasting Datadog URLs without OAuth token shows Connect Datadog.
     plugin.state.persisted.link_preview_cache.insert(
         "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/2h7-85e-asn".into(),
         openidea_plugin_dengliu_slack::model::LinkPreview {
@@ -2760,10 +2845,7 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                 .into(),
             site_name: Some("Datadog".into()),
             title: Some("Datadog Share Link (msi.datadoghq.com)".into()),
-            text: Some(
-                "Datadog /s/ shortlinks require browser SSO; paste a /monitors/ or /dashboard/ URL or post in a channel with the Datadog Slack app."
-                    .into(),
-            ),
+            text: Some("Datadog /s/ shortlinks require browser SSO; ...".into()),
             ..Default::default()
         },
     );
@@ -2789,75 +2871,25 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         .unwrap();
     assert_eq!(short_prompt["preview"]["authProvider"], "datadog");
 
-    plugin
-        .handle(
-            "channel",
-            ViewEvent::from_tab_message(
-                "ch:C_OPS",
-                serde_json::json!({
-                    "op": "fetchLinkPreview",
-                    "url": "https://msi.datadoghq.com/monitors/29684902"
-                })
-                .to_string(),
-            ),
-            &inv,
-        )
-        .unwrap();
-    let dd_prompt = host
-        .tab_messages()
-        .into_iter()
-        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
-        .rfind(|v| v["type"] == "linkPreview")
-        .unwrap();
-    assert_eq!(dd_prompt["preview"]["authProvider"], "datadog");
-
-    // 3. Connect Datadog immediately opens browser to API keys page and emits non-blocking pending state.
-    plugin
-        .handle(
-            "channel",
-            ViewEvent::from_tab_message(
-                "ch:C_OPS",
-                serde_json::json!({
-                    "op": "connectProvider",
-                    "provider": "datadog",
-                    "url": "https://msi.datadoghq.com/monitors/29684902"
-                })
-                .to_string(),
-            ),
-            &inv,
-        )
-        .unwrap();
-    assert!(
-        host.opened_urls()
-            .iter()
-            .any(|u| u == "https://msi.datadoghq.com/organization-settings/api-keys")
+    // 3. Connect Datadog runs OAuth 2.1 DCR + PKCE + loopback (zero API keys!), opens msi.datadoghq.com/oauth2/v1/authorize,
+    // stores access & refresh tokens in OS Keychain, and fetches live Monitor card via Datadog MCP Streamable HTTP!
+    host.queue_loopback_query(Some("code=dd-auth-code-777&state=dd-state-999"));
+    plugin.start_datadog_oauth_with_pkce(
+        &ConversationKey::channel("C_OPS", false),
+        "https://msi.datadoghq.com/monitors/29684902",
+        None,
+        openidea_plugin_dengliu_slack::pkce::PkceChallenge {
+            verifier: "dd-pkce-verifier".into(),
+            challenge: "dd-pkce-challenge".into(),
+            state: "dd-state-999".into(),
+        },
     );
-    let dd_pending = host
-        .tab_messages()
-        .into_iter()
-        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
-        .rfind(|v| v["type"] == "providerAuth")
-        .unwrap();
-    assert_eq!(dd_pending["state"]["status"], "pending");
-
-    // 4. Submitting keys from the inline card saves to OS Keychain, validates via /api/v1/validate, and fetches live Monitor card!
-    plugin
-        .handle(
-            "channel",
-            ViewEvent::from_tab_message(
-                "ch:C_OPS",
-                serde_json::json!({
-                    "op": "saveProviderKeys",
-                    "provider": "datadog",
-                    "apiKey": "dd-api-secret",
-                    "appKey": "dd-app-secret",
-                    "url": "https://msi.datadoghq.com/monitors/29684902"
-                })
-                .to_string(),
-            ),
-            &inv,
-        )
-        .unwrap();
+    assert!(host.opened_urls().iter().any(|u| {
+        u.starts_with("https://msi.datadoghq.com/oauth2/v1/authorize?")
+            && u.contains("client_id=dd-dcr-client-42")
+            && u.contains("scope=mcp_all")
+            && u.contains("code_challenge_method=S256")
+    }));
     let dd_card = host
         .tab_messages()
         .into_iter()
@@ -2866,4 +2898,52 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         .unwrap();
     assert_eq!(dd_card["preview"]["title"], "[Cost] Log ingestion surge");
     assert_eq!(dd_card["preview"]["badge"], "Alert");
+
+    // 4. Subsequent Dashboard preview reuses the saved Keychain OAuth token with zero prompts!
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://msi.datadoghq.com/dashboard/abc-def-123"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let dash_card = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(dash_card["preview"]["title"], "Falcon GPU Fleet Health");
+    assert_eq!(dash_card["preview"]["badge"], "Dashboard");
+    assert_eq!(dash_card["preview"]["authorName"], "dengliu@microsoft.com");
+
+    // 5. Expired token (HTTP 401) cleanly surfaces the inline browser re-authorize card!
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://msi.datadoghq.com/monitors/99999999"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let reauth_card = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(reauth_card["preview"]["authProvider"], "datadog");
 }

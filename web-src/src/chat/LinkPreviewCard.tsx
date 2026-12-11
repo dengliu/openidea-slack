@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { CloseIcon, ExternalLinkIcon, LockIcon } from "../shared/icons";
 import type { LinkPreview, ProviderAuthState } from "../shared/types";
 
@@ -10,7 +9,6 @@ export interface LinkPreviewCardProps {
   onDismiss?: () => void;
   onLoadThumbnail?: () => void;
   onConnectProvider?: (provider: string, url: string) => void;
-  onSaveProviderKeys?: (provider: string, apiKey: string, appKey: string, url: string) => void;
   onCancelAuth?: (provider: string) => void;
   onCopyText?: (text: string) => void;
 }
@@ -29,12 +27,9 @@ export function LinkPreviewCard({
   onDismiss,
   onLoadThumbnail,
   onConnectProvider,
-  onSaveProviderKeys,
   onCancelAuth,
   onCopyText,
 }: LinkPreviewCardProps) {
-  const [ddApiKey, setDdApiKey] = useState("");
-  const [ddAppKey, setDdAppKey] = useState("");
   const accentColor = preview.color || undefined;
   const open = () => {
     if (preview.url) onOpenUrl?.(preview.url);
@@ -47,8 +42,6 @@ export function LinkPreviewCard({
     const isPending = authState?.provider === provider && authState.status === "pending";
     const authError =
       authState?.provider === provider && authState.status === "error" ? authState.message : null;
-    const showDatadogKeyForm =
-      provider === "datadog" && (isPending || Boolean(authError));
 
     return (
       <div
@@ -74,23 +67,27 @@ export function LinkPreviewCard({
           {preview.title && <span className="unfurl-author">· {preview.title}</span>}
         </div>
 
-        {isPending && authState?.userCode ? (
+        {isPending ? (
           <div className="provider-device-box">
             <div className="provider-auth-prompt">
-              {authState.message || `Authorizing ${providerLabel} in browser…`}
+              {authState?.message || `Authorizing ${providerLabel} in browser…`}
             </div>
             <div className="provider-device-row">
-              <code className="provider-device-code" aria-label="Device authorization code">
-                {authState.userCode}
-              </code>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => onCopyText?.(authState.userCode!)}
-              >
-                Copy code
-              </button>
-              {authState.verificationUri && (
+              {authState?.userCode && (
+                <>
+                  <code className="provider-device-code" aria-label="Device authorization code">
+                    {authState.userCode}
+                  </code>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => onCopyText?.(authState.userCode!)}
+                  >
+                    Copy code
+                  </button>
+                </>
+              )}
+              {authState?.verificationUri && (
                 <button
                   type="button"
                   className="btn primary"
@@ -108,76 +105,6 @@ export function LinkPreviewCard({
               </button>
             </div>
           </div>
-        ) : showDatadogKeyForm ? (
-          <form
-            className="provider-keys-form"
-            onSubmit={(e) => {
-              e.preventDefault();
-              if (!ddApiKey.trim() || !ddAppKey.trim()) return;
-              onSaveProviderKeys?.("datadog", ddApiKey.trim(), ddAppKey.trim(), preview.url);
-              setDdApiKey("");
-              setDdAppKey("");
-            }}
-          >
-            <div className="provider-auth-prompt">
-              {authState?.message ||
-                "Paste your Datadog API Key & read-only Application Key (stored in OS Keychain)."}
-            </div>
-            {authError && (
-              <div className="provider-auth-error" role="alert">
-                {authError}
-              </div>
-            )}
-            <div className="provider-keys-inputs">
-              <input
-                type="password"
-                className="provider-key-input"
-                aria-label="Datadog API Key"
-                placeholder="Datadog API Key"
-                value={ddApiKey}
-                onChange={(e) => setDdApiKey(e.target.value)}
-                autoComplete="off"
-              />
-              <input
-                type="password"
-                className="provider-key-input"
-                aria-label="Datadog Application Key"
-                placeholder="Datadog Application Key"
-                value={ddAppKey}
-                onChange={(e) => setDdAppKey(e.target.value)}
-                autoComplete="off"
-              />
-            </div>
-            <div className="provider-auth-actions">
-              <button
-                type="submit"
-                className="btn primary"
-                disabled={!ddApiKey.trim() || !ddAppKey.trim()}
-              >
-                Save to Keychain
-              </button>
-              {authState?.verificationUri && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => onOpenUrl?.(authState.verificationUri!)}
-                >
-                  Open App Keys
-                </button>
-              )}
-              <button
-                type="button"
-                className="btn"
-                onClick={() => {
-                  setDdApiKey("");
-                  setDdAppKey("");
-                  onCancelAuth?.("datadog");
-                }}
-              >
-                Cancel
-              </button>
-            </div>
-          </form>
         ) : (
           <div className="provider-auth-body">
             <div className="provider-auth-prompt">

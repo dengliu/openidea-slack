@@ -302,7 +302,17 @@ pub struct LinkPreview {
     pub auth_prompt: Option<String>,
 }
 
-/// Live status of an inline private-link provider authorization flow (e.g., GitHub Device Flow).
+/// Non-secret Datadog OAuth 2.1 client registration & endpoint metadata (tokens live only in OS Keychain).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatadogOAuthMeta {
+    pub site: String,
+    pub client_id: String,
+    pub token_endpoint: String,
+    pub mcp_endpoint: String,
+}
+
+/// Live status of an inline private-link provider authorization flow (e.g., GitHub Device Flow or Datadog OAuth 2.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAuthState {

@@ -80,14 +80,19 @@ label = "GitHub OAuth Token (for private link previews)"
 description = "Read-only GitHub token stored in OS Keychain via inline Connect GitHub Device Flow (injected strictly on egress to api.github.com; never readable by plugin code)."
 
 [[contributes.secrets]]
+name = "datadog_oauth_token"
+label = "Datadog OAuth 2.1 Access Token (auto-managed)"
+description = "Datadog OAuth 2.1 access token stored in OS Keychain via inline browser authorization (injected strictly as Bearer header on egress to Datadog; never readable by plugin code)."
+
+[[contributes.secrets]]
 name = "datadog_api_key"
-label = "Datadog API Key (optional, for monitor/dashboard previews)"
-description = "Datadog API key stored in OS Keychain (injected strictly as DD-API-KEY on egress to Datadog API)."
+label = "Datadog API Key (legacy optional fallback)"
+description = "Optional Datadog API key stored in OS Keychain."
 
 [[contributes.secrets]]
 name = "datadog_app_key"
-label = "Datadog Application Key (optional, for monitor/dashboard previews)"
-description = "Read-only Datadog Application key stored in OS Keychain (injected strictly as DD-APPLICATION-KEY on egress to Datadog API)."
+label = "Datadog Application Key (legacy optional fallback)"
+description = "Optional Datadog Application key stored in OS Keychain."
 
 [[contributes.views]]
 id = "slack"

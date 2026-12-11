@@ -1427,9 +1427,6 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                       onConnectProvider={(provider, u) =>
                         send({ op: "connectProvider", provider, url: u })
                       }
-                      onSaveProviderKeys={(provider, apiKey, appKey, u) =>
-                        send({ op: "saveProviderKeys", provider, apiKey, appKey, url: u })
-                      }
                       onCancelAuth={(provider) => send({ op: "cancelProviderAuth", provider })}
                       onCopyText={(text) => send({ op: "copyText", text })}
                       onLoadThumbnail={() => {
@@ -1613,16 +1610,6 @@ function MessageRow({
                 onOpenUrl={onOpenUrl}
                 onConnectProvider={(provider, u) =>
                   send({ op: "connectProvider", provider, url: u, messageTs: msg.ts })
-                }
-                onSaveProviderKeys={(provider, apiKey, appKey, u) =>
-                  send({
-                    op: "saveProviderKeys",
-                    provider,
-                    apiKey,
-                    appKey,
-                    url: u,
-                    messageTs: msg.ts,
-                  })
                 }
                 onCancelAuth={(provider) => send({ op: "cancelProviderAuth", provider })}
                 onCopyText={(text) => send({ op: "copyText", text })}
