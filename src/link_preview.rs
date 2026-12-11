@@ -10,7 +10,8 @@ use serde_json::Value;
 const MAX_THUMB_BYTES: usize = 1_500_000;
 const MAX_OG_HTML_BYTES: usize = 1_500_000;
 
-/// Hosts pre-declared in `plugin.toml` that can be fetched silently without triggering a `net:ask` dialog.
+/// Slack-owned media hosts pre-declared in `plugin.toml` that can be fetched silently
+/// without triggering a `net:ask` dialog.
 pub fn is_predeclared_preview_host(url: &str) -> bool {
     let Some(host) = url_host(url) else {
         return false;
@@ -18,23 +19,9 @@ pub fn is_predeclared_preview_host(url: &str) -> bool {
     let h = host.to_ascii_lowercase();
     matches!(
         h.as_str(),
-        "files.slack.com"
-            | "slack-imgs.com"
-            | "secure.gravatar.com"
-            | "microsoft.ai"
-            | "github.com"
-            | "opengraph.githubassets.com"
-            | "avatars.githubusercontent.com"
-            | "github.githubassets.com"
-            | "www.youtube.com"
-            | "youtube.com"
-            | "youtu.be"
-            | "i.ytimg.com"
-            | "yt3.googleusercontent.com"
+        "files.slack.com" | "slack-imgs.com" | "secure.gravatar.com"
     ) || h.ends_with(".slack-edge.com")
         || h.ends_with(".slack-imgs.com")
-        || h.ends_with(".microsoft.ai")
-        || h.ends_with(".microsoft.com")
 }
 
 /// Returns the lowercase hostname of an `https://` URL.
@@ -544,7 +531,7 @@ fn decode_basic_entities(s: &str) -> String {
 fn clean_opt(s: Option<&str>) -> Option<String> {
     s.map(str::trim)
         .filter(|v| !v.is_empty())
-        .map(str::to_owned)
+        .map(decode_basic_entities)
 }
 
 fn https_opt(s: Option<&str>) -> Option<String> {
