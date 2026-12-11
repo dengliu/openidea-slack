@@ -54,6 +54,9 @@ pub struct PersistedState {
     pub chat_font_size: Option<u8>,
     #[serde(default)]
     pub datadog_oauth: Option<crate::model::DatadogOAuthMeta>,
+    /// Recently seen/resolved Datadog dashboard IDs (newest first, max 12) for fast `/s/` widget title lookup.
+    #[serde(default)]
+    pub recent_datadog_dashboards: Vec<String>,
     /// Cached messages keyed by `ConversationKey::as_key_string()` (`ch:...`, `th:...`, `dm:...`).
     pub messages: BTreeMap<String, Vec<Message>>,
 }
@@ -205,6 +208,55 @@ impl SlackState {
         {
             att.image_data_url = Some(d.clone());
         }
+    }
+
+    pub fn remember_datadog_dashboard(&mut self, dash_id: &str) {
+        let id = dash_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        self.persisted.recent_datadog_dashboards.retain(|d| d != id);
+        self.persisted
+            .recent_datadog_dashboards
+            .insert(0, id.to_owned());
+        self.persisted.recent_datadog_dashboards.truncate(12);
+    }
+
+    /// Collects known Datadog dashboard IDs (newest/most relevant first) from recent dashboard
+    /// resolutions, cached link previews, and cached Slack messages so `/s/...` widget share links
+    /// from the same dashboard resolve their exact original widget title in a single lookup.
+    pub fn known_datadog_dashboard_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_id = |id: &str| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && !out.iter().any(|x| x == trimmed) && out.len() < 12 {
+                out.push(trimmed.to_owned());
+            }
+        };
+        for id in &self.persisted.recent_datadog_dashboards {
+            push_id(id);
+        }
+        for url in self.persisted.link_preview_cache.keys() {
+            if let Some(id) = crate::provider_auth::extract_dashboard_id_from_url(url) {
+                push_id(&id);
+            }
+        }
+        for msgs in self.persisted.messages.values() {
+            for m in msgs.iter().rev() {
+                for att in &m.attachments {
+                    if let Some(id) = crate::provider_auth::extract_dashboard_id_from_url(&att.url)
+                    {
+                        push_id(&id);
+                    }
+                }
+                for url in crate::link_preview::extract_urls(&m.text) {
+                    if let Some(id) = crate::provider_auth::extract_dashboard_id_from_url(&url) {
+                        push_id(&id);
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn cache_link_preview(&mut self, mut preview: crate::model::LinkPreview) {
@@ -1700,22 +1752,32 @@ pub fn is_stale_provider_placeholder(att: &crate::model::LinkPreview) -> bool {
             .text
             .as_deref()
             .is_some_and(|t| t.contains("shortlinks require browser SSO"));
-    // Upgrade older Datadog dashboard/monitor/shortlink cache entries that didn't yet carry a real chart.
+    // Upgrade older Datadog dashboard/monitor/shortlink cache entries that didn't yet carry a real chart
+    // or still have raw metric-query fallback titles / verbose summary text / legacy table fallback.
     let stale_datadog_no_chart = att.site_name.as_deref() == Some("Datadog")
         && (att.url.contains("/dashboard/")
             || att.url.contains("/monitors/")
             || att.url.contains("/s/")
             || att.url.contains("/u/"))
         && ((att.image_url.is_none() && att.thumb_url.is_none())
+            || att.title.as_deref().is_some_and(|t| {
+                t.starts_with("Datadog Widget (") || t.starts_with("Datadog Share Link (")
+            })
+            || att.text.as_deref().is_some_and(|t| {
+                t.starts_with("Rendered ") || t.contains("could not be resolved")
+            })
             || att
-                .title
+                .image_url
                 .as_deref()
-                .is_some_and(|t| t.starts_with("Datadog Widget ("))
+                .is_some_and(|u| u.starts_with("datadog-chart://widget-"))
             || (att
                 .image_url
                 .as_deref()
                 .is_some_and(|u| u.starts_with("datadog-chart://"))
-                && !att.fields.iter().any(|f| f.starts_with("Latest "))));
+                && !att
+                    .fields
+                    .iter()
+                    .any(|f| f.starts_with("Latest ") || f.ends_with(" rows"))));
     stale_github || stale_datadog || stale_datadog_no_chart
 }
 

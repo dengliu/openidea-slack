@@ -2744,8 +2744,8 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
             let method = rpc["method"].as_str().unwrap_or("");
             if method == "initialize" {
                 let n = mcp_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if n >= 3 {
-                    // Simulate expired token on 4th resource -> surfaces clean inline re-auth prompt.
+                if n >= 5 {
+                    // Simulate expired token on 6th resource -> surfaces clean inline re-auth prompt.
                     return Ok(HttpResponse {
                         status: 401,
                         headers: vec![],
@@ -2781,6 +2781,20 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                                 }
                             },
                             {
+                                "name": "search_datadog_dashboards",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "query": { "type": "string" } }
+                                }
+                            },
+                            {
+                                "name": "get_datadog_dashboard",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": { "dashboard_id": { "type": "string" } }
+                                }
+                            },
+                            {
                                 "name": "execute_code",
                                 "inputSchema": {
                                     "type": "object",
@@ -2805,8 +2819,136 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
             }
             if method == "tools/call" {
                 let name = rpc["params"]["name"].as_str().unwrap_or("");
+                if name == "search_datadog_dashboards" {
+                    let q = rpc["params"]["arguments"]["query"].as_str().unwrap_or("");
+                    let yaml = if q.contains("pv-cleanup") {
+                        "<YAML_DATA>\n- dashboard_id: vdq-ztf-xnj\n  title: Local-Path PV Cleanup (pv-cleanup) — Health & Incident Mitigation\n</YAML_DATA>"
+                    } else {
+                        "<YAML_DATA>\n- dashboard_id: other-dash-001\n  title: Unrelated Cluster Overview\n</YAML_DATA>"
+                    };
+                    return Ok(json_ok(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc["id"],
+                        "result": { "content": [{ "type": "text", "text": yaml }] }
+                    })));
+                }
                 if name == "get_widget" {
                     let arg_url = rpc["params"]["arguments"]["url"].as_str().unwrap_or("");
+                    if arg_url.contains("683-tdx-psv") {
+                        // Datadog `/s/...` query_table share link (stripped title + JSON:API scalar columns + conditional formats)
+                        return Ok(json_ok(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc["id"],
+                            "result": {
+                                "structuredContent": {
+                                    "from_ts": 1796967347,
+                                    "to_ts": 1796970947,
+                                    "render_summary": {
+                                        "text": "Rendered query_table with 2 rows (last 1h)."
+                                    },
+                                    "widget_definition": {
+                                        "title": "",
+                                        "type": "query_table",
+                                        "requests": [{
+                                            "formulas": [
+                                                {
+                                                    "alias": "Since Success (min)",
+                                                    "conditional_formats": [
+                                                        { "comparator": ">", "palette": "white_on_red", "value": 90 },
+                                                        { "comparator": "<=", "palette": "white_on_green", "value": 45 }
+                                                    ]
+                                                },
+                                                {
+                                                    "alias": "Jobs",
+                                                    "conditional_formats": [
+                                                        { "comparator": ">", "palette": "white_on_red", "value": 10 },
+                                                        { "comparator": "<=", "palette": "white_on_green", "value": 5 }
+                                                    ]
+                                                },
+                                                {
+                                                    "alias": "Pods",
+                                                    "conditional_formats": [
+                                                        { "comparator": ">", "palette": "white_on_red", "value": 10 },
+                                                        { "comparator": "<=", "palette": "white_on_green", "value": 5 }
+                                                    ]
+                                                },
+                                                {
+                                                    "alias": "Max Pod Uptime (min)",
+                                                    "conditional_formats": [
+                                                        { "comparator": ">", "palette": "white_on_red", "value": 30 },
+                                                        { "comparator": "<=", "palette": "white_on_green", "value": 30 }
+                                                    ]
+                                                }
+                                            ],
+                                            "queries": [{
+                                                "query": "max:kubernetes_state.cronjob.duration_since_last_successful{kube_namespace:local-path-storage,kube_cronjob:pv-cleanup} by {kube_cluster_name}"
+                                            }]
+                                        }]
+                                    },
+                                    "widget_response": {
+                                        "data": [{
+                                            "attributes": {
+                                                "columns": [
+                                                    { "id": "kube_cluster_name", "kind": "string_list", "meta": { "name": "kube_cluster_name" }, "values": [["stage-eastus-nebius-1"], ["falcon-phx-ca"]] },
+                                                    { "id": "since_success / 60", "kind": "scalar", "meta": { "name": "since_success / 60" }, "values": [5.57, 5.27] },
+                                                    { "id": "default_zero(jobs)", "kind": "scalar", "meta": { "name": "default_zero(jobs)" }, "values": [3.0, 36.0] },
+                                                    { "id": "default_zero(pods)", "kind": "scalar", "meta": { "name": "default_zero(pods)" }, "values": [1.0, 34.0] },
+                                                    { "id": "max_uptime / 60", "kind": "scalar", "meta": { "name": "max_uptime / 60" }, "values": [15.2, 4146.0] }
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        })));
+                    }
+                    if arg_url.contains("64h-fkh-miu") {
+                        // Datadog `/s/...` timeseries share link whose stripped title resolves from remembered `vdq-ztf-xnj`!
+                        return Ok(json_ok(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc["id"],
+                            "result": {
+                                "structuredContent": {
+                                    "from_ts": 1794378947,
+                                    "to_ts": 1796970947,
+                                    "render_summary": {
+                                        "text": "Rendered timeseries with 2 series over 3 points (last 30d)."
+                                    },
+                                    "widget_definition": {
+                                        "title": "",
+                                        "type": "timeseries",
+                                        "markers": [
+                                            { "display_type": "error dashed", "label": "Allocatable pod cap (250)", "value": "y = 250" },
+                                            { "display_type": "warning dashed", "label": "80% saturation (200)", "value": "y = 200" }
+                                        ],
+                                        "requests": [{
+                                            "display_type": "line",
+                                            "style": { "palette": "dog_classic" },
+                                            "queries": [{
+                                                "data_source": "metrics",
+                                                "query": "sum:kubernetes_state.pod.count{kube_node:aks-system-*,kube_cluster_name:falcon-phx-ca} by {kube_node}"
+                                            }]
+                                        }]
+                                    },
+                                    "widget_response": {
+                                        "data": [{
+                                            "attributes": {
+                                                "times": [1794378947000_i64, 1795674947000_i64, 1796970947000_i64],
+                                                "values": [
+                                                    [140.0, 349.7, 84.0],
+                                                    [120.0, 344.8, 91.0]
+                                                ],
+                                                "series": [
+                                                    { "group_tags": ["kube_node:aks-system-42717909-vmss000056"] },
+                                                    { "group_tags": ["kube_node:aks-system-42717909-vmss000004"] }
+                                                ]
+                                            }
+                                        }]
+                                    }
+                                }
+                            }
+                        })));
+                    }
                     if arg_url.contains("/s/") {
                         // Datadog MCP `get_widget` resolves `/s/...` share links directly!
                         return Ok(json_ok(serde_json::json!({
@@ -2894,6 +3036,59 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                     })));
                 }
                 if name == "get_datadog_dashboard" {
+                    let did = rpc["params"]["arguments"]["dashboard_id"]
+                        .as_str()
+                        .unwrap_or("");
+                    if did == "vdq-ztf-xnj" {
+                        return Ok(json_ok(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc["id"],
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": serde_json::json!({
+                                        "title": "Local-Path PV Cleanup (pv-cleanup) — Health & Incident Mitigation",
+                                        "widgets": [
+                                            {
+                                                "id": 1001_u64,
+                                                "definition": {
+                                                    "type": "query_table",
+                                                    "title": "Fleet pv-cleanup Health Summary (Last 1h)",
+                                                    "requests": [{
+                                                        "formulas": [
+                                                            { "alias": "Since Success (min)" },
+                                                            { "alias": "Jobs" },
+                                                            { "alias": "Pods" },
+                                                            { "alias": "Max Pod Uptime (min)" }
+                                                        ],
+                                                        "queries": [{
+                                                            "query": "max:kubernetes_state.cronjob.duration_since_last_successful{kube_namespace:local-path-storage,kube_cronjob:pv-cleanup} by {kube_cluster_name}"
+                                                        }]
+                                                    }]
+                                                }
+                                            },
+                                            {
+                                                "id": 1002_u64,
+                                                "definition": {
+                                                    "type": "timeseries",
+                                                    "title": "System Node Pod-Slot Recovery (Top 10 aks-system-* Nodes)",
+                                                    "markers": [
+                                                        { "label": "Allocatable pod cap (250)", "value": "y = 250" },
+                                                        { "label": "80% saturation (200)", "value": "y = 200" }
+                                                    ],
+                                                    "requests": [{
+                                                        "queries": [{
+                                                            "query": "sum:kubernetes_state.pod.count{kube_node:aks-system-*,$cluster} by {kube_node}"
+                                                        }]
+                                                    }]
+                                                }
+                                            }
+                                        ]
+                                    }).to_string()
+                                }]
+                            }
+                        })));
+                    }
                     return Ok(json_ok(serde_json::json!({
                         "jsonrpc": "2.0",
                         "id": rpc["id"],
@@ -3130,6 +3325,105 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
             .as_str()
             .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,")),
         "expected live chart thumbnail from get_widget for /s/ share link: {short_card}"
+    );
+
+    // 4c. Datadog `/s/...` query_table widget (`683-tdx-psv`) resolves real dashboard title via
+    // `search_datadog_dashboards` + `get_datadog_dashboard`, drops verbose summary text, remembers
+    // `vdq-ztf-xnj`, and renders a color-coded SVG table with conditional formatting!
+    // Also seed a stale pre-v2 cache entry for `64h-fkh-miu` to verify automatic cache invalidation!
+    plugin.state.persisted.link_preview_cache.insert(
+        "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/64h-fkh-miu".into(),
+        openidea_plugin_dengliu_slack::model::LinkPreview {
+            url: "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/64h-fkh-miu"
+                .into(),
+            site_name: Some("Datadog".into()),
+            title: Some("Workspaces per Node".into()),
+            image_url: Some("datadog-chart://widget-legacy".into()),
+            fields: vec!["Latest 84".into()],
+            ..Default::default()
+        },
+    );
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/683-tdx-psv"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let table_card = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(
+        table_card["preview"]["title"],
+        "Fleet pv-cleanup Health Summary (Last 1h)"
+    );
+    assert!(table_card["preview"]["text"].is_null());
+    assert_eq!(table_card["preview"]["badge"], "Table");
+    assert!(
+        table_card["preview"]["imageUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("datadog-chart://v2-tbl-"))
+    );
+    assert!(
+        table_card["preview"]["imageDataUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,"))
+    );
+    assert!(
+        plugin
+            .state
+            .persisted
+            .recent_datadog_dashboards
+            .contains(&"vdq-ztf-xnj".to_owned())
+    );
+
+    // 4d. Sibling `/s/...` timeseries widget (`64h-fkh-miu`) invalidates its pre-v2 stale cache entry,
+    // immediately resolves `System Node Pod-Slot Recovery (Top 10 aks-system-* Nodes)` from remembered
+    // dashboard `vdq-ztf-xnj`, strips `"Rendered timeseries..."` prose, and renders clean SVG!
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/64h-fkh-miu"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let pod_card = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(
+        pod_card["preview"]["title"],
+        "System Node Pod-Slot Recovery (Top 10 aks-system-* Nodes)"
+    );
+    assert!(pod_card["preview"]["text"].is_null());
+    assert!(
+        pod_card["preview"]["imageUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("datadog-chart://v2-widget-"))
+    );
+    assert!(
+        pod_card["preview"]["imageDataUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,"))
     );
 
     // 5. Expired token (HTTP 401) cleanly surfaces the inline browser re-authorize card!

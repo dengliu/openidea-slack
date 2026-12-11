@@ -18,6 +18,26 @@ pub struct ChartMarker {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct ConditionalFormat {
+    pub comparator: String,
+    pub value: f64,
+    pub palette: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableColumn {
+    pub name: String,
+    pub is_numeric: bool,
+    pub formats: Vec<ConditionalFormat>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableData {
+    pub columns: Vec<TableColumn>,
+    pub rows: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct WidgetSpec {
     pub id: Option<String>,
     pub title: String,
@@ -277,7 +297,14 @@ fn find_first_chart_widget(widgets: &[Value]) -> Option<&Value> {
         let t = def["type"].as_str().unwrap_or("");
         if matches!(
             t,
-            "timeseries" | "query_value" | "toplist" | "change" | "distribution" | "bar" | "bars"
+            "timeseries"
+                | "query_value"
+                | "query_table"
+                | "toplist"
+                | "change"
+                | "distribution"
+                | "bar"
+                | "bars"
         ) {
             return Some(w);
         }
@@ -665,20 +692,25 @@ pub fn build_get_widget_args(
 #[derive(Clone, Debug, Default)]
 pub struct WidgetToolResult {
     pub title: Option<String>,
+    pub has_explicit_title: bool,
     pub description: Option<String>,
     pub widget_type: Option<String>,
     pub display_type: Option<String>,
     pub palette: Option<String>,
+    pub queries: Vec<String>,
+    pub formula_aliases: Vec<String>,
     pub markers: Vec<ChartMarker>,
     pub from_sec: i64,
     pub to_sec: i64,
     pub image_data_url: Option<String>,
     pub image_url: Option<String>,
     pub series: Vec<ChartSeries>,
+    pub table: Option<TableData>,
 }
 
 /// Extracts native MCP images, snapshot URLs, widget metadata (`widget_definition`, `markers`,
-/// `palette`, `from_ts`/`to_ts`), and exact raw timeseries/scalar series from Datadog MCP `get_widget`.
+/// `palette`, `from_ts`/`to_ts`), exact raw timeseries/scalar series, AND `query_table` rows +
+/// conditional formatting rules from Datadog MCP `get_widget`.
 pub fn parse_widget_tool_result(rpc: &Value) -> Option<WidgetToolResult> {
     let result = rpc.get("result")?;
     if result["isError"].as_bool() == Some(true) {
@@ -726,28 +758,51 @@ pub fn parse_widget_tool_result(rpc: &Value) -> Option<WidgetToolResult> {
         }
     }
 
+    let data_text = result
+        .get("structuredContent")
+        .and_then(|sc| sc["content_text"].as_str())
+        .unwrap_or(&combined_text);
+
     for root in &json_roots {
         extract_widget_meta_recursive(root, &mut out, 0);
-        if out.series.is_empty() {
+        if out.table.is_none() && out.widget_type.as_deref() == Some("query_table") {
+            out.table = parse_table_from_json(root);
+        }
+        if out.series.is_empty() && out.widget_type.as_deref() != Some("query_table") {
             out.series = parse_series_from_json(root);
         }
     }
 
+    // 2b. Parse `query_table` from `<DATA>` YAML block if not already parsed from structured JSON.
+    if out.table.is_none()
+        && (out.widget_type.as_deref() == Some("query_table")
+            || data_text.contains("\ncolumns:\n")
+            || data_text.contains("<DATA>\ncolumns:"))
+    {
+        let mut tbl = parse_table_from_yaml_data(data_text);
+        if let Some(ref mut t) = tbl {
+            for root in &json_roots {
+                apply_table_conditional_formats(root, t);
+            }
+        }
+        out.table = tbl;
+        if out.table.is_some() && out.widget_type.is_none() {
+            out.widget_type = Some("query_table".into());
+        }
+    }
+
     // 3. Fallback: de-quantize Datadog's `<DATA>` quantized sparkline blocks when structured data is absent.
-    if out.series.is_empty() {
-        let data_text = result
-            .get("structuredContent")
-            .and_then(|sc| sc["content_text"].as_str())
-            .unwrap_or(&combined_text);
+    if out.series.is_empty() && out.table.is_none() {
         out.series = parse_datadog_quantized_text(data_text, out.from_sec, out.to_sec);
     }
-    if out.series.is_empty() {
+    if out.series.is_empty() && out.table.is_none() {
         out.series = parse_metric_series(rpc);
     }
 
     if out.image_data_url.is_some()
         || out.image_url.is_some()
         || !out.series.is_empty()
+        || out.table.is_some()
         || out.title.is_some()
     {
         Some(out)
@@ -784,6 +839,7 @@ fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: u
                 .filter(|s| !s.is_empty())
         {
             out.title = Some(t.to_owned());
+            out.has_explicit_title = true;
         }
         if out.widget_type.is_none()
             && let Some(wt) = def
@@ -805,15 +861,32 @@ fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: u
                 {
                     out.palette = Some(p.to_ascii_lowercase());
                 }
-                // Synthesize a readable title from the metric query when share links leave `title: ""`.
-                if out.title.is_none()
-                    && let Some(q) = req["queries"]
-                        .as_array()
-                        .and_then(|qs| qs.first())
-                        .and_then(|q0| q0["query"].as_str())
-                        .or_else(|| req["q"].as_str())
+                if let Some(qs) = req["queries"].as_array() {
+                    for q0 in qs {
+                        if let Some(q) = q0["query"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            && !out.queries.iter().any(|x| x == q)
+                        {
+                            out.queries.push(q.to_owned());
+                        }
+                    }
+                }
+                if let Some(q) = req["q"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                    && !out.queries.iter().any(|x| x == q)
                 {
-                    out.title = prettify_datadog_query_title(q);
+                    out.queries.push(q.to_owned());
+                }
+                if let Some(fs) = req["formulas"].as_array() {
+                    for f in fs {
+                        if let Some(alias) =
+                            f["alias"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                            && !out.formula_aliases.iter().any(|x| x == alias)
+                        {
+                            out.formula_aliases.push(alias.to_owned());
+                        }
+                    }
                 }
             }
         }
@@ -848,16 +921,6 @@ fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: u
         }
     }
 
-    if out.description.is_none()
-        && let Some(rs_txt) = obj
-            .get("render_summary")
-            .and_then(|rs| rs["text"].as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        out.description = Some(rs_txt.to_owned());
-    }
-
     if out.title.is_none()
         && let Some(t) = obj
             .get("title")
@@ -867,16 +930,7 @@ fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: u
             .filter(|s| !s.is_empty())
     {
         out.title = Some(t.to_owned());
-    }
-    if out.description.is_none()
-        && let Some(d) = obj
-            .get("description")
-            .or_else(|| obj.get("summary"))
-            .and_then(|x| x.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        out.description = Some(d.to_owned());
+        out.has_explicit_title = true;
     }
     if out.widget_type.is_none()
         && let Some(wt) = obj
@@ -887,7 +941,13 @@ fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: u
             .filter(|s| {
                 matches!(
                     *s,
-                    "timeseries" | "query_value" | "toplist" | "change" | "distribution" | "bars"
+                    "timeseries"
+                        | "query_value"
+                        | "query_table"
+                        | "toplist"
+                        | "change"
+                        | "distribution"
+                        | "bars"
                 )
             })
     {
@@ -927,10 +987,452 @@ fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: u
     }
 }
 
+/// Parses a `query_table` scalar response from Datadog's `structuredContent.widget_response.data[0].attributes.columns`
+/// and applies `widget_definition.requests[0].formulas[].conditional_formats[]`.
+pub fn parse_table_from_json(root: &Value) -> Option<TableData> {
+    let attrs = root
+        .get("widget_response")
+        .and_then(|wr| wr.get("data"))
+        .and_then(|d| {
+            d.as_array()
+                .and_then(|a| a.first())
+                .and_then(|x| x.get("attributes"))
+                .or_else(|| d.get("attributes"))
+        })
+        .or_else(|| root.get("data").and_then(|d| d.get("attributes")))?;
+    let cols_json = attrs["columns"].as_array()?;
+    if cols_json.is_empty() {
+        return None;
+    }
+
+    let formulas = root
+        .get("widget_definition")
+        .and_then(|d| d["requests"].as_array())
+        .and_then(|r| r.first())
+        .and_then(|r0| r0["formulas"].as_array());
+
+    let mut columns = Vec::new();
+    let mut col_vals: Vec<Vec<String>> = Vec::new();
+    let mut num_col_idx = 0usize;
+
+    for col in cols_json {
+        let kind = col["kind"].as_str().unwrap_or("");
+        let ctype = col["type"].as_str().unwrap_or("");
+        let first_val_is_num = col["values"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|v| !v.is_null()))
+            .is_some_and(|v| v.as_f64().is_some());
+        let is_numeric = kind == "scalar" || ctype == "number" || first_val_is_num;
+        let formula_obj = if is_numeric {
+            let f = formulas.and_then(|arr| arr.get(num_col_idx));
+            num_col_idx += 1;
+            f
+        } else {
+            None
+        };
+        let name = formula_obj
+            .and_then(|f| f["alias"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                col["meta"]["name"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                col["meta"]["header"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| col["id"].as_str().filter(|s| !s.trim().is_empty()))
+            .or_else(|| col["name"].as_str().filter(|s| !s.trim().is_empty()))
+            .unwrap_or("Column")
+            .to_owned();
+        let formats = formula_obj
+            .map(extract_conditional_formats)
+            .unwrap_or_default();
+
+        let vals: Vec<String> = col["values"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .map(|item| {
+                        if let Some(n) = item.as_f64() {
+                            format_table_number(n)
+                        } else if let Some(s) = item.as_str() {
+                            s.to_owned()
+                        } else if let Some(a) = item.as_array() {
+                            a.iter()
+                                .filter_map(|x| x.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        } else {
+                            "—".into()
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        columns.push(TableColumn {
+            name,
+            is_numeric,
+            formats,
+        });
+        col_vals.push(vals);
+    }
+
+    let row_count = col_vals.iter().map(Vec::len).max().unwrap_or(0);
+    if row_count == 0 {
+        return None;
+    }
+    let mut rows = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let row: Vec<String> = col_vals
+            .iter()
+            .map(|cv| cv.get(r).cloned().unwrap_or_else(|| "—".into()))
+            .collect();
+        rows.push(row);
+    }
+    Some(TableData { columns, rows })
+}
+
+/// Parses Datadog's `<DATA>` YAML `columns:` + `rows:` table block emitted by `get_widget` for `query_table`.
+pub fn parse_table_from_yaml_data(text: &str) -> Option<TableData> {
+    let data_block = if let Some((_, after)) = text.split_once("<DATA>") {
+        after.split("</DATA>").next().unwrap_or(after)
+    } else {
+        text
+    };
+    let mut col_names: Vec<String> = Vec::new();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut section = "";
+    let mut cur_row: Vec<String> = Vec::new();
+
+    for line in data_block.lines() {
+        let trimmed = line.trim();
+        if trimmed == "columns:" {
+            section = "columns";
+            continue;
+        }
+        if trimmed == "rows:" {
+            section = "rows";
+            continue;
+        }
+        match section {
+            "columns" => {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    col_names.push(item.trim().trim_matches(['"', '\'']).to_owned());
+                }
+            }
+            "rows" => {
+                if let Some(first_cell) = trimmed.strip_prefix("- - ") {
+                    if !cur_row.is_empty() {
+                        rows.push(std::mem::take(&mut cur_row));
+                    }
+                    cur_row.push(first_cell.trim().trim_matches(['"', '\'']).to_owned());
+                } else if let Some(cell) = trimmed.strip_prefix("- ") {
+                    cur_row.push(cell.trim().trim_matches(['"', '\'']).to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    if !cur_row.is_empty() {
+        rows.push(cur_row);
+    }
+    if col_names.is_empty() || rows.is_empty() {
+        return None;
+    }
+    let columns: Vec<TableColumn> = col_names
+        .into_iter()
+        .enumerate()
+        .map(|(ci, name)| {
+            let is_numeric = rows
+                .iter()
+                .take(5)
+                .filter_map(|r| r.get(ci))
+                .any(|v| v.parse::<f64>().is_ok());
+            TableColumn {
+                name,
+                is_numeric,
+                formats: Vec::new(),
+            }
+        })
+        .collect();
+    Some(TableData { columns, rows })
+}
+
+fn extract_conditional_formats(formula: &Value) -> Vec<ConditionalFormat> {
+    let Some(arr) = formula["conditional_formats"].as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|cf| {
+            let comparator = cf["comparator"].as_str()?.to_owned();
+            let value = cf["value"].as_f64()?;
+            let palette = cf["palette"].as_str()?.to_owned();
+            Some(ConditionalFormat {
+                comparator,
+                value,
+                palette,
+            })
+        })
+        .collect()
+}
+
+fn apply_table_conditional_formats(root: &Value, table: &mut TableData) {
+    let Some(formulas) = root
+        .get("widget_definition")
+        .and_then(|d| d["requests"].as_array())
+        .and_then(|r| r.first())
+        .and_then(|r0| r0["formulas"].as_array())
+    else {
+        return;
+    };
+    let mut num_idx = 0usize;
+    for col in &mut table.columns {
+        if !col.is_numeric {
+            continue;
+        }
+        let matched = formulas
+            .iter()
+            .find(|f| {
+                f["alias"]
+                    .as_str()
+                    .is_some_and(|a| a.eq_ignore_ascii_case(&col.name))
+            })
+            .or_else(|| formulas.get(num_idx));
+        if let Some(f) = matched {
+            col.formats = extract_conditional_formats(f);
+        }
+        num_idx += 1;
+    }
+}
+
+fn format_table_number(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-6 {
+        format!("{:.0}", v)
+    } else if v.abs() >= 100.0 {
+        format!("{v:.0}")
+    } else if v.abs() >= 10.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+fn evaluate_conditional_format(
+    val: f64,
+    formats: &[ConditionalFormat],
+) -> Option<(&'static str, &'static str)> {
+    for cf in formats {
+        let hit = match cf.comparator.as_str() {
+            ">" => val > cf.value,
+            ">=" => val >= cf.value,
+            "<" => val < cf.value,
+            "<=" => val <= cf.value,
+            "==" | "=" => (val - cf.value).abs() < 1e-9,
+            _ => false,
+        };
+        if hit {
+            return Some(match cf.palette.as_str() {
+                "white_on_green" => ("#34b357", "#ffffff"),
+                "white_on_yellow" => ("#e8a317", "#ffffff"),
+                "white_on_red" => ("#e03e3e", "#ffffff"),
+                "white_on_gray" => ("#64748b", "#ffffff"),
+                "green_on_white" => ("#ecfdf5", "#15803d"),
+                "yellow_on_white" => ("#fefce8", "#b45309"),
+                "red_on_white" => ("#fef2f2", "#b91c1c"),
+                _ => ("#f1f5f9", "#0f172a"),
+            });
+        }
+    }
+    None
+}
+
+/// Renders a crisp Datadog-style `query_table` SVG thumbnail with conditional-format cell fills
+/// (matching Datadog's green/yellow/red health tables) and returns a `data:image/svg+xml;base64,...` URL.
+pub fn render_table_svg_data_url(
+    title: &str,
+    table: &TableData,
+    from_sec: i64,
+    to_sec: i64,
+) -> String {
+    let svg = render_table_svg(title, table, from_sec, to_sec);
+    format!(
+        "data:image/svg+xml;base64,{}",
+        base64_standard_encode(svg.as_bytes())
+    )
+}
+
+pub fn render_table_svg(title: &str, table: &TableData, from_sec: i64, to_sec: i64) -> String {
+    let width = 560.0_f64;
+    let visible_rows = table.rows.len().min(8);
+    let has_more = table.rows.len() > visible_rows;
+    let header_h = 34.0_f64;
+    let col_hdr_h = 24.0_f64;
+    let row_h = 22.0_f64;
+    let footer_h = if has_more { 20.0 } else { 8.0 };
+    let height = header_h + col_hdr_h + (visible_rows as f64) * row_h + footer_h;
+
+    let mut svg = String::with_capacity(4096);
+    svg.push_str(&format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height:.0}" width="{width}" height="{height:.0}" role="img" aria-label="{}">"#,
+        xml_escape(title)
+    ));
+    svg.push_str(
+        r#"<defs><style>text{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;}</style></defs>"#,
+    );
+    svg.push_str(&format!(
+        r##"<rect x="0.5" y="0.5" width="{}" height="{:.1}" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>"##,
+        width - 1.0,
+        height - 1.0
+    ));
+
+    // Title bar
+    let range_pill = format_range_badge(from_sec, to_sec);
+    let title_short = truncate_chars(title, 54);
+    svg.push_str(r##"<circle cx="18" cy="18" r="4" fill="#632ca6"/>"##);
+    svg.push_str(&format!(
+        r##"<text x="28" y="22" font-size="11.5" font-weight="600" fill="#0f172a">{}</text>"##,
+        xml_escape(&title_short)
+    ));
+    if !range_pill.is_empty() {
+        let pill_w = (range_pill.len() as f64 * 6.5 + 14.0).max(36.0);
+        let pill_x = width - pill_w - 10.0;
+        svg.push_str(&format!(
+            r##"<rect x="{pill_x:.1}" y="8" width="{pill_w:.1}" height="18" rx="9" fill="#f3e8ff" stroke="#d8b4fe" stroke-width="0.8"/>"##
+        ));
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="20.5" font-size="10" font-weight="600" fill="#632ca6" text-anchor="middle">{}</text>"##,
+            pill_x + pill_w / 2.0,
+            xml_escape(&range_pill)
+        ));
+    }
+
+    let pad_x = 10.0_f64;
+    let inner_w = width - pad_x * 2.0;
+    let col_count = table.columns.len().clamp(1, 6);
+    let col_widths: Vec<f64> = if col_count == 1 {
+        vec![inner_w]
+    } else {
+        // Weight numeric columns proportionally to header length so wide headers like
+        // `MAX POD UPTIME (MIN)` never crowd adjacent narrow columns like `JOBS` / `PODS`.
+        let first_w = (inner_w * 0.28).clamp(144.0, 176.0);
+        let remaining_w = inner_w - first_w;
+        let weights: Vec<f64> = (1..col_count)
+            .map(|ci| (table.columns[ci].name.chars().count().clamp(7, 22) as f64) + 3.0)
+            .collect();
+        let sum_w: f64 = weights.iter().sum::<f64>().max(1.0);
+        let mut widths = Vec::with_capacity(col_count);
+        widths.push(first_w);
+        for w in weights {
+            widths.push(remaining_w * (w / sum_w));
+        }
+        widths
+    };
+    let mut col_starts = Vec::with_capacity(col_count);
+    let mut cur_x = pad_x;
+    for &w in &col_widths {
+        col_starts.push(cur_x);
+        cur_x += w;
+    }
+    let col_x = |ci: usize| -> (f64, f64) { (col_starts[ci], col_widths[ci]) };
+
+    // Column header band
+    svg.push_str(&format!(
+        r##"<rect x="{pad_x:.1}" y="{header_h:.1}" width="{inner_w:.1}" height="{col_hdr_h:.1}" fill="#f8fafc"/>"##
+    ));
+    svg.push_str(&format!(
+        r##"<line x1="{pad_x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#e2e8f0" stroke-width="1"/>"##,
+        header_h + col_hdr_h,
+        pad_x + inner_w,
+        header_h + col_hdr_h
+    ));
+    for ci in 0..col_count {
+        let col = &table.columns[ci];
+        let (x, w) = col_x(ci);
+        let hdr = truncate_chars(&col.name.to_uppercase(), if ci == 0 { 22 } else { 20 });
+        let (tx, anchor) = if col.is_numeric && ci > 0 {
+            (x + w - 8.0, "end")
+        } else {
+            (x + 8.0, "start")
+        };
+        svg.push_str(&format!(
+            r##"<text x="{tx:.1}" y="{:.1}" font-size="8.2" font-weight="700" fill="#475569" text-anchor="{anchor}">{}</text>"##,
+            header_h + 15.5,
+            xml_escape(&hdr)
+        ));
+    }
+
+    // Data rows with Datadog conditional-format colored cells
+    for (ri, row) in table.rows.iter().take(visible_rows).enumerate() {
+        let ry = header_h + col_hdr_h + (ri as f64) * row_h;
+        for ci in 0..col_count {
+            let col = &table.columns[ci];
+            let (x, w) = col_x(ci);
+            let raw = row.get(ci).map(String::as_str).unwrap_or("—");
+            let parsed_num = raw.parse::<f64>().ok();
+            let display = match parsed_num {
+                Some(n) if col.is_numeric => format_table_number(n),
+                _ => truncate_chars(raw, if ci == 0 { 25 } else { 16 }),
+            };
+            let cond = parsed_num.and_then(|n| evaluate_conditional_format(n, &col.formats));
+            let (bg, fg, weight) = match cond {
+                Some((b, f)) => (Some(b), f, "600"),
+                None => (
+                    if ri % 2 == 1 { Some("#f8fafc") } else { None },
+                    "#1e293b",
+                    "500",
+                ),
+            };
+            if let Some(bg_hex) = bg {
+                let inset = if cond.is_some() { 0.8 } else { 0.0 };
+                let rx_attr = if cond.is_some() { r#" rx="1.5""# } else { "" };
+                svg.push_str(&format!(
+                    r#"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}"{rx_attr} fill="{bg_hex}"/>"#,
+                    x + inset,
+                    ry + 0.8,
+                    (w - inset * 2.0).max(1.0),
+                    row_h - 1.6
+                ));
+            }
+            let (tx, anchor) = if col.is_numeric && ci > 0 {
+                (x + w - 8.0, "end")
+            } else {
+                (x + 8.0, "start")
+            };
+            svg.push_str(&format!(
+                r#"<text x="{tx:.1}" y="{:.1}" font-size="10" font-weight="{weight}" fill="{fg}" text-anchor="{anchor}">{}</text>"#,
+                ry + 14.5,
+                xml_escape(&display)
+            ));
+        }
+        svg.push_str(&format!(
+            r##"<line x1="{pad_x:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="#e2e8f0" stroke-width="0.7"/>"##,
+            ry + row_h,
+            pad_x + inner_w,
+            ry + row_h
+        ));
+    }
+
+    if has_more {
+        let more = format!("+{} more rows", table.rows.len() - visible_rows);
+        svg.push_str(&format!(
+            r##"<text x="{:.1}" y="{:.1}" font-size="9.5" fill="#64748b" text-anchor="end">{more}</text>"##,
+            pad_x + inner_w - 6.0,
+            height - 6.0
+        ));
+    }
+
+    svg.push_str("</svg>");
+    svg
+}
+
 /// Converts a raw Datadog metric query like
 /// `sum:kubernetes_state.pod.count{kube_node:aks-system-*,kube_cluster_name:falcon-phx-ca} by {kube_node}`
-/// into a clean fallback card title like `kubernetes_state.pod.count (falcon-phx-ca)`.
-fn prettify_datadog_query_title(query: &str) -> Option<String> {
+/// into a clean fallback card title like `kubernetes_state.pod.count (aks-system-*, falcon-phx-ca)`.
+pub fn prettify_datadog_query_title(query: &str) -> Option<String> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return None;
@@ -2306,8 +2808,12 @@ mod tests {
             }
         });
         let res = parse_widget_tool_result(&rpc).expect("should parse structuredContent");
+        assert!(!res.has_explicit_title);
+        assert!(res.title.is_none());
+        assert!(res.description.is_none());
+        assert_eq!(res.queries.len(), 1);
         assert_eq!(
-            res.title.as_deref(),
+            prettify_datadog_query_title(&res.queries[0]).as_deref(),
             Some("kubernetes_state.pod.count (aks-system-*, falcon-phx-ca)")
         );
         assert_eq!(res.display_type.as_deref(), Some("line"));
@@ -2321,7 +2827,7 @@ mod tests {
 
         let spec = WidgetSpec {
             id: None,
-            title: res.title.unwrap(),
+            title: "System Node Pod-Slot Recovery (Top 10 aks-system-* Nodes)".into(),
             widget_type: "timeseries".into(),
             display_type: res.display_type.unwrap(),
             palette: res.palette,
@@ -2341,5 +2847,162 @@ mod tests {
         assert!(svg.contains("80% saturation (200)"));
         assert!(svg.contains("400")); // clean rounded Y-axis top tick!
         assert!(svg.contains("vmss000056")); // middle-truncated legend preserves distinguishing node suffix!
+    }
+
+    #[test]
+    fn parses_datadog_query_table_with_conditional_formats_and_renders_svg() {
+        let yaml_text = "Rendered query_table widget.\n\n<DATA>\ncolumns:\n    - kube_cluster_name\n    - Since Success (min)\n    - Jobs\n    - Pods\n    - Max Pod Uptime (min)\nrows:\n    - - stage-eastus-nebius-1\n      - 5.567\n      - 3\n      - 1\n      - 15.17\n    - - falcon-phx-ca\n      - 5.267\n      - 36\n      - 34\n      - 4146\n</DATA>";
+        let rpc = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "result": {
+                "content": [{ "type": "text", "text": yaml_text }],
+                "structuredContent": {
+                    "content_text": yaml_text,
+                    "from_ts": 1796967347,
+                    "to_ts": 1796970947,
+                    "widget_definition": {
+                        "title": "",
+                        "type": "query_table",
+                        "requests": [{
+                            "formulas": [
+                                {
+                                    "alias": "Since Success (min)",
+                                    "conditional_formats": [
+                                        { "comparator": ">", "palette": "white_on_red", "value": 90 },
+                                        { "comparator": "<=", "palette": "white_on_green", "value": 45 }
+                                    ]
+                                },
+                                {
+                                    "alias": "Jobs",
+                                    "conditional_formats": [
+                                        { "comparator": ">", "palette": "white_on_red", "value": 10 },
+                                        { "comparator": "<=", "palette": "white_on_green", "value": 5 }
+                                    ]
+                                },
+                                {
+                                    "alias": "Pods",
+                                    "conditional_formats": [
+                                        { "comparator": ">", "palette": "white_on_red", "value": 10 },
+                                        { "comparator": "<=", "palette": "white_on_green", "value": 5 }
+                                    ]
+                                },
+                                {
+                                    "alias": "Max Pod Uptime (min)",
+                                    "conditional_formats": [
+                                        { "comparator": ">", "palette": "white_on_red", "value": 30 },
+                                        { "comparator": "<=", "palette": "white_on_green", "value": 30 }
+                                    ]
+                                }
+                            ],
+                            "queries": [
+                                { "query": "max:kubernetes_state.cronjob.duration_since_last_successful{kube_namespace:local-path-storage,kube_cronjob:pv-cleanup} by {kube_cluster_name}" }
+                            ]
+                        }]
+                    }
+                }
+            }
+        });
+
+        let res = parse_widget_tool_result(&rpc).expect("should parse query_table");
+        assert_eq!(res.widget_type.as_deref(), Some("query_table"));
+        assert!(res.description.is_none());
+        let tbl = res.table.expect("table data");
+        assert_eq!(tbl.columns.len(), 5);
+        assert_eq!(tbl.rows.len(), 2);
+        assert_eq!(tbl.rows[0][0], "stage-eastus-nebius-1");
+        assert_eq!(tbl.rows[1][0], "falcon-phx-ca");
+
+        let svg = render_table_svg(
+            "Fleet pv-cleanup Health Summary (Last 1h)",
+            &tbl,
+            res.from_sec,
+            res.to_sec,
+        );
+        assert!(svg.contains("Fleet pv-cleanup Health Summary (Last 1h)"));
+        assert!(svg.contains("KUBE_CLUSTER_NAME"));
+        assert!(svg.contains("stage-eastus-nebius-1"));
+        assert!(svg.contains("#34b357")); // green healthy cells
+        assert!(svg.contains("#e03e3e")); // red unhealthy cells on falcon-phx-ca (36 jobs, 34 pods, 4146m uptime)
+        assert!(svg.contains("1h"));
+
+        // Also verify Datadog's real JSON:API `widget_response.data[0].attributes.columns` (`kind: "scalar"`, `meta.name`)!
+        let json_rpc = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "result": {
+                "structuredContent": {
+                    "from_ts": 1796967347,
+                    "to_ts": 1796970947,
+                    "widget_definition": {
+                        "title": "",
+                        "type": "query_table",
+                        "requests": [{
+                            "formulas": [
+                                {
+                                    "alias": "Since Success (min)",
+                                    "conditional_formats": [
+                                        { "comparator": ">", "palette": "white_on_red", "value": 90 },
+                                        { "comparator": "<=", "palette": "white_on_green", "value": 45 }
+                                    ]
+                                },
+                                {
+                                    "alias": "Jobs",
+                                    "conditional_formats": [
+                                        { "comparator": ">", "palette": "white_on_red", "value": 10 },
+                                        { "comparator": "<=", "palette": "white_on_green", "value": 5 }
+                                    ]
+                                }
+                            ]
+                        }]
+                    },
+                    "widget_response": {
+                        "data": [{
+                            "attributes": {
+                                "columns": [
+                                    {
+                                        "id": "kube_cluster_name",
+                                        "kind": "string_list",
+                                        "meta": { "name": "kube_cluster_name" },
+                                        "values": [["stage-eastus-nebius-1"], ["falcon-phx-ca"]]
+                                    },
+                                    {
+                                        "id": "since_success / 60",
+                                        "kind": "scalar",
+                                        "meta": { "name": "since_success / 60" },
+                                        "values": [5.566666, 5.266666]
+                                    },
+                                    {
+                                        "id": "default_zero(jobs)",
+                                        "kind": "scalar",
+                                        "meta": { "name": "default_zero(jobs)" },
+                                        "values": [3.0, 36.0]
+                                    }
+                                ]
+                            }
+                        }]
+                    }
+                }
+            }
+        });
+        let res2 = parse_widget_tool_result(&json_rpc).expect("should parse JSON:API table");
+        let tbl2 = res2.table.expect("table data");
+        assert_eq!(tbl2.columns[0].name, "kube_cluster_name");
+        assert_eq!(tbl2.columns[1].name, "Since Success (min)");
+        assert_eq!(tbl2.columns[2].name, "Jobs");
+        assert!(tbl2.columns[1].is_numeric);
+        assert_eq!(tbl2.columns[2].formats.len(), 2);
+        let svg2 = render_table_svg(
+            "Fleet pv-cleanup Health Summary (Last 1h)",
+            &tbl2,
+            1796967347,
+            1796970947,
+        );
+        assert!(svg2.contains("KUBE_CLUSTER_NAME"));
+        assert!(svg2.contains("SINCE SUCCESS (MIN)"));
+        assert!(svg2.contains("JOBS"));
+        assert!(svg2.contains("#34b357"));
+        assert!(svg2.contains("#e03e3e"));
+        assert!(svg2.contains(r#"rx="1.5""#));
     }
 }

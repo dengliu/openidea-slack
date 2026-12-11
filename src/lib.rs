@@ -656,11 +656,9 @@ impl SlackPlugin {
             for url in urls.into_iter().take(2) {
                 if provider_auth::parse_github_url(&url).is_some() {
                     enriched += 1;
-                    if let ProviderFetchResult::Preview(p) = provider_auth::fetch_provider_preview(
-                        &url,
-                        &self.state.settings.datadog_site,
-                        self.state.persisted.datadog_oauth.as_ref(),
-                    ) && !p.needs_permission
+                    if let ProviderFetchResult::Preview(p) =
+                        self.fetch_provider_preview_for_url(&url)
+                        && !p.needs_permission
                     {
                         if p.auth_provider.is_none() {
                             self.state.cache_link_preview((*p).clone());
@@ -673,17 +671,16 @@ impl SlackPlugin {
                     continue;
                 }
                 if provider_auth::parse_datadog_url(&url).is_some() {
+                    if let Some(did) = provider_auth::extract_dashboard_id_from_url(&url) {
+                        self.state.remember_datadog_dashboard(&did);
+                    }
                     // Reuse cached previews or emit 0ms inline Connect card in history sync;
                     // avoid running multi-call Datadog MCP chart fetches in background 5s history sync!
                     if let Some(cached) = self.state.find_cached_link_preview(&url) {
                         previews.push(cached);
                     } else if !provider_auth::has_datadog_credentials()
                         && let ProviderFetchResult::Preview(p) =
-                            provider_auth::fetch_provider_preview(
-                                &url,
-                                &self.state.settings.datadog_site,
-                                self.state.persisted.datadog_oauth.as_ref(),
-                            )
+                            self.fetch_provider_preview_for_url(&url)
                         && !p.needs_permission
                     {
                         previews.push(*p);
@@ -1119,11 +1116,7 @@ impl SlackPlugin {
                     enriched.push(cached);
                     continue;
                 }
-                match provider_auth::fetch_provider_preview(
-                    url,
-                    &self.state.settings.datadog_site,
-                    self.state.persisted.datadog_oauth.as_ref(),
-                ) {
+                match self.fetch_provider_preview_for_url(url) {
                     ProviderFetchResult::Preview(p) => {
                         if !p.needs_permission {
                             if p.auth_provider.is_none() {
@@ -2047,11 +2040,7 @@ impl SlackPlugin {
             }
             TabCommand::LoadMessagePreview { ts, url } => {
                 let _task = host::begin_task("Loading link thumbnail…", false);
-                let maybe_preview = match provider_auth::fetch_provider_preview(
-                    &url,
-                    &self.state.settings.datadog_site,
-                    self.state.persisted.datadog_oauth.as_ref(),
-                ) {
+                let maybe_preview = match self.fetch_provider_preview_for_url(&url) {
                     ProviderFetchResult::Preview(p) => Some(*p),
                     ProviderFetchResult::NotMatched => {
                         let (p, allowed) = link_preview::fetch_link_preview_metadata(&url);
@@ -2175,6 +2164,29 @@ impl SlackPlugin {
         }
     }
 
+    fn fetch_provider_preview_for_url(&mut self, url: &str) -> ProviderFetchResult {
+        let known_dashboards = self.state.known_datadog_dashboard_ids();
+        let mut discovered_dash: Option<String> = None;
+        let res = provider_auth::fetch_provider_preview_with_dashboards(
+            url,
+            &self.state.settings.datadog_site,
+            self.state.persisted.datadog_oauth.as_ref(),
+            &known_dashboards,
+            &mut discovered_dash,
+        );
+        if let Some(dash_id) = discovered_dash {
+            self.state.remember_datadog_dashboard(&dash_id);
+        }
+        if let ProviderFetchResult::Preview(ref p) = res
+            && let (Some(img_key), Some(img_data)) = (&p.image_url, &p.image_data_url)
+            && img_key.starts_with("datadog-chart://")
+        {
+            self.state
+                .insert_thumb_data_url(img_key.clone(), img_data.clone());
+        }
+        res
+    }
+
     fn resolve_and_emit_link_preview(&mut self, key: &ConversationKey, url: &str) {
         let key_str = key.as_key_string();
         // 1. Fast path: reuse an already-unfurled preview from cache or message history (0ms, zero prompts!).
@@ -2194,11 +2206,7 @@ impl SlackPlugin {
 
         // 2. Specialized private-link providers (GitHub REST API / Datadog API) or generic OpenGraph.
         let _task = host::begin_task("Fetching link preview…", false);
-        let mut preview = match provider_auth::fetch_provider_preview(
-            url,
-            &self.state.settings.datadog_site,
-            self.state.persisted.datadog_oauth.as_ref(),
-        ) {
+        let mut preview = match self.fetch_provider_preview_for_url(url) {
             ProviderFetchResult::Preview(mut p) => {
                 p.url = url.to_owned();
                 *p
@@ -2710,11 +2718,7 @@ impl SlackPlugin {
 
     fn refresh_message_provider_preview(&mut self, key: &ConversationKey, ts: &str, url: &str) {
         let key_str = key.as_key_string();
-        if let ProviderFetchResult::Preview(p) = provider_auth::fetch_provider_preview(
-            url,
-            &self.state.settings.datadog_site,
-            self.state.persisted.datadog_oauth.as_ref(),
-        ) {
+        if let ProviderFetchResult::Preview(p) = self.fetch_provider_preview_for_url(url) {
             let mut preview = *p;
             preview.url = url.to_owned();
             if let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)

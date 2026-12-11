@@ -378,12 +378,33 @@ pub fn extract_dd_site_from_csp(header: &str) -> Option<String> {
     None
 }
 
+/// Extracts the Datadog dashboard ID (`abc-def-ghi`) from any Datadog dashboard URL.
+pub fn extract_dashboard_id_from_url(url: &str) -> Option<String> {
+    match parse_datadog_url(url)? {
+        DatadogTarget::Dashboard { id, .. } => Some(id),
+        _ => None,
+    }
+}
+
 /// Attempts to fetch a specialized rich preview for GitHub or Datadog links.
 /// Returns `ProviderFetchResult::NotMatched` for all other URLs.
 pub fn fetch_provider_preview(
     url: &str,
     datadog_site: &str,
     datadog_oauth: Option<&DatadogOAuthMeta>,
+) -> ProviderFetchResult {
+    let mut discovered = None;
+    fetch_provider_preview_with_dashboards(url, datadog_site, datadog_oauth, &[], &mut discovered)
+}
+
+/// Same as `fetch_provider_preview`, plus accepts recently-seen Datadog dashboard IDs to speed up
+/// strict widget-title resolution on `/s/...` share links and reports any newly matched dashboard ID.
+pub fn fetch_provider_preview_with_dashboards(
+    url: &str,
+    datadog_site: &str,
+    datadog_oauth: Option<&DatadogOAuthMeta>,
+    known_datadog_dashboards: &[String],
+    discovered_dashboard: &mut Option<String>,
 ) -> ProviderFetchResult {
     if let Some(target) = parse_github_url(url) {
         return ProviderFetchResult::Preview(Box::new(fetch_github_preview(url, &target)));
@@ -394,6 +415,8 @@ pub fn fetch_provider_preview(
             &target,
             datadog_site,
             datadog_oauth,
+            known_datadog_dashboards,
+            discovered_dashboard,
         )));
     }
     ProviderFetchResult::NotMatched
@@ -857,6 +880,8 @@ fn fetch_datadog_preview(
     target: &DatadogTarget,
     configured_site: &str,
     oauth_meta: Option<&DatadogOAuthMeta>,
+    known_dashboards: &[String],
+    discovered_dashboard: &mut Option<String>,
 ) -> LinkPreview {
     let has_oauth = host::secret_is_set(SECRET_DATADOG_OAUTH_TOKEN);
     let has_keys =
@@ -965,6 +990,7 @@ fn fetch_datadog_preview(
             }
         }
         DatadogTarget::Dashboard { host, id } => {
+            *discovered_dashboard = Some(id.clone());
             let meta = effective_datadog_meta(host, configured_site, oauth_meta);
             let api_url = format!("https://api.{}/api/v1/dashboard/{id}", meta.site);
             if has_keys
@@ -1116,9 +1142,15 @@ fn fetch_datadog_preview(
             if has_oauth {
                 match McpSession::connect(&meta) {
                     Ok(mut sess) => {
-                        if let Some(card) =
-                            fetch_card_via_get_widget(&mut sess, url, host, None, None)
-                        {
+                        if let Some(card) = fetch_card_via_get_widget(
+                            &mut sess,
+                            url,
+                            host,
+                            None,
+                            None,
+                            known_dashboards,
+                            discovered_dashboard,
+                        ) {
                             return card;
                         }
                     }
@@ -1156,8 +1188,14 @@ fn fetch_datadog_preview(
                     && let Some(resolved) = parse_datadog_url(loc)
                     && !matches!(resolved, DatadogTarget::ShortLink { .. })
                 {
-                    let mut card =
-                        fetch_datadog_preview(loc, &resolved, configured_site, oauth_meta);
+                    let mut card = fetch_datadog_preview(
+                        loc,
+                        &resolved,
+                        configured_site,
+                        oauth_meta,
+                        known_dashboards,
+                        discovered_dashboard,
+                    );
                     card.url = url.to_owned();
                     return card;
                 }
@@ -1436,6 +1474,8 @@ fn fetch_card_via_get_widget(
     host_name: &str,
     dashboard_id: Option<&str>,
     widget_id: Option<&str>,
+    known_dashboards: &[String],
+    discovered_dashboard: &mut Option<String>,
 ) -> Option<LinkPreview> {
     let schema = sess.tool_schema("get_widget")?;
     let (from_sec, to_sec) = crate::datadog_chart::extract_time_range_sec(url);
@@ -1450,18 +1490,37 @@ fn fetch_card_via_get_widget(
     let rpc = sess.call_tool("get_widget", args).ok()?;
     let res = crate::datadog_chart::parse_widget_tool_result(&rpc)?;
 
-    let title = res
-        .title
-        .clone()
-        .unwrap_or_else(|| format!("Datadog Widget ({host_name})"));
     let widget_type = res
         .widget_type
         .clone()
         .unwrap_or_else(|| "timeseries".into());
+
+    // Datadog `/s/...` share links strip the dashboard widget title (`widget_definition.title == ""`).
+    // Look up the exact real dashboard widget title via known dashboards, `search_datadog_dashboards` +
+    // `get_datadog_dashboard`, and `search_datadog_widgets` (`source_type: custom`) with strict matching.
+    let resolved_title = if res.has_explicit_title {
+        res.title.clone()
+    } else {
+        resolve_widget_title_strict(sess, &res, &widget_type, known_dashboards)
+            .map(|(t, matched_dash)| {
+                if let Some(did) = matched_dash {
+                    *discovered_dashboard = Some(did);
+                }
+                t
+            })
+            .or_else(|| res.title.clone())
+            .or_else(|| {
+                res.queries
+                    .first()
+                    .and_then(|q| crate::datadog_chart::prettify_datadog_query_title(q))
+            })
+    };
+    let title = resolved_title.unwrap_or_else(|| format!("Datadog Widget ({host_name})"));
+
     let mut card = LinkPreview {
         url: url.to_owned(),
         title: Some(title.clone()),
-        text: res.description.clone(),
+        text: None,
         site_name: Some("Datadog".into()),
         badge: Some(pretty_widget_badge(&widget_type)),
         color: Some("#632ca6".into()),
@@ -1470,7 +1529,7 @@ fn fetch_card_via_get_widget(
     };
 
     if let Some(img_data) = res.image_data_url {
-        let cache_key = format!("widget-img-{}", url_hash_hex(url));
+        let cache_key = format!("v2-img-{}", url_hash_hex(url));
         card.image_url = Some(format!("datadog-chart://{cache_key}"));
         card.image_data_url = Some(img_data);
         return Some(card);
@@ -1483,13 +1542,39 @@ fn fetch_card_via_get_widget(
         card.image_data_url = Some(data_url);
         return Some(card);
     }
+
+    let eff_from = if res.from_sec > 0 {
+        res.from_sec
+    } else {
+        from_sec
+    };
+    let eff_to = if res.to_sec > 0 { res.to_sec } else { to_sec };
+
+    if let Some(table) = &res.table {
+        let svg_data_url =
+            crate::datadog_chart::render_table_svg_data_url(&title, table, eff_from, eff_to);
+        let cache_key = format!("v2-tbl-{}", url_hash_hex(url));
+        let mut fields = vec![
+            format!("{} rows", table.rows.len()),
+            format!("{} columns", table.columns.len()),
+        ];
+        if eff_from > 0 && eff_to > eff_from {
+            let secs = eff_to - eff_from;
+            if secs >= 86_400 {
+                fields.push(format!("{}d", (secs as f64 / 86_400.0).round() as i64));
+            } else if secs >= 3600 {
+                fields.push(format!("{}h", (secs as f64 / 3600.0).round() as i64));
+            } else {
+                fields.push(format!("{}m", (secs / 60).max(1)));
+            }
+        }
+        card.fields = fields;
+        card.image_url = Some(format!("datadog-chart://{cache_key}"));
+        card.image_data_url = Some(svg_data_url);
+        return Some(card);
+    }
+
     if !res.series.is_empty() {
-        let eff_from = if res.from_sec > 0 {
-            res.from_sec
-        } else {
-            from_sec
-        };
-        let eff_to = if res.to_sec > 0 { res.to_sec } else { to_sec };
         let spec = crate::datadog_chart::WidgetSpec {
             id: widget_id.map(str::to_owned),
             title,
@@ -1503,12 +1588,429 @@ fn fetch_card_via_get_widget(
             to_sec: eff_to,
             unit_hint: None,
         };
-        let cache_key = format!("widget-{}", url_hash_hex(url));
+        let cache_key = format!("v2-widget-{}", url_hash_hex(url));
         crate::datadog_chart::attach_widget_preview(&mut card, &spec, &res.series, &cache_key);
         return Some(card);
     }
 
     None
+}
+
+/// Resolves the original dashboard widget title (e.g. `System Node Pod-Slot Recovery (Top 10 aks-system-* Nodes)`
+/// or `Fleet pv-cleanup Health Summary (Last 1h)`) for Datadog `/s/...` share links whose
+/// `widget_definition.title` is empty.
+/// 0) Checks recently seen/known Datadog dashboards first (instant 1-call match for sibling widgets!).
+/// 1) Searches live dashboards via `search_datadog_dashboards` + `get_datadog_dashboard` (taking up to
+///    2 candidates per query + an empty-query sweep so generic cluster names don't crowd out results).
+/// 2) Falls back to `search_datadog_widgets` (`source_type: custom`), requiring strict query +
+///    tag/marker/alias corroboration so unrelated dashboards sharing a metric name never false-match.
+fn resolve_widget_title_strict(
+    sess: &mut McpSession,
+    res: &crate::datadog_chart::WidgetToolResult,
+    widget_type: &str,
+    known_dashboards: &[String],
+) -> Option<(String, Option<String>)> {
+    let mut best_title: Option<String> = None;
+    let mut best_dash: Option<String> = None;
+    let mut best_score: usize = 0;
+    let mut scanned_dash_ids: Vec<String> = Vec::new();
+
+    let check_dashboard = |sess: &mut McpSession,
+                           dash_id: &str,
+                           best_title: &mut Option<String>,
+                           best_dash: &mut Option<String>,
+                           best_score: &mut usize| {
+        if let Ok(rpc) = sess.call_tool(
+            "get_datadog_dashboard",
+            serde_json::json!({
+                "dashboard_id": dash_id,
+                "telemetry": { "intent": "Read widget title from dashboard matching shared link" }
+            }),
+        ) && let Some((Some(dash_json), _)) = extract_mcp_result_payload(&rpc)
+            && let Some(widgets) = dash_json["widgets"].as_array()
+        {
+            let prev = *best_score;
+            scan_dashboard_widgets_for_match(widgets, res, widget_type, best_title, best_score);
+            if *best_score > prev {
+                *best_dash = Some(dash_id.to_owned());
+            }
+        }
+    };
+
+    // 0. Check recently seen / known Datadog dashboards first (e.g. sibling widgets from the same dashboard).
+    for dash_id in known_dashboards.iter().take(4) {
+        if scanned_dash_ids.iter().any(|x| x == dash_id) {
+            continue;
+        }
+        scanned_dash_ids.push(dash_id.clone());
+        check_dashboard(
+            sess,
+            dash_id,
+            &mut best_title,
+            &mut best_dash,
+            &mut best_score,
+        );
+        if best_score >= 24 {
+            return best_title.map(|t| (t, best_dash));
+        }
+    }
+
+    // 1. Live dashboard discovery (`search_datadog_dashboards` -> `get_datadog_dashboard`).
+    // Cap candidates *per query* (2 each, up to 6 total) so a noisy cluster tag never crowds out
+    // workload tags, marker terms, or the empty-query recent-dashboards sweep.
+    let dash_queries = extract_dashboard_search_queries(res);
+    let mut candidate_dash_ids: Vec<String> = Vec::new();
+    for dq in dash_queries.into_iter().take(4) {
+        let args = serde_json::json!({
+            "query": dq,
+            "telemetry": { "intent": "Find dashboard containing shared Datadog widget to resolve title" }
+        });
+        if let Ok(rpc) = sess.call_tool("search_datadog_dashboards", args) {
+            let mut added_for_query = 0usize;
+            for did in extract_dashboard_ids_from_rpc(&rpc) {
+                if !scanned_dash_ids.iter().any(|x| x == &did)
+                    && !candidate_dash_ids.iter().any(|x| x == &did)
+                {
+                    candidate_dash_ids.push(did);
+                    added_for_query += 1;
+                    if added_for_query >= 2 || candidate_dash_ids.len() >= 6 {
+                        break;
+                    }
+                }
+            }
+        }
+        if candidate_dash_ids.len() >= 6 {
+            break;
+        }
+    }
+
+    for dash_id in candidate_dash_ids.into_iter().take(6) {
+        scanned_dash_ids.push(dash_id.clone());
+        check_dashboard(
+            sess,
+            &dash_id,
+            &mut best_title,
+            &mut best_dash,
+            &mut best_score,
+        );
+        if best_score >= 24 {
+            return best_title.map(|t| (t, best_dash));
+        }
+    }
+
+    // 2. Fallback: custom widget index (`search_datadog_widgets`) with strict corroboration.
+    if let Some(schema) = sess.tool_schema("search_datadog_widgets") {
+        let search_terms = extract_widget_search_terms(res);
+        let props = schema["properties"].as_object();
+        let has_source_type = props.is_some_and(|p| p.contains_key("source_type"));
+        let has_limit = props.is_some_and(|p| p.contains_key("limit"));
+        let has_telemetry = props.is_some_and(|p| p.contains_key("telemetry"));
+
+        for query_str in search_terms.into_iter().take(3) {
+            let mut args = serde_json::Map::new();
+            args.insert("query".into(), Value::String(query_str));
+            if has_source_type {
+                args.insert("source_type".into(), Value::String("custom".into()));
+            }
+            if has_limit {
+                args.insert("limit".into(), Value::Number(20.into()));
+            }
+            if has_telemetry {
+                args.insert(
+                    "telemetry".into(),
+                    serde_json::json!({
+                        "intent": "Resolve dashboard widget title for pasted Datadog share link"
+                    }),
+                );
+            }
+            let Ok(rpc) = sess.call_tool("search_datadog_widgets", Value::Object(args)) else {
+                continue;
+            };
+            let Some((Some(json), _)) = extract_mcp_result_payload(&rpc) else {
+                continue;
+            };
+            let Some(items) = json["data"].as_array() else {
+                continue;
+            };
+            for item in items {
+                let Some(cand_title) = item["title"]
+                    .as_str()
+                    .or_else(|| item["attributes"]["title"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    continue;
+                };
+                let def = item
+                    .get("widget_definition")
+                    .or_else(|| item.get("definition"))
+                    .or_else(|| item.pointer("/attributes/widget_definition"))
+                    .or_else(|| item.pointer("/attributes/definition"))
+                    .unwrap_or(item);
+                let score = score_widget_definition_strict(def, res, widget_type);
+                if score > best_score {
+                    best_score = score;
+                    best_title = Some(cand_title.to_owned());
+                    best_dash = item["dashboard_id"]
+                        .as_str()
+                        .or_else(|| item["attributes"]["dashboard_id"].as_str())
+                        .map(str::to_owned);
+                }
+            }
+            if best_score >= 24 {
+                break;
+            }
+        }
+    }
+
+    (best_score >= 16)
+        .then_some(best_title.map(|t| (t, best_dash)))
+        .flatten()
+}
+
+fn scan_dashboard_widgets_for_match(
+    widgets: &[Value],
+    target: &crate::datadog_chart::WidgetToolResult,
+    target_type: &str,
+    best_title: &mut Option<String>,
+    best_score: &mut usize,
+) {
+    for w in widgets {
+        let def = w.get("definition").unwrap_or(w);
+        if let Some(title) = def["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let score = score_widget_definition_strict(def, target, target_type);
+            if score > *best_score {
+                *best_score = score;
+                *best_title = Some(title.to_owned());
+            }
+        }
+        if let Some(nested) = def["widgets"].as_array() {
+            scan_dashboard_widgets_for_match(nested, target, target_type, best_title, best_score);
+        }
+    }
+}
+
+fn extract_dashboard_ids_from_rpc(rpc: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    let Some((json_opt, raw_opt)) = extract_mcp_result_payload(rpc) else {
+        return ids;
+    };
+    if let Some(v) = json_opt {
+        let arr = v["dashboards"]
+            .as_array()
+            .or_else(|| v["data"].as_array())
+            .or_else(|| v.as_array());
+        if let Some(items) = arr {
+            for item in items {
+                if let Some(id) = item["dashboard_id"]
+                    .as_str()
+                    .or_else(|| item["id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !ids.iter().any(|x| x == id)
+                {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(text) = raw_opt {
+        for line in text.lines() {
+            let trimmed = line.trim().trim_start_matches('-').trim();
+            if let Some(rest) = trimmed.strip_prefix("dashboard_id:") {
+                let id = rest.trim().trim_matches(['"', '\'']);
+                if !id.is_empty() && !ids.iter().any(|x| x == id) {
+                    ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    ids
+}
+
+fn extract_dashboard_search_queries(res: &crate::datadog_chart::WidgetToolResult) -> Vec<String> {
+    let mut out = Vec::new();
+    // 1. Distinctive non-generic tag values from queries (e.g. `pv-cleanup`, `local-path-storage`, `falcon-phx-ca`).
+    for q in &res.queries {
+        if let Some((_, after)) = q.split_once('{')
+            && let Some((scope, _)) = after.split_once('}')
+        {
+            for pair in scope.split(',') {
+                let (k, v) = pair.split_once(':').unwrap_or(("", pair));
+                let val = v.trim().trim_matches('*').trim_matches('-');
+                if val.len() >= 4
+                    && !val.starts_with('$')
+                    && !matches!(
+                        val,
+                        "true" | "false" | "prod" | "staging" | "default" | "kube-system"
+                    )
+                    && !out.iter().any(|x| x == val)
+                {
+                    // Prioritize workload/cronjob/namespace/service names before cluster/node names.
+                    if matches!(
+                        k.trim(),
+                        "kube_cronjob"
+                            | "kube_deployment"
+                            | "kube_namespace"
+                            | "service"
+                            | "kube_job"
+                    ) {
+                        out.insert(0, val.to_owned());
+                    } else {
+                        out.push(val.to_owned());
+                    }
+                }
+            }
+        }
+    }
+    // 2. Distinctive words from markers or formula aliases (helps when queries only mention node/cluster tags).
+    for m in &res.markers {
+        if let Some(lbl) = m.label.as_deref()
+            && let Some(clean) = lbl.split('(').next().map(str::trim)
+            && clean.len() >= 5
+            && !out.iter().any(|x| x == clean)
+        {
+            out.push(clean.to_owned());
+            break;
+        }
+    }
+    // 3. Always include empty query as final fallback to scan the org's most recent dashboards!
+    out.push(String::new());
+    out
+}
+
+fn extract_widget_search_terms(res: &crate::datadog_chart::WidgetToolResult) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut metric_names = Vec::new();
+    let mut tag_tokens = Vec::new();
+
+    for q in &res.queries {
+        let before_brace = q.split('{').next().unwrap_or(q);
+        let metric = before_brace
+            .rsplit(':')
+            .next()
+            .unwrap_or(before_brace)
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-');
+        if !metric.is_empty() && !metric_names.iter().any(|m| m == metric) {
+            metric_names.push(metric.to_owned());
+        }
+        if let Some((_, after)) = q.split_once('{')
+            && let Some((scope, _)) = after.split_once('}')
+        {
+            for pair in scope.split(',') {
+                let raw_val = pair
+                    .split_once(':')
+                    .map(|(_, v)| v)
+                    .unwrap_or(pair)
+                    .trim()
+                    .trim_matches('*')
+                    .trim_matches('-');
+                if raw_val.len() >= 4
+                    && !raw_val.starts_with('$')
+                    && !matches!(raw_val, "true" | "false" | "prod" | "staging" | "default")
+                    && !tag_tokens.iter().any(|t| t == raw_val)
+                {
+                    tag_tokens.push(raw_val.to_owned());
+                }
+            }
+        }
+    }
+
+    if let Some(tag) = tag_tokens.first() {
+        terms.push(tag.clone());
+    }
+    if let Some(m_lbl) = res
+        .markers
+        .first()
+        .and_then(|m| m.label.as_deref())
+        .and_then(|l| l.split('(').next())
+        .map(str::trim)
+        .filter(|s| s.len() >= 5)
+        && !terms.iter().any(|t| t == m_lbl)
+    {
+        terms.push(m_lbl.to_owned());
+    }
+    if let Some(alias) = res.formula_aliases.first().filter(|a| a.len() >= 4) {
+        let clean = alias.split('(').next().unwrap_or(alias).trim();
+        if !clean.is_empty() && !terms.iter().any(|t| t == clean) {
+            terms.push(clean.to_owned());
+        }
+    }
+    terms
+}
+
+/// Strictly scores how well a candidate dashboard widget's definition matches the shared widget.
+/// Requires BOTH metric overlap AND corroborating structure (matching tag token, marker, or formula alias)
+/// so an unrelated widget that happens to use a common Kubernetes metric can never false-match.
+fn score_widget_definition_strict(
+    def: &Value,
+    target: &crate::datadog_chart::WidgetToolResult,
+    target_type: &str,
+) -> usize {
+    if !def["type"]
+        .as_str()
+        .is_some_and(|t| t.eq_ignore_ascii_case(target_type))
+    {
+        return 0;
+    }
+
+    let cand_dump = def.to_string().to_ascii_lowercase();
+    let mut metric_hits = 0usize;
+    let mut corroboration = 0usize;
+
+    for q in &target.queries {
+        let before_brace = q.split('{').next().unwrap_or(q);
+        let metric = before_brace
+            .rsplit(':')
+            .next()
+            .unwrap_or(before_brace)
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_' && c != '-')
+            .to_ascii_lowercase();
+        if !metric.is_empty() && cand_dump.contains(&metric) {
+            metric_hits += 1;
+        }
+        if let Some((_, after)) = q.split_once('{')
+            && let Some((scope, _)) = after.split_once('}')
+        {
+            for pair in scope.split(',') {
+                let raw_val = pair
+                    .split_once(':')
+                    .map(|(_, v)| v)
+                    .unwrap_or(pair)
+                    .trim()
+                    .trim_matches('*')
+                    .trim_matches('-')
+                    .to_ascii_lowercase();
+                // Note: dashboard definitions often use `$cluster` instead of `falcon-phx-ca`,
+                // so matching non-cluster tag filters like `aks-system` or `pv-cleanup` is strong evidence!
+                if raw_val.len() >= 4 && !raw_val.starts_with('$') && cand_dump.contains(&raw_val) {
+                    corroboration += 8;
+                }
+            }
+        }
+    }
+    for alias in &target.formula_aliases {
+        if cand_dump.contains(&alias.to_ascii_lowercase()) {
+            corroboration += 10;
+        }
+    }
+    for m in &target.markers {
+        if let Some(lbl) = &m.label
+            && cand_dump.contains(&lbl.to_ascii_lowercase())
+        {
+            corroboration += 12;
+        }
+    }
+
+    // Must match at least one metric AND at least one corroborating tag/alias/marker!
+    if metric_hits == 0 || corroboration == 0 {
+        return 0;
+    }
+    metric_hits * 8 + corroboration
 }
 
 fn url_hash_hex(s: &str) -> String {
@@ -1565,6 +2067,7 @@ fn pretty_widget_badge(wt: &str) -> String {
     match wt {
         "timeseries" => "Timeseries".into(),
         "query_value" => "Query Value".into(),
+        "query_table" => "Table".into(),
         "toplist" => "Toplist".into(),
         "change" => "Change".into(),
         "distribution" => "Distribution".into(),
@@ -1635,6 +2138,29 @@ fn enrich_datadog_widget_thumbnail(
             {
                 card.image_url = Some(img_url);
                 card.image_data_url = Some(data_url);
+                return;
+            }
+            if let Some(table) = &res.table {
+                let eff_from = if res.from_sec > 0 {
+                    res.from_sec
+                } else {
+                    start_sec
+                };
+                let eff_to = if res.to_sec > 0 { res.to_sec } else { end_sec };
+                let svg_data_url = crate::datadog_chart::render_table_svg_data_url(
+                    &effective_spec.title,
+                    table,
+                    eff_from,
+                    eff_to,
+                );
+                card.text = None;
+                card.badge = Some("Table".into());
+                card.fields = vec![
+                    format!("{} rows", table.rows.len()),
+                    format!("{} columns", table.columns.len()),
+                ];
+                card.image_url = Some(format!("datadog-chart://{cache_key}"));
+                card.image_data_url = Some(svg_data_url);
                 return;
             }
             if !res.series.is_empty() {
@@ -2375,5 +2901,78 @@ mod tests {
         assert_eq!(mon.badge.as_deref(), Some("Alert"));
         assert_eq!(mon.color.as_deref(), Some("#e01e5a"));
         assert!(mon.fields.contains(&"service:souschef-falcon".to_owned()));
+    }
+
+    #[test]
+    fn strict_widget_scoring_matches_real_dashboard_widgets_and_rejects_unrelated_ones() {
+        let pod_target = crate::datadog_chart::WidgetToolResult {
+            title: None,
+            has_explicit_title: false,
+            description: None,
+            widget_type: Some("timeseries".into()),
+            display_type: Some("line".into()),
+            palette: Some("dog_classic".into()),
+            queries: vec![
+                "sum:kubernetes_state.pod.count{kube_node:aks-system-*,kube_cluster_name:falcon-phx-ca} by {kube_node}".into(),
+            ],
+            formula_aliases: Vec::new(),
+            image_data_url: None,
+            image_url: None,
+            series: Vec::new(),
+            table: None,
+            markers: vec![
+                crate::datadog_chart::ChartMarker {
+                    value: 250.0,
+                    label: Some("Allocatable pod cap (250)".into()),
+                    color: "#e01e5a".into(),
+                },
+                crate::datadog_chart::ChartMarker {
+                    value: 200.0,
+                    label: Some("80% saturation (200)".into()),
+                    color: "#d97706".into(),
+                },
+            ],
+            from_sec: 1794378947,
+            to_sec: 1796970947,
+        };
+
+        let real_def = serde_json::json!({
+            "type": "timeseries",
+            "title": "System Node Pod-Slot Recovery (Top 10 aks-system-* Nodes)",
+            "markers": [
+                { "label": "Allocatable pod cap (250)", "value": "y = 250" },
+                { "label": "80% saturation (200)", "value": "y = 200" }
+            ],
+            "requests": [{
+                "queries": [{
+                    "query": "sum:kubernetes_state.pod.count{kube_node:aks-system-*,$cluster} by {kube_node}"
+                }]
+            }]
+        });
+        let unrelated_def = serde_json::json!({
+            "type": "timeseries",
+            "title": "Workspaces per Node",
+            "requests": [{
+                "queries": [{
+                    "query": "sum:kubernetes_state.pod.count{env:prod} by {host}"
+                }]
+            }]
+        });
+        assert!(score_widget_definition_strict(&real_def, &pod_target, "timeseries") >= 24);
+        assert_eq!(
+            score_widget_definition_strict(&unrelated_def, &pod_target, "timeseries"),
+            0
+        );
+
+        let queries = extract_dashboard_search_queries(&pod_target);
+        assert!(queries.iter().any(|q| q == "aks-system"));
+        assert!(queries.iter().any(|q| q == "Allocatable pod cap"));
+        assert!(queries.last().is_some_and(String::is_empty));
+        assert_eq!(
+            extract_dashboard_id_from_url(
+                "https://msi.datadoghq.com/dashboard/vdq-ztf-xnj?live=false"
+            ),
+            Some("vdq-ztf-xnj".into())
+        );
     }
 }
