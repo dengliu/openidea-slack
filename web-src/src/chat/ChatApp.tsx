@@ -1,6 +1,14 @@
 import { EditorContent, useEditor, type Editor } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import { Avatar } from "../shared/Avatar";
 import { resolveEmojiToken, searchEmojis, type EmojiEntry } from "../shared/emoji";
 import { formatSlackTimestamp } from "../shared/format";
@@ -225,6 +233,16 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const scrollTargetRef = useRef(scrollTarget);
   scrollTargetRef.current = scrollTarget;
   const streamRef = useRef<HTMLDivElement>(null);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const loadingOlderRef = useRef(false);
+  const prependAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const prevMessageBoundsRef = useRef<{
+    tabKey: string;
+    firstTs: string | null;
+    lastTs: string | null;
+  } | null>(null);
+  const snapshotRef = useRef<TabSnapshot | null>(initialSnapshot ?? null);
+  snapshotRef.current = snapshot;
   const [composerPreviews, setComposerPreviews] = useState<Record<string, LinkPreview>>({});
   const [loadingPreviewKeys, setLoadingPreviewKeys] = useState<Set<string>>(() => new Set());
   const [unavailablePreviewKeys, setUnavailablePreviewKeys] = useState<Set<string>>(() => new Set());
@@ -489,6 +507,25 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
           message?: string;
         };
         if (msg.type === "state" && msg.snapshot) {
+          const prevSnap = snapshotRef.current;
+          const prevFirst = prevSnap?.messages[0]?.ts ?? null;
+          const nextFirst = msg.snapshot.messages[0]?.ts ?? null;
+          const streamEl = streamRef.current;
+          if (
+            streamEl &&
+            prevSnap &&
+            prevSnap.tabKey === msg.snapshot.tabKey &&
+            prevFirst &&
+            nextFirst &&
+            nextFirst < prevFirst
+          ) {
+            prependAnchorRef.current = {
+              scrollHeight: streamEl.scrollHeight,
+              scrollTop: streamEl.scrollTop,
+            };
+          }
+          loadingOlderRef.current = false;
+          setLoadingOlder(false);
           setSnapshot(msg.snapshot);
           if (msg.snapshot.chatFontSize !== undefined) {
             setChatFontSize(clampFontSize(msg.snapshot.chatFontSize ?? DEFAULT_CHAT_FONT_SIZE));
@@ -564,6 +601,8 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
           const st = msg.state;
           setProviderAuths((prev) => ({ ...prev, [st.provider]: st }));
         } else if (msg.type === "error" && typeof msg.message === "string") {
+          loadingOlderRef.current = false;
+          setLoadingOlder(false);
           setErrorBanner(msg.message);
         }
       } catch {
@@ -714,10 +753,89 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     return () => window.removeEventListener("message", onHostMessage);
   }, [stepChatFontSize]);
 
-  useEffect(() => {
-    if (scrollTargetRef.current) return;
-    streamEndRef.current?.scrollIntoView?.({ block: "end" });
-  }, [snapshot?.messages.length]);
+  const requestOlderMessages = useCallback(() => {
+    const snap = snapshotRef.current;
+    if (!snap || !snap.hasMoreOlder || loadingOlderRef.current || snap.messages.length === 0) {
+      return;
+    }
+    const oldestTs = snap.messages[0]?.ts;
+    if (!oldestTs) return;
+    const el = streamRef.current;
+    if (el) {
+      prependAnchorRef.current = { scrollHeight: el.scrollHeight, scrollTop: el.scrollTop };
+    }
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    send({ op: "loadOlderMessages", beforeTs: oldestTs });
+  }, []);
+
+  const handleStreamScroll = useCallback(() => {
+    const el = streamRef.current;
+    const snap = snapshotRef.current;
+    if (!el || !snap || !snap.hasMoreOlder || loadingOlderRef.current || findQuery.trim()) {
+      return;
+    }
+    if (el.scrollHeight > el.clientHeight && el.scrollTop <= 120) {
+      requestOlderMessages();
+    }
+  }, [findQuery, requestOlderMessages]);
+
+  useLayoutEffect(() => {
+    if (!snapshot) return;
+    const msgs = snapshot.messages;
+    const firstTs = msgs[0]?.ts ?? null;
+    const lastTs = msgs[msgs.length - 1]?.ts ?? null;
+    const prev = prevMessageBoundsRef.current;
+    prevMessageBoundsRef.current = { tabKey: snapshot.tabKey, firstTs, lastTs };
+
+    if (scrollTargetRef.current) {
+      prependAnchorRef.current = null;
+      return;
+    }
+
+    const el = streamRef.current;
+    const isInitialOrSwitch = !prev || prev.tabKey !== snapshot.tabKey || prev.lastTs === null;
+    const prependedOlder = Boolean(
+      prev && prev.tabKey === snapshot.tabKey && prev.firstTs && firstTs && firstTs < prev.firstTs,
+    );
+    const appendedNewer = Boolean(
+      prev && prev.tabKey === snapshot.tabKey && prev.lastTs && lastTs && lastTs > prev.lastTs,
+    );
+
+    if (prependedOlder) {
+      const anchor = prependAnchorRef.current;
+      if (anchor && el) {
+        const delta = el.scrollHeight - anchor.scrollHeight;
+        if (delta > 0) {
+          el.scrollTop = anchor.scrollTop + delta;
+        }
+      }
+      prependAnchorRef.current = null;
+      return;
+    }
+
+    prependAnchorRef.current = null;
+
+    if (isInitialOrSwitch) {
+      if (el && el.scrollHeight > el.clientHeight) {
+        el.scrollTop = el.scrollHeight;
+      } else {
+        streamEndRef.current?.scrollIntoView?.({ block: "end" });
+      }
+    } else if (appendedNewer) {
+      const nearBottom =
+        !el ||
+        el.scrollHeight <= el.clientHeight ||
+        el.scrollHeight - el.scrollTop - el.clientHeight <= 240;
+      if (nearBottom) {
+        if (el && el.scrollHeight > el.clientHeight) {
+          el.scrollTop = el.scrollHeight;
+        } else {
+          streamEndRef.current?.scrollIntoView?.({ block: "end" });
+        }
+      }
+    }
+  }, [snapshot?.tabKey, snapshot?.messages]);
 
   // Jump to and briefly highlight a target message (e.g. clicking a thread header's parent channel).
   useEffect(() => {
@@ -1233,7 +1351,34 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         </div>
       )}
 
-      <div className="chat-stream" ref={streamRef} role="log" aria-label={snapshot.title}>
+      <div
+        className="chat-stream"
+        ref={streamRef}
+        role="log"
+        aria-label={snapshot.title}
+        onScroll={handleStreamScroll}
+      >
+        {!findQuery && snapshot.hasMoreOlder && filteredMessages.length > 0 && (
+          <div className="history-load-banner">
+            <button
+              type="button"
+              className="btn history-load-btn"
+              disabled={loadingOlder}
+              onClick={requestOlderMessages}
+            >
+              {loadingOlder ? "Loading earlier messages…" : "Load older messages"}
+            </button>
+          </div>
+        )}
+        {!findQuery &&
+          !snapshot.hasMoreOlder &&
+          !snapshot.demoMode &&
+          !isThread &&
+          filteredMessages.length > 0 && (
+            <div className="history-beginning-banner">
+              Beginning of {snapshot.title}
+            </div>
+          )}
         {filteredMessages.length === 0 ? (
           <div className="empty-state">
             {findQuery ? "No messages match your filter." : "No messages in this conversation yet."}

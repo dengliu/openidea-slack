@@ -1111,4 +1111,100 @@ describe("ChatApp", () => {
     await user.click(screen.getByRole("link", { name: "DD" }));
     expect(posted).toContainEqual({ op: "openInSlack", url: "https://dd.example/oncall" });
   });
+
+  it("loads older messages on top button click or scroll-near-top, anchors scroll position, and shows beginning marker when exhausted", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    const initial = channelSnapshot({
+      demoMode: false,
+      hasMoreOlder: true,
+      title: "#sq-pi-sc-hpc-storage",
+      messages: [
+        {
+          ts: "1765392100.000100",
+          channelId: "C_ALERTS",
+          threadTs: null,
+          userId: "U_ALEX",
+          authorName: "Alex Rivera",
+          text: "Current oldest loaded message",
+          replyCount: 0,
+          reactions: [],
+          mentionsMe: false,
+          codeAnchors: [],
+          diffBlocks: [],
+        },
+        {
+          ts: "1765392200.000200",
+          channelId: "C_ALERTS",
+          threadTs: null,
+          userId: "U_ME",
+          authorName: "Deng Liu",
+          text: "Newest message",
+          replyCount: 0,
+          reactions: [],
+          mentionsMe: false,
+          codeAnchors: [],
+          diffBlocks: [],
+        },
+      ],
+    });
+    render(<ChatApp initialSnapshot={initial} />);
+
+    // 1. Clicking "Load older messages" sends loadOlderMessages with the oldest ts and enters loading state.
+    const loadBtn = screen.getByRole("button", { name: "Load older messages" });
+    await user.click(loadBtn);
+    expect(posted).toContainEqual({
+      op: "loadOlderMessages",
+      beforeTs: "1765392100.000100",
+    });
+    expect(screen.getByRole("button", { name: "Loading earlier messages…" })).toBeDisabled();
+
+    // 2. Host prepends an older page and keeps hasMoreOlder=true -> loading clears and older message appears above.
+    const olderMsg = {
+      ts: "1765000000.000100",
+      channelId: "C_ALERTS",
+      threadTs: null,
+      userId: "U_ALEX",
+      authorName: "Alex Rivera",
+      text: "Earlier March 26 message",
+      replyCount: 0,
+      reactions: [],
+      mentionsMe: false,
+      codeAnchors: [],
+      diffBlocks: [],
+    };
+    emit({
+      type: "state",
+      snapshot: {
+        ...initial,
+        hasMoreOlder: true,
+        messages: [olderMsg, ...initial.messages],
+      },
+    });
+    expect(await screen.findByText("Earlier March 26 message")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load older messages" })).toBeEnabled();
+
+    // 3. Scrolling near the top of an overflowing stream auto-requests the next older page.
+    const stream = screen.getByRole("log", { name: "#sq-pi-sc-hpc-storage" });
+    Object.defineProperty(stream, "scrollHeight", { value: 1200, configurable: true });
+    Object.defineProperty(stream, "clientHeight", { value: 400, configurable: true });
+    stream.scrollTop = 40;
+    fireEvent.scroll(stream);
+    expect(posted).toContainEqual({
+      op: "loadOlderMessages",
+      beforeTs: "1765000000.000100",
+    });
+
+    // 4. When Slack reports hasMoreOlder=false, button disappears and beginning banner renders.
+    emit({
+      type: "state",
+      snapshot: {
+        ...initial,
+        hasMoreOlder: false,
+        messages: [olderMsg, ...initial.messages],
+      },
+    });
+    expect(screen.queryByRole("button", { name: /older messages/i })).toBeNull();
+    expect(screen.getByText("Beginning of #sq-pi-sc-hpc-storage")).toBeInTheDocument();
+  });
 });

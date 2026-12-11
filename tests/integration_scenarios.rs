@@ -4671,3 +4671,127 @@ fn scenario_29_channel_topic_resolves_mentions_and_custom_emojis() {
         snap.custom_emojis
     );
 }
+
+#[test]
+fn scenario_30_scroll_back_older_history_pagination_and_memory_retention() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-paginate-token");
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_HIST", "name": "sq-pi-sc-hpc-storage", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") && req.url.contains("latest=1765500001.000100")
+        {
+            assert!(req.url.contains("inclusive=false"), "{}", req.url);
+            // Page 2 (still has_more: true)
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": true,
+                "messages": [
+                    {"ts": "1765400002.000100", "user": "U_ME", "text": "April 1 message"},
+                    {"ts": "1765400001.000100", "user": "U_ME", "text": "March 29 message"}
+                ]
+            })));
+        }
+        if req.url.contains("/conversations.history") && req.url.contains("latest=1765400001.000100")
+        {
+            assert!(req.url.contains("inclusive=false"), "{}", req.url);
+            // Page 3 (beginning of channel: has_more: false)
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": [
+                    {"ts": "1765300001.000100", "user": "U_ME", "text": "March 26 very first message"}
+                ]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            // Initial latest page (has_more: true)
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": true,
+                "messages": [
+                    {"ts": "1765500002.000100", "user": "U_ME", "text": "Latest message"},
+                    {"ts": "1765500001.000100", "user": "U_ME", "text": "Second latest message"}
+                ]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    let ch_key = ConversationKey::channel("C_HIST", false);
+
+    // 1. Initial open loads latest page with has_more_older = true.
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_HIST"))
+        .unwrap();
+    let snap1 = plugin.state.tab_snapshot(&ch_key);
+    assert!(snap1.has_more_older);
+    assert_eq!(snap1.messages.len(), 2);
+    assert_eq!(snap1.messages[0].ts, "1765500001.000100");
+
+    // 2. First scroll-back loads page 2 strictly before 1765500001.000100; keeps has_more_older = true.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_HIST",
+                r#"{"op":"loadOlderMessages","beforeTs":"1765500001.000100"}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    let snap2 = plugin.state.tab_snapshot(&ch_key);
+    assert!(snap2.has_more_older);
+    assert_eq!(snap2.messages.len(), 4);
+    assert_eq!(snap2.messages[0].text, "March 29 message");
+    assert_eq!(snap2.messages[3].text, "Latest message");
+
+    // 3. Second scroll-back reaches beginning of history (has_more: false) -> has_more_older flips to false.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_HIST",
+                r#"{"op":"loadOlderMessages","beforeTs":"1765400001.000100"}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    let snap3 = plugin.state.tab_snapshot(&ch_key);
+    assert!(!snap3.has_more_older);
+    assert_eq!(snap3.messages.len(), 5);
+    assert_eq!(snap3.messages[0].text, "March 26 very first message");
+    assert_eq!(snap3.messages[4].text, "Latest message");
+}

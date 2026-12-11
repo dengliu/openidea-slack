@@ -27,6 +27,7 @@ const MAX_PERSISTED_MEDIA_DATA_URL_BYTES: usize = 512 * 1024;
 const MAX_CACHED_AVATARS: usize = 300;
 const MAX_CACHED_THUMBS: usize = 50;
 const MAX_CACHED_MESSAGES_PER_KEY: usize = 120;
+const MAX_IN_MEMORY_MESSAGES_PER_KEY: usize = 1000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -152,6 +153,8 @@ pub struct SlackState {
     pub active_tab_key: Option<String>,
     /// One-shot target message timestamp to scroll/highlight when a tab next renders or mounts.
     pub pending_scroll_ts: BTreeMap<String, String>,
+    /// Whether Slack reports earlier history before the oldest currently loaded message per tab key.
+    pub history_has_more: BTreeMap<String, bool>,
     pub last_error: Option<String>,
     pub auth_expired: bool,
     pub rate_limited_hint: Option<String>,
@@ -793,7 +796,24 @@ impl SlackState {
     }
 
     pub fn save(&self) {
-        if let Ok(raw) = serde_json::to_string(&self.persisted) {
+        let needs_trim = self
+            .persisted
+            .messages
+            .values()
+            .any(|list| list.len() > MAX_CACHED_MESSAGES_PER_KEY);
+        let serialized = if needs_trim {
+            let mut trimmed = self.persisted.clone();
+            for list in trimmed.messages.values_mut() {
+                if list.len() > MAX_CACHED_MESSAGES_PER_KEY {
+                    let drop_count = list.len() - MAX_CACHED_MESSAGES_PER_KEY;
+                    list.drain(0..drop_count);
+                }
+            }
+            serde_json::to_string(&trimmed)
+        } else {
+            serde_json::to_string(&self.persisted)
+        };
+        if let Ok(raw) = serialized {
             let _ = host::storage::set(STORAGE_STATE_KEY, &raw);
         }
     }
@@ -921,6 +941,15 @@ impl SlackState {
         self.apply_repo_channel_flags();
     }
 
+    /// Returns the oldest cached message timestamp (`ts`) for a conversation, if any.
+    pub fn oldest_cached_message_ts(&self, key: &ConversationKey) -> Option<String> {
+        self.persisted
+            .messages
+            .get(&key.as_key_string())
+            .and_then(|list| list.iter().map(|m| m.ts.as_str()).min())
+            .map(str::to_owned)
+    }
+
     /// Returns the newest cached message timestamp (`ts`) for a conversation, if any.
     pub fn latest_cached_message_ts(&self, key: &ConversationKey) -> Option<String> {
         self.persisted
@@ -965,8 +994,8 @@ impl SlackState {
         }
         if changed {
             list.sort_by(|a, b| a.ts.cmp(&b.ts));
-            if list.len() > MAX_CACHED_MESSAGES_PER_KEY {
-                let drop_count = list.len() - MAX_CACHED_MESSAGES_PER_KEY;
+            if list.len() > MAX_IN_MEMORY_MESSAGES_PER_KEY {
+                let drop_count = list.len() - MAX_IN_MEMORY_MESSAGES_PER_KEY;
                 if let Some(target_ts) = preserve_ts
                     && let Some(pos) = list.iter().position(|m| m.ts == target_ts)
                     && pos < drop_count
@@ -1701,6 +1730,15 @@ impl SlackState {
             }
         }
 
+        let has_more_older =
+            if self.persisted.demo_mode || matches!(key.kind, ConversationKind::Thread) {
+                false
+            } else if let Some(&known) = self.history_has_more.get(&key_str) {
+                known
+            } else {
+                !messages.is_empty()
+            };
+
         TabSnapshot {
             tab_key: key_str.clone(),
             tab_id: key.tab_id().to_owned(),
@@ -1741,6 +1779,7 @@ impl SlackState {
             mention_candidates,
             chat_font_size: self.persisted.tab_font_sizes.get(&key_str).copied(),
             scroll_to_ts: self.pending_scroll_ts.get(&key_str).cloned(),
+            has_more_older,
             last_error: self.last_error.clone(),
             auth_expired: self.auth_expired,
         }

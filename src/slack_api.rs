@@ -802,6 +802,54 @@ pub(crate) fn base64_standard_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// One page of channel or DM history returned by `conversations.history`.
+#[derive(Clone, Debug, Default)]
+pub struct HistoryPage {
+    pub messages: Vec<Message>,
+    pub has_more: bool,
+}
+
+/// Fetches a page of messages from a channel or DM (`conversations.history`).
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_history_page(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+    limit: u32,
+    oldest: Option<&str>,
+    latest: Option<&str>,
+    inclusive: Option<bool>,
+    users: &BTreeMap<String, UserProfile>,
+    current_user_id: &str,
+    team_url: &str,
+) -> Result<HistoryPage, SlackApiError> {
+    let limit_str = limit.clamp(1, 200).to_string();
+    let mut params = vec![("channel", channel_id), ("limit", limit_str.as_str())];
+    if let Some(o) = oldest {
+        params.push(("oldest", o));
+    }
+    if let Some(l) = latest {
+        params.push(("latest", l));
+    }
+    if let Some(inc) = inclusive {
+        params.push(("inclusive", if inc { "true" } else { "false" }));
+    }
+    let v = get_query(
+        workspace_host,
+        "conversations.history",
+        SECRET_USER_TOKEN,
+        &params,
+    )?;
+    let mut msgs = parse_messages(channel_id, &v["messages"], users, current_user_id, team_url);
+    msgs.sort_by(|a, b| a.ts.cmp(&b.ts));
+    let has_more = v["has_more"]
+        .as_bool()
+        .unwrap_or_else(|| msgs.len() as u32 >= limit.clamp(1, 200));
+    Ok(HistoryPage {
+        messages: msgs,
+        has_more,
+    })
+}
+
 /// Fetches recent messages of a channel or DM (`conversations.history`).
 pub fn fetch_history(
     workspace_host: Option<&str>,
@@ -812,20 +860,44 @@ pub fn fetch_history(
     current_user_id: &str,
     team_url: &str,
 ) -> Result<Vec<Message>, SlackApiError> {
-    let limit_str = limit.clamp(1, 200).to_string();
-    let mut params = vec![("channel", channel_id), ("limit", limit_str.as_str())];
-    if let Some(o) = oldest {
-        params.push(("oldest", o));
-    }
-    let v = get_query(
+    Ok(fetch_history_page(
         workspace_host,
-        "conversations.history",
-        SECRET_USER_TOKEN,
-        &params,
+        channel_id,
+        limit,
+        oldest,
+        None,
+        None,
+        users,
+        current_user_id,
+        team_url,
+    )?
+    .messages)
+}
+
+/// Fetches messages strictly older than `before_ts` (`conversations.history` with `latest` + `inclusive=false`).
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_older_history(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+    before_ts: &str,
+    limit: u32,
+    users: &BTreeMap<String, UserProfile>,
+    current_user_id: &str,
+    team_url: &str,
+) -> Result<HistoryPage, SlackApiError> {
+    let mut page = fetch_history_page(
+        workspace_host,
+        channel_id,
+        limit,
+        None,
+        Some(before_ts),
+        Some(false),
+        users,
+        current_user_id,
+        team_url,
     )?;
-    let mut msgs = parse_messages(channel_id, &v["messages"], users, current_user_id, team_url);
-    msgs.sort_by(|a, b| a.ts.cmp(&b.ts));
-    Ok(msgs)
+    page.messages.retain(|m| m.ts.as_str() < before_ts);
+    Ok(page)
 }
 
 /// Fetches a small history window ending at and including `latest_ts` (`conversations.history`
@@ -841,22 +913,18 @@ pub fn fetch_history_around_ts(
     current_user_id: &str,
     team_url: &str,
 ) -> Result<Vec<Message>, SlackApiError> {
-    let limit_str = limit.clamp(1, 50).to_string();
-    let params = [
-        ("channel", channel_id),
-        ("latest", latest_ts),
-        ("inclusive", "true"),
-        ("limit", limit_str.as_str()),
-    ];
-    let v = get_query(
+    Ok(fetch_history_page(
         workspace_host,
-        "conversations.history",
-        SECRET_USER_TOKEN,
-        &params,
-    )?;
-    let mut msgs = parse_messages(channel_id, &v["messages"], users, current_user_id, team_url);
-    msgs.sort_by(|a, b| a.ts.cmp(&b.ts));
-    Ok(msgs)
+        channel_id,
+        limit.clamp(1, 50),
+        None,
+        Some(latest_ts),
+        Some(true),
+        users,
+        current_user_id,
+        team_url,
+    )?
+    .messages)
 }
 
 /// Fetches a thread's parent message and replies (`conversations.replies`), optionally

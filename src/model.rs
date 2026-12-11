@@ -767,6 +767,8 @@ pub struct TabSnapshot {
     pub chat_font_size: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scroll_to_ts: Option<String>,
+    #[serde(default)]
+    pub has_more_older: bool,
     pub last_error: Option<String>,
     #[serde(default)]
     pub auth_expired: bool,

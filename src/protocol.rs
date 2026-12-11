@@ -100,6 +100,10 @@ pub enum SidebarCommand {
 pub enum TabCommand {
     Ready,
     Refresh,
+    LoadOlderMessages {
+        #[serde(default)]
+        before_ts: Option<String>,
+    },
     SendMessage {
         text: String,
         #[serde(default)]

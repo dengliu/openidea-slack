@@ -957,24 +957,36 @@ impl SlackPlugin {
                     users,
                     &current_uid,
                     &team_url,
-                ),
-                _ => slack_api::fetch_history(
+                )
+                .map(|messages| (messages, None)),
+                _ => slack_api::fetch_history_page(
                     effective_host.as_deref(),
                     &key.channel_id,
                     limit,
                     oldest.as_deref(),
+                    None,
+                    None,
                     users,
                     &current_uid,
                     &team_url,
-                ),
+                )
+                .map(|page| (page.messages, Some(page.has_more))),
             };
-        let mut msgs = match fetch_msgs(&self.state.persisted.users) {
+        let (mut msgs, page_has_more) = match fetch_msgs(&self.state.persisted.users) {
             Ok(m) => m,
             Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
                 fetch_msgs(&self.state.persisted.users)?
             }
             Err(err) => return Err(err),
         };
+        if !incremental
+            && let Some(has_more) = page_has_more
+            && !self.state.history_has_more.contains_key(&key_str)
+        {
+            self.state
+                .history_has_more
+                .insert(key_str.clone(), has_more);
+        }
         let now_sec = Self::now_epoch_sec();
         self.state
             .last_conversation_sync_sec
@@ -1072,6 +1084,141 @@ impl SlackPlugin {
         self.state.consecutive_rate_limits = 0;
         self.state.save();
         Ok(changed)
+    }
+
+    /// Loads one older page of channel/DM history strictly before `before_ts` (or before the
+    /// oldest currently cached message) via `conversations.history?latest=<ts>&inclusive=false`.
+    pub fn load_older_messages(
+        &mut self,
+        key: &ConversationKey,
+        before_ts: Option<&str>,
+        limit: u32,
+    ) -> Result<bool, SlackApiError> {
+        if self.state.persisted.demo_mode
+            || matches!(key.kind, ConversationKind::Thread)
+            || !host::secret_is_set(SECRET_USER_TOKEN)
+        {
+            return Ok(false);
+        }
+        self.maybe_proactively_refresh_slack_oauth();
+        let key_str = key.as_key_string();
+        let cursor_ts = before_ts
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.state.oldest_cached_message_ts(key));
+        let Some(cursor_ts) = cursor_ts else {
+            self.state.history_has_more.insert(key_str, false);
+            return Ok(false);
+        };
+
+        let current_uid = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.clone())
+            .unwrap_or_default();
+        let team_url = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.team_url.clone())
+            .unwrap_or_default();
+        let effective_host = self.workspace_host().map(str::to_owned);
+
+        let fetch_page = |users: &std::collections::BTreeMap<String, crate::model::UserProfile>| {
+            slack_api::fetch_older_history(
+                effective_host.as_deref(),
+                &key.channel_id,
+                &cursor_ts,
+                limit,
+                users,
+                &current_uid,
+                &team_url,
+            )
+        };
+        let mut page = match fetch_page(&self.state.persisted.users) {
+            Ok(p) => p,
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                fetch_page(&self.state.persisted.users)?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let prev_len = self
+            .state
+            .persisted
+            .messages
+            .get(&key_str)
+            .map(Vec::len)
+            .unwrap_or(0);
+
+        if page.messages.is_empty() {
+            self.state.history_has_more.insert(key_str, false);
+            self.state.auth_expired = false;
+            self.state.last_error = None;
+            return Ok(false);
+        }
+
+        let task = host::begin_task("Loading earlier messages…", false);
+        let mut lookups = 0usize;
+        let mut uids_to_hydrate: Vec<String> = Vec::new();
+        for msg in &mut page.messages {
+            let needs_info = msg.user_id != "unknown"
+                && self
+                    .state
+                    .persisted
+                    .users
+                    .get(&msg.user_id)
+                    .is_none_or(|u| !u.profile_enriched);
+            if needs_info && lookups < 15 {
+                lookups += 1;
+                if let Ok(profile) =
+                    slack_api::fetch_user_info(effective_host.as_deref(), &msg.user_id)
+                {
+                    self.state
+                        .persisted
+                        .users
+                        .insert(profile.id.clone(), profile);
+                }
+            }
+            if let Some(u) = self.state.persisted.users.get(&msg.user_id) {
+                msg.author_name = u.display_name.clone();
+                uids_to_hydrate.push(u.id.clone());
+            }
+            for ruid in &msg.reply_users {
+                uids_to_hydrate.push(ruid.clone());
+            }
+        }
+        task.report(70, Some(100), Some("Hydrating earlier history"));
+        self.hydrate_avatars(&uids_to_hydrate, 12);
+        self.hydrate_message_thumbnails(&page.messages, 6, false);
+        self.harvest_files_from_messages(&page.messages);
+        let metadata_changed =
+            self.hydrate_conversation_topic_and_mentions(&key.channel_id, &page.messages);
+        let merged = self.state.merge_messages(key, page.messages);
+        let new_len = self
+            .state
+            .persisted
+            .messages
+            .get(&key_str)
+            .map(Vec::len)
+            .unwrap_or(0);
+        let added_any = new_len > prev_len;
+        self.state
+            .history_has_more
+            .insert(key_str, page.has_more && added_any);
+        self.state.auth_expired = false;
+        self.state.last_error = None;
+        self.state.rate_limited_hint = None;
+        self.state.rate_limited_until_sec = 0;
+        self.state.consecutive_rate_limits = 0;
+        if merged || metadata_changed {
+            self.state.save();
+        }
+        Ok(merged || metadata_changed)
     }
 
     fn can_fetch_preview_host(&self, url: &str, allow_prompt: bool) -> bool {
@@ -2290,6 +2437,7 @@ impl SlackPlugin {
         self.state.custom_emoji_urls.clear();
         self.state.custom_emoji_data_urls.clear();
         self.state.custom_emojis_fetched = false;
+        self.state.history_has_more.clear();
         self.state.save_file_cache();
         self.state.sync_mode = SyncMode::Disconnected;
         self.state.last_error = None;
@@ -2889,6 +3037,12 @@ impl SlackPlugin {
                 }
                 self.push_tab_snapshot(key);
                 self.push_sidebar_snapshot();
+            }
+            TabCommand::LoadOlderMessages { before_ts } => {
+                if let Err(err) = self.load_older_messages(key, before_ts.as_deref(), 50) {
+                    self.handle_api_error(err);
+                }
+                self.push_tab_snapshot(key);
             }
             TabCommand::SendMessage {
                 text,

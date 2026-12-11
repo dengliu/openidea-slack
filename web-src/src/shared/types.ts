@@ -270,6 +270,7 @@ export interface TabSnapshot {
   mentionCandidates?: UserView[];
   chatFontSize?: number | null;
   scrollToTs?: string | null;
+  hasMoreOlder?: boolean;
   lastError?: string | null;
   authExpired?: boolean;
 }

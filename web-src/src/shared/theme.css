@@ -828,6 +828,28 @@ textarea:focus-visible {
   gap: 10px;
 }
 
+.history-load-banner,
+.history-beginning-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px 0 6px;
+}
+
+.history-load-btn {
+  font-size: 11.5px;
+  padding: 3px 12px;
+  border-radius: 999px;
+}
+
+.history-beginning-banner {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 4px;
+  padding-bottom: 8px;
+}
+
 .msg {
   position: relative;
   display: flex;
