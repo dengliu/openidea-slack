@@ -1,5 +1,19 @@
+import type { ReactNode } from "react";
 import { CloseIcon, ExternalLinkIcon, LockIcon } from "../shared/icons";
 import type { LinkPreview, ProviderAuthState } from "../shared/types";
+
+function renderInlineCodeText(raw: string): ReactNode[] {
+  const parts = raw.split(/(`[^`\n]+`)/g);
+  return parts.map((part, idx) =>
+    part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
+      <code key={idx} className="md-inline-code">
+        {part.slice(1, -1)}
+      </code>
+    ) : (
+      part
+    ),
+  );
+}
 
 export interface LinkPreviewCardProps {
   preview: LinkPreview;
@@ -224,13 +238,15 @@ export function LinkPreviewCard({
             {preview.fields && preview.fields.length > 0 ? (
               <div className="unfurl-fields">
                 {preview.fields.slice(0, 4).map((field, idx) => (
-                  <span key={idx} className="unfurl-field-chip">
+                  <span key={idx} className="unfurl-field-chip" title={field}>
                     {field}
                   </span>
                 ))}
               </div>
             ) : (
-              preview.text && <p className="composer-unfurl-desc">{preview.text}</p>
+              preview.text && (
+                <p className="composer-unfurl-desc">{renderInlineCodeText(preview.text)}</p>
+              )
             )}
 
             {missingThumbnail && (
@@ -332,12 +348,12 @@ export function LinkPreviewCard({
             )}
           </div>
 
-          {preview.text && <p className="unfurl-desc">{preview.text}</p>}
+          {preview.text && <p className="unfurl-desc">{renderInlineCodeText(preview.text)}</p>}
 
           {preview.fields && preview.fields.length > 0 && (
             <div className="unfurl-fields">
               {preview.fields.map((field, idx) => (
-                <span key={idx} className="unfurl-field-chip">
+                <span key={idx} className="unfurl-field-chip" title={field}>
                   {field}
                 </span>
               ))}

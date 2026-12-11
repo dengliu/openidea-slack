@@ -1967,9 +1967,8 @@ textarea:focus-visible {
   font-family: var(--font-mono);
   font-size: 10.5px;
   max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .provider-auth-card {

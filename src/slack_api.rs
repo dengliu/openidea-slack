@@ -909,6 +909,11 @@ pub fn link_preview_to_slack_attachment(preview: &crate::model::LinkPreview) -> 
     }
     let author_parts: Vec<&str> = [
         preview
+            .site_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        preview
             .badge
             .as_deref()
             .map(str::trim)
@@ -944,6 +949,9 @@ pub fn link_preview_to_slack_attachment(preview: &crate::model::LinkPreview) -> 
         .filter(|s| s.starts_with("https://"))
     {
         obj.insert("thumb_url".into(), Value::String(thumb.to_owned()));
+        if thumb.contains("avatars.githubusercontent.com") {
+            obj.insert("author_icon".into(), Value::String(thumb.to_owned()));
+        }
     }
     if let Some(img) = preview
         .image_url

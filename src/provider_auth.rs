@@ -2810,11 +2810,35 @@ fn clean_excerpt(raw: Option<&str>, max_chars: usize) -> Option<String> {
     if text.is_empty() {
         return None;
     }
-    // Collapse consecutive whitespace and strip leading HTML comments / markdown image tags.
+    // Collapse consecutive whitespace, skip boilerplate section headings (`## Summary`,
+    // `### Description`, etc.), and strip markdown heading prefixes / HTML comments / images.
     let collapsed: String = text
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty() && !l.starts_with("<!--") && !l.starts_with("!["))
+        .filter_map(|l| {
+            let trimmed_heading = l.trim_start_matches('#').trim();
+            if l.starts_with('#')
+                && matches!(
+                    trimmed_heading.to_ascii_lowercase().trim_end_matches(':'),
+                    "summary"
+                        | "description"
+                        | "overview"
+                        | "context"
+                        | "background"
+                        | "changes"
+                        | "what"
+                        | "why"
+                )
+            {
+                return None;
+            }
+            let cleaned = trimmed_heading
+                .trim_start_matches("- ")
+                .trim_start_matches("* ")
+                .trim();
+            (!cleaned.is_empty()).then_some(cleaned)
+        })
         .collect::<Vec<_>>()
         .join(" ");
     if collapsed.is_empty() {

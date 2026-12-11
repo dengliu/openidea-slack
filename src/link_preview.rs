@@ -162,18 +162,43 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
             {
                 continue;
             }
+            let site_name = clean_opt(att["service_name"].as_str()).or_else(|| {
+                att["is_app_unfurl"]
+                    .as_bool()
+                    .filter(|&b| b)
+                    .and_then(|_| url_host(url).map(str::to_owned))
+            });
+            let mut author_name = clean_opt(att["author_name"].as_str());
+            let mut badge: Option<String> = None;
+            if let Some(ref site) = site_name
+                && let Some(ref auth) = author_name
+            {
+                let prefix = format!("{site} · ");
+                if let Some(rest) = auth.strip_prefix(&prefix) {
+                    author_name = (!rest.is_empty()).then(|| rest.to_owned());
+                }
+            }
+            if let Some(ref auth) = author_name {
+                for status in ["Open", "Merged", "Closed", "Draft"] {
+                    let prefix = format!("{status} · ");
+                    if let Some(rest) = auth.strip_prefix(&prefix) {
+                        badge = Some(status.to_owned());
+                        author_name = (!rest.is_empty()).then(|| rest.to_owned());
+                        break;
+                    } else if auth == status {
+                        badge = Some(status.to_owned());
+                        author_name = None;
+                        break;
+                    }
+                }
+            }
             out.push(LinkPreview {
                 url: url.to_owned(),
                 title,
                 text,
-                site_name: clean_opt(att["service_name"].as_str()).or_else(|| {
-                    att["is_app_unfurl"]
-                        .as_bool()
-                        .filter(|&b| b)
-                        .and_then(|_| url_host(url).map(str::to_owned))
-                }),
-                author_name: clean_opt(att["author_name"].as_str()),
-                badge: None,
+                site_name,
+                author_name,
+                badge,
                 fields,
                 color: normalize_color(att["color"].as_str()),
                 footer,
