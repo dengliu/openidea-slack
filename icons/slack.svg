@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none">
-  <rect x="1" y="4.5" width="6.5" height="3" rx="1.5" fill="#36C5F0"/>
-  <path d="M6 1a1.5 1.5 0 1 0 0 3h1.5V2.5A1.5 1.5 0 0 0 6 1Z" fill="#36C5F0"/>
-  <rect x="8.5" y="1" width="3" height="6.5" rx="1.5" fill="#2EB67D"/>
-  <path d="M15 6a1.5 1.5 0 0 0-3 0v1.5h1.5A1.5 1.5 0 0 0 15 6Z" fill="#2EB67D"/>
-  <rect x="8.5" y="8.5" width="6.5" height="3" rx="1.5" fill="#ECB22E"/>
-  <path d="M10 15a1.5 1.5 0 0 0 0-3H8.5v1.5A1.5 1.5 0 0 0 10 15Z" fill="#ECB22E"/>
-  <rect x="4.5" y="8.5" width="3" height="6.5" rx="1.5" fill="#E01E5A"/>
-  <path d="M1 10a1.5 1.5 0 0 0 3 0V8.5H2.5A1.5 1.5 0 0 0 1 10Z" fill="#E01E5A"/>
+  <rect x="1.6" y="4.8" width="5.6" height="2.4" rx="1.2" stroke="#6C707E" stroke-width="1.2"/>
+  <path d="M6 1.6a1.2 1.2 0 1 0 0 2.4h1.2V2.8A1.2 1.2 0 0 0 6 1.6Z" stroke="#6C707E" stroke-width="1.2" stroke-linejoin="round"/>
+  <rect x="8.8" y="1.6" width="2.4" height="5.6" rx="1.2" stroke="#6C707E" stroke-width="1.2"/>
+  <path d="M14.4 6a1.2 1.2 0 1 0-2.4 0v1.2h1.2A1.2 1.2 0 0 0 14.4 6Z" stroke="#6C707E" stroke-width="1.2" stroke-linejoin="round"/>
+  <rect x="8.8" y="8.8" width="5.6" height="2.4" rx="1.2" stroke="#6C707E" stroke-width="1.2"/>
+  <path d="M10 14.4a1.2 1.2 0 1 0 0-2.4H8.8v1.2a1.2 1.2 0 0 0 1.2 1.2Z" stroke="#6C707E" stroke-width="1.2" stroke-linejoin="round"/>
+  <rect x="4.8" y="8.8" width="2.4" height="5.6" rx="1.2" stroke="#6C707E" stroke-width="1.2"/>
+  <path d="M1.6 10a1.2 1.2 0 1 0 2.4 0V8.8H2.8A1.2 1.2 0 0 0 1.6 10Z" stroke="#6C707E" stroke-width="1.2" stroke-linejoin="round"/>
 </svg>
