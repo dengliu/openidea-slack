@@ -765,6 +765,8 @@ pub struct TabSnapshot {
     pub mention_candidates: Vec<UserView>,
     #[serde(default)]
     pub chat_font_size: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scroll_to_ts: Option<String>,
     pub last_error: Option<String>,
     #[serde(default)]
     pub auth_expired: bool,

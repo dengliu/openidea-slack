@@ -828,6 +828,37 @@ pub fn fetch_history(
     Ok(msgs)
 }
 
+/// Fetches a small history window ending at and including `latest_ts` (`conversations.history`
+/// with `latest` + `inclusive=true`) so jumping from an older thread back to its parent channel
+/// can scroll straight to the thread root even if it fell outside the latest cached page.
+#[allow(clippy::too_many_arguments)]
+pub fn fetch_history_around_ts(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+    latest_ts: &str,
+    limit: u32,
+    users: &BTreeMap<String, UserProfile>,
+    current_user_id: &str,
+    team_url: &str,
+) -> Result<Vec<Message>, SlackApiError> {
+    let limit_str = limit.clamp(1, 50).to_string();
+    let params = [
+        ("channel", channel_id),
+        ("latest", latest_ts),
+        ("inclusive", "true"),
+        ("limit", limit_str.as_str()),
+    ];
+    let v = get_query(
+        workspace_host,
+        "conversations.history",
+        SECRET_USER_TOKEN,
+        &params,
+    )?;
+    let mut msgs = parse_messages(channel_id, &v["messages"], users, current_user_id, team_url);
+    msgs.sort_by(|a, b| a.ts.cmp(&b.ts));
+    Ok(msgs)
+}
+
 /// Fetches a thread's parent message and replies (`conversations.replies`), optionally
 /// returning only replies newer than `oldest` (`ts > oldest`) alongside the parent message.
 #[allow(clippy::too_many_arguments)]

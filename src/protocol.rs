@@ -128,6 +128,11 @@ pub enum TabCommand {
         #[serde(default = "default_true")]
         split: bool,
     },
+    OpenParentChannel {
+        channel_id: String,
+        #[serde(default)]
+        message_ts: Option<String>,
+    },
     ToggleReaction {
         ts: String,
         name: String,
@@ -254,6 +259,7 @@ pub enum SidebarOutbound {
 )]
 pub enum TabOutbound {
     State { snapshot: Box<TabSnapshot> },
+    ScrollToMessage { ts: String },
     SelectionAttached { snippet: String },
     LinkPreview { preview: Box<LinkPreview> },
     LinkPreviewUnavailable { url: String },

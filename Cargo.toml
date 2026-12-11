@@ -10,6 +10,11 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+# Enabled when building against OpenIDEA with TabPlacement::SplitLeft (PR #9694).
+openidea-split-left = []
+
 [dependencies]
 openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", branch = "main" }
 serde = { version = "1", features = ["derive"] }

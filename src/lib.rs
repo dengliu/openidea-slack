@@ -65,6 +65,21 @@ impl SlackPlugin {
         key: &ConversationKey,
         focus: bool,
         split: bool,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        let placement = if split {
+            TabPlacement::SplitRight
+        } else {
+            TabPlacement::Active
+        };
+        self.open_conversation_tab_with_placement(key, focus, placement, ctx)
+    }
+
+    pub fn open_conversation_tab_with_placement(
+        &mut self,
+        key: &ConversationKey,
+        focus: bool,
+        placement: TabPlacement,
         _ctx: &Invocation,
     ) -> Result<(), Error> {
         self.state.ensure_loaded();
@@ -91,11 +106,7 @@ impl SlackPlugin {
         tab.badge = Some(self.state.tab_badge_for(&key_str));
         tab.badge_tooltip = self.state.tab_badge_tooltip(&key_str);
         tab.focus = focus;
-        tab.placement = if split {
-            TabPlacement::SplitRight
-        } else {
-            TabPlacement::Active
-        };
+        tab.placement = placement;
 
         host::open_web_tab(&tab)?;
         self.state.open_tabs.insert(key_str.clone());
@@ -136,6 +147,138 @@ impl SlackPlugin {
         self.push_sidebar_snapshot();
         self.refresh_chrome();
         self.schedule_polls();
+        Ok(())
+    }
+
+    /// Jumps from a Thread tab back to its parent Channel/DM tab on the immediate left
+    /// (opening/splitting left if closed or relocating via `TabPlacement::SplitLeft` when enabled),
+    /// ensuring the thread root message `message_ts` is cached (fetching a history window around
+    /// `message_ts` if it scrolled out of the latest cached page) and scrolling/highlighting it.
+    pub fn open_parent_channel_at_message(
+        &mut self,
+        channel_id: &str,
+        message_ts: Option<&str>,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        let parent_key = self
+            .state
+            .persisted
+            .conversations
+            .get(channel_id)
+            .map(crate::model::Conversation::key)
+            .unwrap_or_else(|| {
+                if channel_id.starts_with('D') {
+                    ConversationKey::dm(channel_id, false)
+                } else {
+                    ConversationKey::channel(channel_id, channel_id.starts_with('G'))
+                }
+            });
+        let parent_key_str = parent_key.as_key_string();
+        let already_visible = self.state.visible_tabs.contains(&parent_key_str);
+
+        if let Some(ts) = message_ts.filter(|s| !s.trim().is_empty()) {
+            let mut has_target = self
+                .state
+                .persisted
+                .messages
+                .get(&parent_key_str)
+                .is_some_and(|list| list.iter().any(|m| m.ts == ts));
+
+            // If we already cached the thread root inside `th:{channel_id}:{ts}`, seed it first.
+            if !has_target {
+                let th_key_str = ConversationKey::thread(channel_id, ts).as_key_string();
+                if let Some(root_msg) = self
+                    .state
+                    .persisted
+                    .messages
+                    .get(&th_key_str)
+                    .and_then(|list| list.iter().find(|m| m.ts == ts))
+                    .cloned()
+                {
+                    self.state.merge_messages_preserving_ts(
+                        &parent_key,
+                        vec![root_msg],
+                        Some(ts),
+                    );
+                    has_target = true;
+                }
+            }
+
+            // If still missing (or we want surrounding channel context for an older thread),
+            // fetch a small history window ending at `ts` (`inclusive=true`).
+            if !has_target
+                && !self.state.persisted.demo_mode
+                && self.state.is_authenticated()
+            {
+                let effective_host = self.workspace_host().map(str::to_owned);
+                let current_user = self
+                    .state
+                    .persisted
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.user_id.clone())
+                    .unwrap_or_default();
+                let team_url = self
+                    .state
+                    .persisted
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.team_url.clone())
+                    .unwrap_or_else(|| "https://slack.com".into());
+                if let Ok(mut window_msgs) = slack_api::fetch_history_around_ts(
+                    effective_host.as_deref(),
+                    channel_id,
+                    ts,
+                    20,
+                    &self.state.persisted.users,
+                    &current_user,
+                    &team_url,
+                ) {
+                    let mut uids = Vec::new();
+                    for msg in &mut window_msgs {
+                        if let Some(u) = self.state.persisted.users.get(&msg.user_id) {
+                            msg.author_name = u.display_name.clone();
+                            uids.push(u.id.clone());
+                        }
+                    }
+                    self.hydrate_avatars(&uids, 8);
+                    let emoji_names = self.state.collect_emoji_names_for_messages(&window_msgs);
+                    self.hydrate_custom_emojis(emoji_names, 12);
+                    if self.state.merge_messages_preserving_ts(
+                        &parent_key,
+                        window_msgs,
+                        Some(ts),
+                    ) {
+                        self.state.save();
+                    }
+                }
+            }
+
+            self.state
+                .pending_scroll_ts
+                .insert(parent_key_str.clone(), ts.to_owned());
+        }
+
+        #[cfg(feature = "openidea-split-left")]
+        let placement = TabPlacement::SplitLeft;
+        #[cfg(not(feature = "openidea-split-left"))]
+        let placement = TabPlacement::Active;
+
+        self.open_conversation_tab_with_placement(&parent_key, true, placement, ctx)?;
+
+        // Also send an explicit ScrollToMessage command so an already-mounted channel tab
+        // scrolls & flashes immediately even when `TabCommand::Ready` does not re-fire.
+        if let Some(ts) = message_ts.filter(|s| !s.trim().is_empty()) {
+            if let Ok(json) = serde_json::to_string(&TabOutbound::ScrollToMessage {
+                ts: ts.to_owned(),
+            }) {
+                let _ = host::post_tab_message(parent_key.tab_id(), &parent_key_str, &json);
+            }
+            if already_visible {
+                self.state.pending_scroll_ts.remove(&parent_key_str);
+            }
+        }
         Ok(())
     }
 
@@ -2588,6 +2731,8 @@ impl SlackPlugin {
                 // Cache-first: ALWAYS push the cached snapshot IMMEDIATELY so the tab renders
                 // locally cached messages in <10ms instead of blocking on "Loading conversation…".
                 self.push_tab_snapshot(key);
+                // Consume any one-shot scroll target now that it has been delivered in the snapshot.
+                self.state.pending_scroll_ts.remove(&key_str);
 
                 if !self.state.persisted.demo_mode && self.state.is_authenticated() {
                     let mut updated = false;
@@ -2751,6 +2896,12 @@ impl SlackPlugin {
             } => {
                 let th_key = ConversationKey::thread(channel_id, thread_ts);
                 self.open_conversation_tab(&th_key, true, split, ctx)?;
+            }
+            TabCommand::OpenParentChannel {
+                channel_id,
+                message_ts,
+            } => {
+                self.open_parent_channel_at_message(&channel_id, message_ts.as_deref(), ctx)?;
             }
             TabCommand::ToggleReaction { ts, name, add } => {
                 if !self.state.persisted.demo_mode && self.state.is_authenticated() {

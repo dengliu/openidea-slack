@@ -150,6 +150,8 @@ pub struct SlackState {
     pub custom_emojis_fetched: bool,
     pub visible_tabs: BTreeSet<String>,
     pub active_tab_key: Option<String>,
+    /// One-shot target message timestamp to scroll/highlight when a tab next renders or mounts.
+    pub pending_scroll_ts: BTreeMap<String, String>,
     pub last_error: Option<String>,
     pub auth_expired: bool,
     pub rate_limited_hint: Option<String>,
@@ -929,6 +931,15 @@ impl SlackState {
     }
 
     pub fn merge_messages(&mut self, key: &ConversationKey, incoming: Vec<Message>) -> bool {
+        self.merge_messages_preserving_ts(key, incoming, None)
+    }
+
+    pub fn merge_messages_preserving_ts(
+        &mut self,
+        key: &ConversationKey,
+        incoming: Vec<Message>,
+        preserve_ts: Option<&str>,
+    ) -> bool {
         let key_str = key.as_key_string();
         let list = self.persisted.messages.entry(key_str.clone()).or_default();
         let mut changed = false;
@@ -956,7 +967,20 @@ impl SlackState {
             list.sort_by(|a, b| a.ts.cmp(&b.ts));
             if list.len() > MAX_CACHED_MESSAGES_PER_KEY {
                 let drop_count = list.len() - MAX_CACHED_MESSAGES_PER_KEY;
-                list.drain(0..drop_count);
+                if let Some(target_ts) = preserve_ts
+                    && let Some(pos) = list.iter().position(|m| m.ts == target_ts)
+                    && pos < drop_count
+                {
+                    // Keep the jumped-to thread root message (and a small slice before it) while
+                    // still capping memory by trimming the middle gap between it and recent history.
+                    let keep_head = (pos + 1).min(drop_count);
+                    let trim_end = (keep_head + drop_count).min(list.len());
+                    if keep_head < trim_end {
+                        list.drain(keep_head..trim_end);
+                    }
+                } else {
+                    list.drain(0..drop_count);
+                }
             }
         }
 
@@ -1714,6 +1738,7 @@ impl SlackState {
             custom_emojis,
             mention_candidates,
             chat_font_size: self.persisted.tab_font_sizes.get(&key_str).copied(),
+            scroll_to_ts: self.pending_scroll_ts.get(&key_str).cloned(),
             last_error: self.last_error.clone(),
             auth_expired: self.auth_expired,
         }

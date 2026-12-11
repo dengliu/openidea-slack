@@ -705,6 +705,40 @@ textarea:focus-visible {
   font-weight: 600;
   color: var(--fg-strong);
   font-size: 13.5px;
+  min-width: 0;
+}
+
+.chat-header-jump-btn {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-header-jump-btn > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chat-header-channel-prefix {
+  flex-shrink: 0;
+  color: var(--link);
+}
+
+.chat-header-jump-btn:hover .chat-header-channel-prefix {
+  text-decoration: underline;
 }
 
 .chat-header-sub {
@@ -713,6 +747,22 @@ textarea:focus-visible {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.chat-header-sub-btn {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  margin: 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.chat-header-sub-btn:hover {
+  color: var(--link);
+  text-decoration: underline;
 }
 
 .chat-header-actions {
@@ -961,6 +1011,23 @@ textarea:focus-visible {
 .msg.mention {
   background: color-mix(in srgb, var(--accent) 8%, transparent);
   border-left: 2px solid var(--accent);
+}
+
+@keyframes msg-jump-flash {
+  0% {
+    background: color-mix(in srgb, var(--accent) 26%, transparent);
+  }
+  70% {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  100% {
+    background: color-mix(in srgb, var(--accent) 0%, transparent);
+  }
+}
+
+.msg.jump-highlight {
+  border-left: 3px solid var(--accent);
+  animation: msg-jump-flash 2.4s ease-out forwards;
 }
 
 .msg-avatar {

@@ -4441,3 +4441,118 @@ fn scenario_27_chat_custom_workspace_emojis_and_aliases() {
         Some("alias:pray")
     );
 }
+
+#[test]
+fn scenario_28_thread_jump_to_parent_channel_and_scroll_to_message() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-jump-token");
+
+    let fetched_window = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fetched_window_c = fetched_window.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_STOR", "name": "storage-internal", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") && req.url.contains("latest=1765000001.000100")
+        {
+            assert!(req.url.contains("inclusive=true"), "{}", req.url);
+            fetched_window_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [{
+                    "ts": "1765000001.000100",
+                    "user": "U_ME",
+                    "text": "Older thread root scrolled out of latest page",
+                    "reply_count": 3
+                }]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [{
+                    "ts": "1766000099.000900",
+                    "user": "U_ME",
+                    "text": "Recent channel message"
+                }]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Thread tab sends `openParentChannel` for an older thread root not yet in the channel cache.
+    plugin
+        .handle(
+            "thread",
+            ViewEvent::from_tab_message(
+                "th:C_STOR:1765000001.000100",
+                r#"{"op":"openParentChannel","channelId":"C_STOR","messageTs":"1765000001.000100"}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+
+    // 1. Fetched the history window around `1765000001.000100` and merged it into `ch:C_STOR`.
+    assert!(fetched_window.load(std::sync::atomic::Ordering::SeqCst));
+    let ch_key = ConversationKey::channel("C_STOR", false);
+    let snap = plugin.state.tab_snapshot(&ch_key);
+    assert!(
+        snap.messages.iter().any(|m| m.ts == "1765000001.000100"),
+        "{:?}",
+        snap.messages
+    );
+    assert_eq!(snap.scroll_to_ts.as_deref(), Some("1765000001.000100"));
+
+    // 2. Parent channel tab was opened and sent a ScrollToMessage envelope.
+    assert!(host.web_tabs().contains_key(&("channel".into(), "ch:C_STOR".into())));
+    let tab_msgs = host.tab_messages();
+    assert!(tab_msgs.iter().any(|(tid, k, payload)| {
+        tid == "channel"
+            && k == "ch:C_STOR"
+            && payload.contains("\"scrollToMessage\"")
+            && payload.contains("1765000001.000100")
+    }));
+
+    // 3. Once the channel tab fires `TabCommand::Ready`, `pending_scroll_ts` is consumed so later
+    //    background refreshes don't jump back again.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message("ch:C_STOR", r#"{"op":"ready"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(plugin.state.tab_snapshot(&ch_key).scroll_to_ts, None);
+}

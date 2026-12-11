@@ -986,4 +986,92 @@ describe("ChatApp", () => {
     expect(screen.getAllByText("🙏")).toHaveLength(2);
     expect(screen.getAllByText("👍🏼")).toHaveLength(2);
   });
+
+  it("jumps from a thread header title/subtitle back to the parent channel and scrolls/highlights the thread root message", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    const { unmount } = render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          tabKey: "th:C_STORAGE:1765392100.000100",
+          tabId: "thread",
+          kind: "thread",
+          channelId: "C_STORAGE",
+          channelName: "#storage-internal",
+          threadTs: "1765392100.000100",
+          title: "#storage-internal: Tachyon nightly tests",
+          subtitle: "3 replies in #storage-internal",
+        })}
+      />,
+    );
+
+    const titleJumpBtn = screen.getByRole("button", {
+      name: /#storage-internal\s*:\s*Tachyon nightly tests/,
+    });
+    await user.click(titleJumpBtn);
+    expect(posted).toContainEqual({
+      op: "openParentChannel",
+      channelId: "C_STORAGE",
+      messageTs: "1765392100.000100",
+    });
+
+    const subJumpBtn = screen.getByRole("button", { name: "3 replies in #storage-internal" });
+    await user.click(subJumpBtn);
+    expect(posted.filter((p: any) => p.op === "openParentChannel")).toHaveLength(2);
+    unmount();
+
+    // Parent channel tab receiving `scrollToMessage` scrolls target message into view and highlights it.
+    const { emit } = installBridge();
+    const scrollIntoViewSpy = vi.fn();
+    HTMLElement.prototype.scrollIntoView = scrollIntoViewSpy;
+    const { container } = render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          tabKey: "ch:C_STORAGE",
+          tabId: "channel",
+          kind: "channel",
+          channelId: "C_STORAGE",
+          channelName: "#storage-internal",
+          title: "#storage-internal",
+          messages: [
+            {
+              ts: "1765392100.000100",
+              channelId: "C_STORAGE",
+              threadTs: null,
+              userId: "U_ALEX",
+              authorName: "Bingyu Shen",
+              text: "Tachyon nightly tests and release qualification",
+              replyCount: 3,
+              reactions: [],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+            },
+            {
+              ts: "1765399999.000900",
+              channelId: "C_STORAGE",
+              threadTs: null,
+              userId: "U_ME",
+              authorName: "Deng Liu",
+              text: "Latest message much later",
+              replyCount: 0,
+              reactions: [],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+            },
+          ],
+        })}
+      />,
+    );
+
+    scrollIntoViewSpy.mockClear();
+    emit({ type: "scrollToMessage", ts: "1765392100.000100" });
+
+    await vi.waitFor(() => {
+      const targetArticle = container.querySelector('article[data-msg-ts="1765392100.000100"]');
+      expect(targetArticle).toHaveClass("jump-highlight");
+    });
+    expect(scrollIntoViewSpy).toHaveBeenCalledWith({ behavior: "smooth", block: "center" });
+  });
 });

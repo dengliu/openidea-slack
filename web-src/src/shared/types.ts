@@ -269,6 +269,7 @@ export interface TabSnapshot {
   customEmojis?: Record<string, string>;
   mentionCandidates?: UserView[];
   chatFontSize?: number | null;
+  scrollToTs?: string | null;
   lastError?: string | null;
   authExpired?: boolean;
 }

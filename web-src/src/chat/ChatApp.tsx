@@ -217,6 +217,14 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [editingMsgTs, setEditingMsgTs] = useState<string | null>(null);
   const [deletingMsgTs, setDeletingMsgTs] = useState<string | null>(null);
   const [copiedLinkTs, setCopiedLinkTs] = useState<string | null>(null);
+  const [scrollTarget, setScrollTarget] = useState<{ ts: string; seq: number } | null>(() =>
+    initialSnapshot?.scrollToTs ? { ts: initialSnapshot.scrollToTs, seq: 1 } : null,
+  );
+  const [highlightedMsgTs, setHighlightedMsgTs] = useState<string | null>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const scrollTargetRef = useRef(scrollTarget);
+  scrollTargetRef.current = scrollTarget;
+  const streamRef = useRef<HTMLDivElement>(null);
   const [composerPreviews, setComposerPreviews] = useState<Record<string, LinkPreview>>({});
   const [loadingPreviewKeys, setLoadingPreviewKeys] = useState<Set<string>>(() => new Set());
   const [unavailablePreviewKeys, setUnavailablePreviewKeys] = useState<Set<string>>(() => new Set());
@@ -473,6 +481,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         const msg = JSON.parse(raw) as {
           type?: string;
           snapshot?: TabSnapshot;
+          ts?: string;
           snippet?: string;
           preview?: LinkPreview;
           state?: ProviderAuthState;
@@ -498,6 +507,15 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
             }
           }
           setErrorBanner(msg.snapshot.lastError ?? null);
+          if (msg.snapshot.scrollToTs) {
+            const targetTs = msg.snapshot.scrollToTs;
+            setFindQuery("");
+            setScrollTarget((prev) => ({ ts: targetTs, seq: (prev?.seq ?? 0) + 1 }));
+          }
+        } else if (msg.type === "scrollToMessage" && typeof msg.ts === "string") {
+          const targetTs = msg.ts;
+          setFindQuery("");
+          setScrollTarget((prev) => ({ ts: targetTs, seq: (prev?.seq ?? 0) + 1 }));
         } else if (msg.type === "selectionAttached" && typeof msg.snippet === "string") {
           const ed = editorRef.current;
           if (ed) {
@@ -697,8 +715,56 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   }, [stepChatFontSize]);
 
   useEffect(() => {
+    if (scrollTargetRef.current) return;
     streamEndRef.current?.scrollIntoView?.({ block: "end" });
   }, [snapshot?.messages.length]);
+
+  // Jump to and briefly highlight a target message (e.g. clicking a thread header's parent channel).
+  useEffect(() => {
+    if (!scrollTarget || !snapshot) return;
+    const container = streamRef.current;
+    if (!container) return;
+    const nodes = container.querySelectorAll<HTMLElement>("article[data-msg-ts]");
+    let match: HTMLElement | null = null;
+    for (const el of nodes) {
+      if (el.getAttribute("data-msg-ts") === scrollTarget.ts) {
+        match = el;
+        break;
+      }
+    }
+    if (!match) return;
+
+    const targetEl = match;
+    const scrollNow = () => {
+      if (typeof container.scrollTo === "function" && container.scrollHeight > container.clientHeight) {
+        const cRect = container.getBoundingClientRect();
+        const mRect = targetEl.getBoundingClientRect();
+        const targetTop = Math.max(
+          0,
+          container.scrollTop + (mRect.top - cRect.top) - Math.max(16, (cRect.height - mRect.height) / 3),
+        );
+        container.scrollTo({ top: targetTop, behavior: "smooth" });
+      } else {
+        targetEl.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      }
+    };
+    scrollNow();
+    const raf = window.requestAnimationFrame?.(scrollNow);
+
+    setHighlightedMsgTs(scrollTarget.ts);
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    highlightTimerRef.current = window.setTimeout(() => {
+      setHighlightedMsgTs((cur) => (cur === scrollTarget.ts ? null : cur));
+      highlightTimerRef.current = null;
+    }, 2400);
+    setScrollTarget(null);
+
+    return () => {
+      if (raf !== undefined) window.cancelAnimationFrame?.(raf);
+    };
+  }, [scrollTarget, snapshot?.messages]);
 
   // Lazily hydrate channel members when the user triggers `@` mentions.
   useEffect(() => {
@@ -995,7 +1061,31 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         <div className="chat-header-meta">
           <div className="chat-header-title">
             {headerIcon}
-            <span>{snapshot.title}</span>
+            {isThread ? (
+              <button
+                type="button"
+                className="chat-header-jump-btn"
+                title={`Jump to thread in ${snapshot.channelName}`}
+                onClick={() =>
+                  send({
+                    op: "openParentChannel",
+                    channelId: snapshot.channelId,
+                    messageTs: snapshot.threadTs ?? null,
+                  })
+                }
+              >
+                {snapshot.channelName && snapshot.title.startsWith(snapshot.channelName) ? (
+                  <>
+                    <span className="chat-header-channel-prefix">{snapshot.channelName}</span>
+                    <span>{snapshot.title.slice(snapshot.channelName.length)}</span>
+                  </>
+                ) : (
+                  <span>{snapshot.title}</span>
+                )}
+              </button>
+            ) : (
+              <span>{snapshot.title}</span>
+            )}
             {snapshot.online !== null && snapshot.online !== undefined && (
               <span
                 className={`dot ${snapshot.online ? "online" : "offline"}`}
@@ -1017,7 +1107,25 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
             )}
             {snapshot.demoMode && <span className="pill warning">Demo</span>}
           </div>
-          {snapshot.subtitle && <div className="chat-header-sub">{snapshot.subtitle}</div>}
+          {snapshot.subtitle &&
+            (isThread ? (
+              <button
+                type="button"
+                className="chat-header-sub chat-header-sub-btn"
+                title={`Jump to thread in ${snapshot.channelName}`}
+                onClick={() =>
+                  send({
+                    op: "openParentChannel",
+                    channelId: snapshot.channelId,
+                    messageTs: snapshot.threadTs ?? null,
+                  })
+                }
+              >
+                {snapshot.subtitle}
+              </button>
+            ) : (
+              <div className="chat-header-sub">{snapshot.subtitle}</div>
+            ))}
         </div>
 
         <div className="chat-header-actions">
@@ -1118,7 +1226,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         </div>
       )}
 
-      <div className="chat-stream" role="log" aria-label={snapshot.title}>
+      <div className="chat-stream" ref={streamRef} role="log" aria-label={snapshot.title}>
         {filteredMessages.length === 0 ? (
           <div className="empty-state">
             {findQuery ? "No messages match your filter." : "No messages in this conversation yet."}
@@ -1135,6 +1243,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               customEmojis={customEmojis}
               providerAuths={providerAuths}
               isThreadTab={isThread}
+              isHighlighted={highlightedMsgTs === msg.ts}
               reactionPickerOpen={reactionPickerTs === msg.ts}
               moreMenuOpen={moreMenuTs === msg.ts}
               isEditing={editingMsgTs === msg.ts}
@@ -1677,6 +1786,7 @@ function MessageRow({
   customEmojis,
   providerAuths,
   isThreadTab,
+  isHighlighted,
   reactionPickerOpen,
   moreMenuOpen,
   isEditing,
@@ -1704,6 +1814,7 @@ function MessageRow({
   customEmojis: Record<string, string>;
   providerAuths: Record<string, ProviderAuthState>;
   isThreadTab: boolean;
+  isHighlighted?: boolean;
   reactionPickerOpen: boolean;
   moreMenuOpen: boolean;
   isEditing: boolean;
@@ -1764,7 +1875,8 @@ function MessageRow({
 
   return (
     <article
-      className={`msg ${msg.mentionsMe ? "mention" : ""} ${actionsOpen ? "actions-open" : ""} ${isEditing ? "editing" : ""}`}
+      data-msg-ts={msg.ts}
+      className={`msg ${msg.mentionsMe ? "mention" : ""} ${isHighlighted ? "jump-highlight" : ""} ${actionsOpen ? "actions-open" : ""} ${isEditing ? "editing" : ""}`}
     >
       {!isEditing && (
         <div className="msg-hover-bar" role="toolbar" aria-label="Message actions">
