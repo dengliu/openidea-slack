@@ -32,10 +32,11 @@ pub struct WidgetSpec {
     pub unit_hint: Option<String>,
 }
 
-/// Finds the focused widget (via `tile_focus=<id>`) or first chartable widget inside a
-/// Datadog dashboard JSON payload, resolving `$template_var` placeholders from the URL and defaults.
+/// Finds the focused widget (via `tile_focus=<id>` or `fullscreen_widget=<id>`) or first chartable
+/// widget inside a Datadog dashboard JSON payload, resolving `$template_var` placeholders.
 pub fn extract_dashboard_widget(url: &str, dashboard: &Value) -> Option<WidgetSpec> {
-    let tile_focus = extract_query_param(url, "tile_focus");
+    let tile_focus = extract_query_param(url, "tile_focus")
+        .or_else(|| extract_query_param(url, "fullscreen_widget"));
     let widgets = dashboard["widgets"].as_array()?;
     let chosen = if let Some(ref focus_id) = tile_focus {
         find_widget_by_id(widgets, focus_id).or_else(|| find_first_chart_widget(widgets))
@@ -382,8 +383,12 @@ fn parse_marker_value(s: &str) -> Option<f64> {
 }
 
 pub fn extract_time_range_sec(url: &str) -> (i64, i64) {
-    let to_raw = extract_query_param(url, "to_ts").and_then(|s| s.parse::<i64>().ok());
-    let from_raw = extract_query_param(url, "from_ts").and_then(|s| s.parse::<i64>().ok());
+    let to_raw = extract_query_param(url, "fullscreen_end_ts")
+        .or_else(|| extract_query_param(url, "to_ts"))
+        .and_then(|s| s.parse::<i64>().ok());
+    let from_raw = extract_query_param(url, "fullscreen_start_ts")
+        .or_else(|| extract_query_param(url, "from_ts"))
+        .and_then(|s| s.parse::<i64>().ok());
     let norm = |ts: i64| -> i64 { if ts > 100_000_000_000 { ts / 1000 } else { ts } };
     match (from_raw, to_raw) {
         (Some(f), Some(t)) => {
@@ -395,8 +400,28 @@ pub fn extract_time_range_sec(url: &str) -> (i64, i64) {
     }
 }
 
+fn prop_accepts_type(prop: &Value, expected: &str) -> bool {
+    if prop["type"].as_str() == Some(expected) {
+        return true;
+    }
+    if let Some(arr) = prop["type"].as_array()
+        && arr.iter().any(|t| t.as_str() == Some(expected))
+    {
+        return true;
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(arr) = prop[key].as_array()
+            && arr.iter().any(|sub| sub["type"].as_str() == Some(expected))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Builds exact `get_datadog_metric` MCP tool arguments by inspecting the tool's live JSON Schema
-/// returned by `tools/list`, supporting integer epoch seconds/ms, ISO-8601 strings, and `query`/`queries`.
+/// returned by `tools/list`, supporting `queries` (array of strings or objects), `query`,
+/// `response_format`, `context`, and ISO-8601 / epoch-ms / epoch-s timestamps.
 pub fn build_metric_tool_args(
     tool_schema: Option<&Value>,
     query: &str,
@@ -409,45 +434,95 @@ pub fn build_metric_tool_args(
         .and_then(|p| p.as_object());
 
     if let Some(props) = props {
-        // 1. Query field
-        if let Some((qk, qprop)) = props.iter().find(|(k, _)| {
-            matches!(
-                k.as_str(),
-                "query" | "metric_query" | "queries" | "q" | "formula"
-            )
-        }) {
-            let is_array = qprop["type"].as_str() == Some("array");
-            if is_array {
-                map.insert(qk.clone(), serde_json::json!([query]));
+        // 1. Optional/required `context` description used by Datadog MCP tools.
+        if props.contains_key("context") {
+            map.insert(
+                "context".into(),
+                Value::String("Fetching timeseries for Slack widget link preview".into()),
+            );
+        }
+
+        // 2. Request timeseries format when supported.
+        if let Some(rf) = props.get("response_format") {
+            let allowed = rf["enum"]
+                .as_array()
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("timeseries")))
+                .unwrap_or(true);
+            if allowed {
+                map.insert("response_format".into(), Value::String("timeseries".into()));
+            }
+        }
+
+        // 3. Query / queries field (handles `string`, `array<string>`, and `array<object>`).
+        let query_entry = props
+            .get_key_value("queries")
+            .or_else(|| props.get_key_value("query"))
+            .or_else(|| props.get_key_value("metric_query"))
+            .or_else(|| props.get_key_value("q"))
+            .or_else(|| props.get_key_value("formula"));
+        if let Some((qk, qprop)) = query_entry {
+            if prop_accepts_type(qprop, "array") {
+                let items = &qprop["items"];
+                let item_is_obj = prop_accepts_type(items, "object")
+                    || items
+                        .get("properties")
+                        .and_then(|p| p.as_object())
+                        .is_some();
+                if item_is_obj {
+                    let mut item = serde_json::Map::new();
+                    let iprops = items.get("properties").and_then(|p| p.as_object());
+                    let inner_q_key = iprops
+                        .and_then(|ip| {
+                            ip.keys()
+                                .find(|k| matches!(k.as_str(), "query" | "metric_query" | "q"))
+                                .cloned()
+                        })
+                        .unwrap_or_else(|| "query".into());
+                    item.insert(inner_q_key, Value::String(query.to_owned()));
+                    if iprops.is_some_and(|ip| ip.contains_key("name")) {
+                        item.insert("name".into(), Value::String("q0".into()));
+                    }
+                    if iprops.is_some_and(|ip| ip.contains_key("data_source")) {
+                        item.insert("data_source".into(), Value::String("metrics".into()));
+                    }
+                    map.insert(qk.clone(), Value::Array(vec![Value::Object(item)]));
+                } else {
+                    map.insert(qk.clone(), serde_json::json!([query]));
+                }
             } else {
                 map.insert(qk.clone(), Value::String(query.to_owned()));
             }
         } else {
-            map.insert("query".into(), Value::String(query.to_owned()));
+            map.insert("queries".into(), serde_json::json!([query]));
         }
 
-        // 2. Time range fields (only when we have valid timestamps)
+        // 4. Time range fields (supports `string` ISO-8601, `integer`/`number` ms or s, and `anyOf`).
         if from_sec > 0 && to_sec > from_sec {
             for (k, prop) in props {
                 let kl = k.to_ascii_lowercase();
                 let is_from = matches!(
                     kl.as_str(),
-                    "from" | "from_ts" | "from_time" | "start" | "start_time" | "start_ts"
+                    "from"
+                        | "from_ts"
+                        | "from_time"
+                        | "from_timestamp"
+                        | "start"
+                        | "start_time"
+                        | "start_ts"
                 );
                 let is_to = matches!(
                     kl.as_str(),
-                    "to" | "to_ts" | "to_time" | "end" | "end_time" | "end_ts"
+                    "to" | "to_ts" | "to_time" | "to_timestamp" | "end" | "end_time" | "end_ts"
                 );
                 if !is_from && !is_to {
                     continue;
                 }
                 let ts_sec = if is_from { from_sec } else { to_sec };
-                let ptype = prop["type"].as_str().unwrap_or("");
                 let desc = prop["description"]
                     .as_str()
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                if ptype == "string" {
+                if prop_accepts_type(prop, "string") {
                     map.insert(k.clone(), Value::String(format_iso8601_utc(ts_sec)));
                 } else {
                     let use_ms =
@@ -460,17 +535,18 @@ pub fn build_metric_tool_args(
         return Value::Object(map);
     }
 
-    // Sensible default when schema wasn't fetched.
-    map.insert("query".into(), Value::String(query.to_owned()));
+    // Sensible default matching Datadog's official MCP server (`queries: [...]`, ISO-8601 `from`/`to`).
+    map.insert("queries".into(), serde_json::json!([query]));
     if from_sec > 0 && to_sec > from_sec {
-        map.insert("from".into(), Value::Number(from_sec.into()));
-        map.insert("to".into(), Value::Number(to_sec.into()));
+        map.insert("from".into(), Value::String(format_iso8601_utc(from_sec)));
+        map.insert("to".into(), Value::String(format_iso8601_utc(to_sec)));
     }
     Value::Object(map)
 }
 
 /// Parses timeseries data from a Datadog MCP `get_datadog_metric` JSON-RPC result
-/// (supports Datadog v1 `series[].pointlist`, v2 `data.attributes.{times,values}`, and generic JSON arrays).
+/// (supports Datadog v1 `series[].pointlist`, v2 `data.attributes.{times,values}`,
+/// top-level JSON arrays `[{ scope, points/pointlist/timestamps+values }]`, and embedded JSON in prose).
 pub fn parse_metric_series(rpc: &Value) -> Vec<ChartSeries> {
     let result = match rpc.get("result") {
         Some(r) if r["isError"].as_bool() != Some(true) => r,
@@ -501,7 +577,18 @@ pub fn parse_metric_series(rpc: &Value) -> Vec<ChartSeries> {
                 return series;
             }
         }
-        // Embedded JSON inside markdown code fence or prose.
+        // Try top-level JSON array embedded in prose (e.g. Datadog MCP `... [{ "scope": ..., ... }]`).
+        if let Some(start) = trimmed.find("[{")
+            && let Some(end) = trimmed.rfind(']')
+            && end > start
+            && let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end])
+        {
+            let series = parse_series_from_json(&v);
+            if !series.is_empty() {
+                return series;
+            }
+        }
+        // Try JSON object embedded in prose or code fence.
         if let Some(start) = trimmed.find('{')
             && let Some(end) = trimmed.rfind('}')
             && end > start
@@ -517,56 +604,34 @@ pub fn parse_metric_series(rpc: &Value) -> Vec<ChartSeries> {
     Vec::new()
 }
 
-fn parse_series_from_json(v: &Value) -> Vec<ChartSeries> {
+pub fn parse_series_from_json(v: &Value) -> Vec<ChartSeries> {
     let mut out = Vec::new();
 
-    // Format 1: Datadog v1 `series: [{ display_name / metric / scope / tag_set, pointlist: [[t, v], ...] }]`
+    // Format 0: Top-level JSON array `[{ scope, metric, points/pointlist/timestamps+values }]`
+    // (Datadog MCP `get_datadog_metric` commonly returns this shape!).
+    if let Some(arr) = v.as_array() {
+        for item in arr {
+            if let Some(s) = parse_single_series_obj(item) {
+                out.push(s);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // Format 1: Datadog v1 / wrapped `series` / `timeseries` / `data` array of series objects.
     let series_arr = v["series"]
         .as_array()
+        .or_else(|| v["timeseries"].as_array())
         .or_else(|| v["data"]["series"].as_array())
-        .or_else(|| v["result"]["series"].as_array());
+        .or_else(|| v["result"]["series"].as_array())
+        .or_else(|| v["results"].as_array())
+        .or_else(|| v["data"].as_array());
     if let Some(arr) = series_arr {
         for s in arr {
-            let label = series_label_from_obj(s);
-            let pts_raw = s["pointlist"]
-                .as_array()
-                .or_else(|| s["points"].as_array())
-                .or_else(|| s["values"].as_array());
-            if let Some(pts) = pts_raw {
-                let mut points = Vec::new();
-                for (idx, p) in pts.iter().enumerate() {
-                    if let Some(pair) = p.as_array()
-                        && pair.len() >= 2
-                        && let (Some(t), Some(val)) = (pair[0].as_f64(), pair[1].as_f64())
-                        && val.is_finite()
-                    {
-                        points.push((normalize_ts_sec_f64(t), val));
-                    } else if let Some(obj) = p.as_object()
-                        && let Some(val) = obj
-                            .get("value")
-                            .or_else(|| obj.get("val"))
-                            .or_else(|| obj.get("y"))
-                            .and_then(|x| x.as_f64())
-                        && val.is_finite()
-                    {
-                        let t = obj
-                            .get("timestamp")
-                            .or_else(|| obj.get("ts"))
-                            .or_else(|| obj.get("time"))
-                            .or_else(|| obj.get("x"))
-                            .and_then(|x| x.as_f64())
-                            .map(normalize_ts_sec_f64)
-                            .unwrap_or(idx as f64);
-                        points.push((t, val));
-                    } else if let Some(val) = p.as_f64()
-                        && val.is_finite()
-                    {
-                        points.push((idx as f64, val));
-                    }
-                }
-                if !points.is_empty() {
-                    out.push(ChartSeries { label, points });
-                }
+            if let Some(parsed) = parse_single_series_obj(s) {
+                out.push(parsed);
             }
         }
         if !out.is_empty() {
@@ -580,7 +645,10 @@ fn parse_series_from_json(v: &Value) -> Vec<ChartSeries> {
         .and_then(|d| d.get("attributes"))
         .or_else(|| v.get("attributes"))
         .unwrap_or(v);
-    if let (Some(times), Some(values)) = (attrs["times"].as_array(), attrs["values"].as_array()) {
+    let times_opt = attrs["times"]
+        .as_array()
+        .or_else(|| attrs["timestamps"].as_array());
+    if let (Some(times), Some(values)) = (times_opt, attrs["values"].as_array()) {
         let meta_series = attrs["series"].as_array();
         for (s_idx, row) in values.iter().enumerate() {
             let Some(vals) = row.as_array() else { continue };
@@ -590,20 +658,130 @@ fn parse_series_from_json(v: &Value) -> Vec<ChartSeries> {
                 .unwrap_or_else(|| format!("Series {}", s_idx + 1));
             let mut points = Vec::new();
             for (i, v_item) in vals.iter().enumerate() {
-                if let (Some(t), Some(val)) =
-                    (times.get(i).and_then(|x| x.as_f64()), v_item.as_f64())
-                    && val.is_finite()
+                if let (Some(t), Some(val)) = (
+                    times.get(i).and_then(parse_timestamp_value),
+                    v_item.as_f64(),
+                ) && val.is_finite()
                 {
-                    points.push((normalize_ts_sec_f64(t), val));
+                    points.push((t, val));
                 }
             }
             if !points.is_empty() {
                 out.push(ChartSeries { label, points });
             }
         }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+
+    // Format 3: Single series object directly at top level.
+    if let Some(s) = parse_single_series_obj(v) {
+        out.push(s);
     }
 
     out
+}
+
+fn parse_single_series_obj(s: &Value) -> Option<ChartSeries> {
+    let label = series_label_from_obj(s);
+
+    // Parallel arrays: `{ timestamps / times: [...], values: [...] }`
+    let ts_arr = s["timestamps"].as_array().or_else(|| s["times"].as_array());
+    if let (Some(ts), Some(vals)) = (ts_arr, s["values"].as_array()) {
+        let mut points = Vec::new();
+        for (i, v_item) in vals.iter().enumerate() {
+            if let (Some(t), Some(val)) =
+                (ts.get(i).and_then(parse_timestamp_value), v_item.as_f64())
+                && val.is_finite()
+            {
+                points.push((t, val));
+            }
+        }
+        if !points.is_empty() {
+            return Some(ChartSeries { label, points });
+        }
+    }
+
+    // Nested points array: `pointlist` / `points` / `data_points` / `datapoints` / `data` / `values`
+    let pts_raw = s["pointlist"]
+        .as_array()
+        .or_else(|| s["points"].as_array())
+        .or_else(|| s["data_points"].as_array())
+        .or_else(|| s["datapoints"].as_array())
+        .or_else(|| s["timeseries"].as_array())
+        .or_else(|| s["data"].as_array())
+        .or_else(|| s["values"].as_array())?;
+
+    let mut points = Vec::new();
+    for (idx, p) in pts_raw.iter().enumerate() {
+        if let Some(pair) = p.as_array()
+            && pair.len() >= 2
+            && let (Some(t), Some(val)) = (parse_timestamp_value(&pair[0]), pair[1].as_f64())
+            && val.is_finite()
+        {
+            points.push((t, val));
+        } else if let Some(obj) = p.as_object()
+            && let Some(val) = obj
+                .get("value")
+                .or_else(|| obj.get("val"))
+                .or_else(|| obj.get("y"))
+                .or_else(|| obj.get("avg"))
+                .and_then(|x| x.as_f64())
+            && val.is_finite()
+        {
+            let t = obj
+                .get("timestamp")
+                .or_else(|| obj.get("ts"))
+                .or_else(|| obj.get("time"))
+                .or_else(|| obj.get("x"))
+                .and_then(parse_timestamp_value)
+                .unwrap_or(idx as f64);
+            points.push((t, val));
+        } else if let Some(val) = p.as_f64()
+            && val.is_finite()
+        {
+            points.push((idx as f64, val));
+        }
+    }
+    if points.is_empty() {
+        None
+    } else {
+        Some(ChartSeries { label, points })
+    }
+}
+
+fn parse_timestamp_value(v: &Value) -> Option<f64> {
+    if let Some(n) = v.as_f64() {
+        return Some(normalize_ts_sec_f64(n));
+    }
+    let s = v.as_str()?.trim();
+    if let Ok(n) = s.parse::<f64>() {
+        return Some(normalize_ts_sec_f64(n));
+    }
+    parse_iso8601_utc(s).map(|sec| sec as f64)
+}
+
+/// Parses `YYYY-MM-DDTHH:MM:SS...` into epoch seconds (UTC).
+fn parse_iso8601_utc(s: &str) -> Option<i64> {
+    if s.len() < 19 || &s[4..5] != "-" || &s[7..8] != "-" {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let m: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    let hh: i64 = s[11..13].parse().ok()?;
+    let mm: i64 = s[14..16].parse().ok()?;
+    let ss: i64 = s[17..19].parse().ok()?;
+    // Inverse Howard Hinnant days-from-civil.
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = y_adj.div_euclid(400);
+    let yoe = y_adj - era * 400;
+    let m_adj = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * m_adj + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
 fn series_label_from_obj(s: &Value) -> String {
@@ -1328,5 +1506,49 @@ mod tests {
         assert_eq!(args2["metric_query"], "avg:cpu{*}");
         assert_eq!(args2["start_time"], "2023-11-14T22:13:20Z");
         assert_eq!(args2["end_time"], "2023-11-14T23:13:20Z");
+
+        let schema_dd_mcp = serde_json::json!({
+            "properties": {
+                "context": { "type": "string" },
+                "response_format": { "type": "string", "enum": ["timeseries", "scalar"] },
+                "queries": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": { "type": "string" },
+                            "query": { "type": "string" },
+                            "data_source": { "type": "string" }
+                        }
+                    }
+                },
+                "from": { "anyOf": [{ "type": "string" }, { "type": "integer" }] },
+                "to": { "anyOf": [{ "type": "string" }, { "type": "integer" }] }
+            }
+        });
+        let args3 =
+            build_metric_tool_args(Some(&schema_dd_mcp), "avg:cpu{*}", 1700000000, 1700003600);
+        assert_eq!(args3["response_format"], "timeseries");
+        assert_eq!(args3["queries"][0]["query"], "avg:cpu{*}");
+        assert_eq!(args3["queries"][0]["name"], "q0");
+        assert_eq!(args3["from"], "2023-11-14T22:13:20Z");
+        assert!(args3["context"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // Verify top-level JSON array embedded in prose + ISO-8601 timestamps parses cleanly.
+        let rpc_arr = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": "Metric query results:\n[{\"scope\":\"cluster:falcon\",\"timestamps\":[\"2026-12-01T00:00:00Z\",\"2026-12-10T00:00:00Z\"],\"values\":[1200.0,2100.0]}]"
+                }]
+            }
+        });
+        let parsed = parse_metric_series(&rpc_arr);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].label, "cluster:falcon");
+        assert_eq!(parsed[0].points.len(), 2);
+        assert_eq!(parsed[0].points[1].1, 2100.0);
     }
 }

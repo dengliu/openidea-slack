@@ -1156,7 +1156,7 @@ fn fetch_datadog_preview(
                 site_name: Some("Datadog".into()),
                 title: Some(format!("Datadog Share Link ({host})")),
                 text: Some(format!(
-                    "Connected to Datadog ({}) via OAuth. Note: /s/ shortlinks resolve only via browser session — paste a /monitors/, /dashboard/, /notebook/, or /incidents/ URL for live Datadog MCP previews.",
+                    "Datadog /s/ shortlinks return 403 to OAuth apps (resolved only by browser cookies or @Datadog in channels). Copy the browser address bar URL (/dashboard/... or /monitors/...) for live {} widget chart previews.",
                     meta.site
                 )),
                 badge: Some("Connected".into()),
@@ -1424,7 +1424,9 @@ fn apply_focused_widget_metadata(
     url: &str,
     spec: &crate::datadog_chart::WidgetSpec,
 ) {
-    if extract_url_query_param(url, "tile_focus").is_some() {
+    if extract_url_query_param(url, "tile_focus").is_some()
+        || extract_url_query_param(url, "fullscreen_widget").is_some()
+    {
         let dash_title = card.title.take();
         card.title = Some(spec.title.clone());
         if let Some(dt) = dash_title
@@ -1478,7 +1480,9 @@ fn enrich_datadog_widget_thumbnail(
     effective_spec.from_sec = start_sec;
     effective_spec.to_sec = end_sec;
 
-    // Tier 1: Official Datadog Graph Snapshot API (native Datadog server-rendered PNG).
+    // Tier 1: Official Datadog Graph Snapshot API (native Datadog server-rendered PNG),
+    // plus optional inline metric timeseries returned by `execute_code` if snapshots are restricted.
+    let mut all_series = Vec::new();
     if let Some(first_q) = effective_spec.queries.first() {
         let mut snap_url: Option<String> = None;
 
@@ -1493,18 +1497,21 @@ fn enrich_datadog_widget_thumbnail(
             );
         }
 
-        // 1b. Datadog MCP `execute_code` calling `getGraphSnapshot` using the user's OAuth identity.
+        // 1b. Datadog MCP `execute_code`: tries `getGraphSnapshot` first, and if unavailable
+        // queries `dd.metrics.queryMetrics` in the same round-trip using the user's OAuth identity!
         if snap_url.is_none()
             && let Some(ref mut sess) = session
             && sess.has_tool("execute_code")
         {
-            snap_url = fetch_graph_snapshot_via_mcp_code(
+            let (s_url, code_series) = fetch_graph_snapshot_or_series_via_mcp_code(
                 sess,
                 first_q,
                 start_sec,
                 end_sec,
                 &effective_spec.title,
             );
+            snap_url = s_url;
+            all_series.extend(code_series);
         }
 
         if let Some(url_str) = snap_url
@@ -1518,8 +1525,8 @@ fn enrich_datadog_widget_thumbnail(
     }
 
     // Tier 2: Live Datadog MCP `get_datadog_metric` timeseries + high-DPI Datadog SVG chart thumbnail.
-    let mut all_series = Vec::new();
-    if let Some(ref mut sess) = session
+    if all_series.is_empty()
+        && let Some(ref mut sess) = session
         && effective_spec.data_source == "metrics"
         && !effective_spec.queries.is_empty()
     {
@@ -1531,9 +1538,26 @@ fn enrich_datadog_widget_thumbnail(
                 start_sec,
                 end_sec,
             );
-            if let Ok(rpc) = sess.call_tool("get_datadog_metric", args) {
-                let parsed = crate::datadog_chart::parse_metric_series(&rpc);
-                all_series.extend(parsed);
+            match sess.call_tool("get_datadog_metric", args.clone()) {
+                Ok(rpc) => {
+                    let parsed = crate::datadog_chart::parse_metric_series(&rpc);
+                    if parsed.is_empty() {
+                        let snippet: String = rpc.to_string().chars().take(400).collect();
+                        let _ = host::output_append(
+                            "Slack",
+                            &format!(
+                                "[datadog] get_datadog_metric returned 0 parsed series (args={args}) resp={snippet}\n"
+                            ),
+                        );
+                    }
+                    all_series.extend(parsed);
+                }
+                Err(_) => {
+                    let _ = host::output_append(
+                        "Slack",
+                        &format!("[datadog] get_datadog_metric call failed (args={args})\n"),
+                    );
+                }
             }
         }
     }
@@ -1560,20 +1584,38 @@ fn fetch_graph_snapshot_via_keys(
         .map(str::to_owned)
 }
 
-fn fetch_graph_snapshot_via_mcp_code(
+fn fetch_graph_snapshot_or_series_via_mcp_code(
     sess: &mut McpSession,
     metric_query: &str,
     start_sec: i64,
     end_sec: i64,
     title: &str,
-) -> Option<String> {
-    let q_json = serde_json::to_string(metric_query).ok()?;
-    let t_json = serde_json::to_string(title).ok()?;
+) -> (Option<String>, Vec<crate::datadog_chart::ChartSeries>) {
+    let Ok(q_json) = serde_json::to_string(metric_query) else {
+        return (None, Vec::new());
+    };
+    let Ok(t_json) = serde_json::to_string(title) else {
+        return (None, Vec::new());
+    };
     let code = format!(
-        "const api = dd.snapshots || dd.v1?.snapshots;\n\
-         if (!api || typeof api.getGraphSnapshot !== 'function') return {{ snapshot_url: null }};\n\
-         const r = await api.getGraphSnapshot({{ metricQuery: {q_json}, start: {start_sec}, end: {end_sec}, title: {t_json}, width: 600, height: 240 }});\n\
-         return {{ snapshot_url: r?.snapshotUrl || r?.snapshot_url || null }};"
+        "const out = {{ snapshot_url: null, series: [] }};\n\
+         try {{\n\
+           const snapApi = dd.snapshots || dd.v1?.snapshots;\n\
+           if (snapApi && typeof snapApi.getGraphSnapshot === 'function') {{\n\
+             const r = await snapApi.getGraphSnapshot({{ metricQuery: {q_json}, start: {start_sec}, end: {end_sec}, title: {t_json}, width: 600, height: 240 }});\n\
+             out.snapshot_url = r?.snapshotUrl || r?.snapshot_url || null;\n\
+           }}\n\
+         }} catch (_e) {{}}\n\
+         if (!out.snapshot_url) {{\n\
+           try {{\n\
+             const mApi = dd.metrics || dd.v1?.metrics;\n\
+             if (mApi && typeof mApi.queryMetrics === 'function') {{\n\
+               const m = await mApi.queryMetrics({{ from: {start_sec}, to: {end_sec}, query: {q_json} }});\n\
+               out.series = (m?.series || []).slice(0, 5).map(s => ({{ scope: s.scope || s.displayName || s.metric || 'Metric', pointlist: s.pointlist || [] }}));\n\
+             }}\n\
+           }} catch (_e) {{}}\n\
+         }}\n\
+         return out;"
     );
     let schema = sess.tool_schema("execute_code");
     let code_key = schema
@@ -1588,17 +1630,23 @@ fn fetch_graph_snapshot_via_mcp_code(
         .unwrap_or_else(|| "code".into());
     let mut args = serde_json::Map::new();
     args.insert(code_key, Value::String(code));
-    let rpc = sess.call_tool("execute_code", Value::Object(args)).ok()?;
-    let (json, _) = extract_mcp_result_payload(&rpc)?;
-    json.as_ref()
-        .and_then(|v| {
-            v["snapshot_url"]
-                .as_str()
-                .or_else(|| v["snapshotUrl"].as_str())
-                .or_else(|| v["result"]["snapshot_url"].as_str())
-        })
+    let Ok(rpc) = sess.call_tool("execute_code", Value::Object(args)) else {
+        return (None, Vec::new());
+    };
+    let Some((json, _)) = extract_mcp_result_payload(&rpc) else {
+        return (None, Vec::new());
+    };
+    let Some(v) = json else {
+        return (None, Vec::new());
+    };
+    let snap = v["snapshot_url"]
+        .as_str()
+        .or_else(|| v["snapshotUrl"].as_str())
+        .or_else(|| v["result"]["snapshot_url"].as_str())
         .filter(|u| is_trusted_datadog_https_url(u))
-        .map(str::to_owned)
+        .map(str::to_owned);
+    let series = crate::datadog_chart::parse_series_from_json(&v);
+    (snap, series)
 }
 
 /// Parses an MCP Streamable HTTP response (either direct JSON-RPC or SSE `data: {...}` frames).
