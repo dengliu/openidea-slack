@@ -3960,12 +3960,25 @@ fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
                 ]
             })));
         }
+        if req.url.contains("/files.info?file=F09DZULDCDV") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F09DZULDCDV",
+                    "title": ":robot_face: MAI Employee Onboarding",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "permalink": "https://microsoft-ai.enterprise.slack.com/docs/T1/F09DZULDCDV"
+                }
+            })));
+        }
         if req.url.contains("/files.info") {
             return Ok(json_ok(serde_json::json!({
                 "ok": true,
                 "file": {
                     "id": "F_RFC_99",
-                    "title": "[RFC] Tachyon new mai-dev branch",
+                    "title": ":mai: [RFC] Tachyon new mai-dev branch",
                     "name": "rfc.canvas",
                     "filetype": "quip",
                     "pretty_type": "Canvas",
@@ -3984,7 +3997,22 @@ fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
             return Ok(HttpResponse {
                 status: 200,
                 headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
-                body: b"<h1>[RFC] Tachyon new mai-dev branch</h1><h2>Problem</h2><p>CI runs on <code>main</code>.</p><ul><li>Item 1</li><li>Item 2</li></ul>".to_vec(),
+                body: b"<h1>:mai: [RFC] Tachyon new mai-dev branch</h1><h2>Problem</h2><p>CI runs on <code>main</code>.</p><table><tr><td><h2>Checklist</h2></td><td><p>F09DZULDCDV</p><ul><li>Item 1</li><li>Item 2</li></ul></td></tr></table>".to_vec(),
+            });
+        }
+        if req.url.contains("/emoji.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "emoji": {
+                    "mai": "https://emoji.slack-edge.com/T1/mai/icon.png"
+                }
+            })));
+        }
+        if req.url == "https://emoji.slack-edge.com/T1/mai/icon.png" {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
             });
         }
         if req.url.ends_with("/canvases.edit") {
@@ -4039,11 +4067,29 @@ fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
         )
         .unwrap();
     let file_snap = plugin.state.file_tab_snapshot("F_RFC_99");
+    let html = file_snap
+        .content_html
+        .as_deref()
+        .expect("sanitized Canvas HTML should be preserved for faithful table rendering");
+    assert!(html.contains("<table>"));
+    assert_eq!(
+        file_snap
+            .linked_files
+            .get("F09DZULDCDV")
+            .map(|f| f.title.as_str()),
+        Some(":robot_face: MAI Employee Onboarding")
+    );
+    assert!(
+        file_snap
+            .custom_emojis
+            .get("mai")
+            .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+    );
     let md = file_snap
         .content_markdown
         .as_deref()
         .expect("canvas HTML should convert to Markdown");
-    assert!(md.contains("# [RFC] Tachyon new mai-dev branch"));
+    assert!(md.contains("[RFC] Tachyon new mai-dev branch"));
     assert!(md.contains("## Problem"));
     assert!(md.contains("`main`"));
     assert!(md.contains("- Item 1"));

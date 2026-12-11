@@ -79,9 +79,14 @@ pub struct PersistedState {
 /// In-memory loaded content for an open Slack Canvas or File editor tab.
 #[derive(Clone, Debug, Default)]
 pub struct CachedFileContent {
+    pub content_html: Option<String>,
     pub content_markdown: Option<String>,
     pub content_code: Option<String>,
     pub media_data_url: Option<String>,
+    pub cover_image_data_url: Option<String>,
+    pub inline_images: BTreeMap<String, String>,
+    pub linked_files: BTreeMap<String, crate::model::LinkedFileRef>,
+    pub custom_emojis: BTreeMap<String, String>,
     pub missing_scope: Option<String>,
     pub last_error: Option<String>,
     pub loaded: bool,
@@ -109,6 +114,9 @@ pub struct SlackState {
     pub open_tabs: BTreeSet<String>,
     pub open_file_tabs: BTreeSet<String>,
     pub file_contents: BTreeMap<String, CachedFileContent>,
+    pub custom_emoji_urls: BTreeMap<String, String>,
+    pub custom_emoji_data_urls: BTreeMap<String, String>,
+    pub custom_emojis_fetched: bool,
     pub visible_tabs: BTreeSet<String>,
     pub active_tab_key: Option<String>,
     pub last_error: Option<String>,
@@ -1300,13 +1308,37 @@ impl SlackState {
         {
             user_profiles.insert(file.user_id.clone(), view);
         }
+        let channels = self
+            .persisted
+            .conversations
+            .iter()
+            .map(|(id, c)| (id.clone(), c.name.clone()))
+            .collect();
+        let workspace_host = self
+            .persisted
+            .workspace
+            .as_ref()
+            .and_then(|w| {
+                w.team_url
+                    .strip_prefix("https://")
+                    .or_else(|| w.team_url.strip_prefix("http://"))
+                    .map(|s| s.split('/').next().unwrap_or("").to_owned())
+            })
+            .filter(|h| !h.is_empty());
         FileTabSnapshot {
             tab_key: format!("file:{file_id}"),
             can_edit: file.is_canvas,
             loading: cached.is_none_or(|c| !c.loaded),
+            content_html: cached.and_then(|c| c.content_html.clone()),
             content_markdown: cached.and_then(|c| c.content_markdown.clone()),
             content_code: cached.and_then(|c| c.content_code.clone()),
             media_data_url: cached.and_then(|c| c.media_data_url.clone()),
+            cover_image_data_url: cached.and_then(|c| c.cover_image_data_url.clone()),
+            inline_images: cached.map(|c| c.inline_images.clone()).unwrap_or_default(),
+            linked_files: cached.map(|c| c.linked_files.clone()).unwrap_or_default(),
+            custom_emojis: cached.map(|c| c.custom_emojis.clone()).unwrap_or_default(),
+            channels,
+            workspace_host,
             missing_scope: cached.and_then(|c| c.missing_scope.clone()),
             last_error: cached.and_then(|c| c.last_error.clone()),
             file,
@@ -1935,6 +1967,7 @@ impl SlackState {
                 is_canvas: true,
                 read_time_min: Some(7),
                 last_viewed_at: Some(1765392500),
+                header_image_url: None,
             },
             SlackFile {
                 id: "F0DEMO_ONCALL".into(),
@@ -1958,6 +1991,7 @@ impl SlackState {
                 is_canvas: true,
                 read_time_min: Some(3),
                 last_viewed_at: Some(1765385000),
+                header_image_url: None,
             },
             SlackFile {
                 id: "F0DEMO_REPORT".into(),
@@ -1981,6 +2015,7 @@ impl SlackState {
                 is_canvas: false,
                 read_time_min: None,
                 last_viewed_at: Some(1765360000),
+                header_image_url: None,
             },
         ];
         self.upsert_files(demo_files);

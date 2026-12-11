@@ -277,6 +277,23 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
     } else {
         None
     };
+    let header_image_url = [
+        v["headers"]["header_image"].as_str(),
+        v["headers"]["image_url"].as_str(),
+        v["cover_image"].as_str(),
+        if is_canvas {
+            v["thumb_1024"]
+                .as_str()
+                .or_else(|| v["thumb_960"].as_str())
+                .or_else(|| v["thumb_800"].as_str())
+        } else {
+            None
+        },
+    ]
+    .into_iter()
+    .flatten()
+    .find(|s| s.starts_with("https://"))
+    .map(str::to_owned);
 
     Some(SlackFile {
         id: id.to_owned(),
@@ -300,12 +317,210 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
         is_canvas,
         read_time_min,
         last_viewed_at: None,
+        header_image_url,
     })
 }
 
 pub fn estimate_read_time_min(text: &str) -> u32 {
     let words = text.split_whitespace().count();
     ((words as f64) / 200.0).ceil().clamp(1.0, 99.0) as u32
+}
+
+/// Strips `<head>`, `<style>`, `<script>`, `<iframe>`, `<noscript>`, and comments from
+/// Slack Canvas HTML while preserving full semantic structure (`<table>`, checklists,
+/// headings, links, `<control>`, `<img>`, etc.) for safe allowlisted React DOM rendering.
+pub fn sanitize_canvas_html(html: &str) -> String {
+    let trimmed = html.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut i = 0usize;
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut skip_tag: Option<String> = None;
+    let mut skip_depth = 0usize;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            if trimmed[i..].starts_with("<!--") {
+                if let Some(end) = trimmed[i + 4..].find("-->") {
+                    i += 4 + end + 3;
+                    continue;
+                } else {
+                    break;
+                }
+            }
+            let Some(rel_end) = find_tag_end(&trimmed[i + 1..]) else {
+                break;
+            };
+            let full_tag = &trimmed[i..i + 1 + rel_end + 1];
+            let raw_tag = trimmed[i + 1..i + 1 + rel_end].trim();
+            i += rel_end + 2;
+
+            if raw_tag.is_empty() || raw_tag.starts_with('!') || raw_tag.starts_with('?') {
+                continue;
+            }
+            let is_closing = raw_tag.starts_with('/');
+            let is_self_closing = raw_tag.ends_with('/');
+            let body = raw_tag.trim_start_matches('/').trim_end_matches('/').trim();
+            let tag_name = body
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if let Some(ref skipping) = skip_tag {
+                if tag_name == *skipping {
+                    if !is_closing && !is_self_closing {
+                        skip_depth += 1;
+                    } else if is_closing {
+                        skip_depth = skip_depth.saturating_sub(1);
+                        if skip_depth == 0 {
+                            skip_tag = None;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if matches!(
+                tag_name.as_str(),
+                "head" | "style" | "script" | "iframe" | "noscript" | "title" | "meta" | "link"
+            ) {
+                if !is_closing && !is_self_closing && !matches!(tag_name.as_str(), "meta" | "link")
+                {
+                    skip_tag = Some(tag_name);
+                    skip_depth = 1;
+                }
+                continue;
+            }
+            if matches!(tag_name.as_str(), "html" | "body") {
+                continue;
+            }
+            out.push_str(full_tag);
+        } else {
+            let next_tag = trimmed[i..].find('<').map(|o| i + o).unwrap_or(len);
+            if skip_tag.is_none() {
+                out.push_str(&trimmed[i..next_tag]);
+            }
+            i = next_tag;
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Finds the closing `>` of an HTML tag while respecting single- and double-quoted attributes.
+fn find_tag_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut quote: Option<u8> = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'"' || b == b'\'' => quote = Some(b),
+            None if b == b'>' => return Some(idx),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Extracts distinct Slack file/canvas IDs (`F[A-Z0-9]{8,12}` containing at least 2 digits)
+/// referenced inside a Slack Canvas HTML body (via URLs, attributes, or bare IDs).
+pub fn extract_canvas_file_ids(html: &str, self_id: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b'F' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()) && i + 9 <= len {
+            let mut j = i + 1;
+            let mut digits = 0usize;
+            while j < len && (bytes[j].is_ascii_uppercase() || bytes[j].is_ascii_digit()) {
+                if bytes[j].is_ascii_digit() {
+                    digits += 1;
+                }
+                j += 1;
+            }
+            let tok_len = j - i;
+            let right_boundary = j == len || !bytes[j].is_ascii_alphanumeric();
+            if right_boundary && (9..=13).contains(&tok_len) && digits >= 2 {
+                let candidate = &html[i..j];
+                if candidate != self_id && !out.iter().any(|existing| existing == candidate) {
+                    out.push(candidate.to_owned());
+                }
+                i = j;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Extracts distinct trusted Slack HTTPS image URLs from `<img src="...">` tags in Canvas HTML.
+pub fn extract_canvas_image_urls(html: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    while i < len {
+        if bytes[i] == b'<' {
+            let Some(rel_end) = find_tag_end(&html[i + 1..]) else {
+                break;
+            };
+            let raw_tag = html[i + 1..i + 1 + rel_end].trim();
+            i += rel_end + 2;
+            let body = raw_tag.trim_end_matches('/').trim();
+            let tag_name = body
+                .split(|c: char| c.is_ascii_whitespace() || c == '/')
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if tag_name == "img"
+                && let Some(src) = extract_html_attr(body, "src")
+                && src.starts_with("https://")
+                && !out.iter().any(|u| u == &src)
+            {
+                out.push(src);
+            }
+        } else {
+            i = html[i..].find('<').map(|o| i + o).unwrap_or(len);
+        }
+    }
+    out
+}
+
+/// Extracts distinct `:shortcode:` emoji names present in a title or Canvas body.
+pub fn extract_custom_emoji_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i < len {
+        if bytes[i] == b':' {
+            let mut j = i + 1;
+            while j < len
+                && (bytes[j].is_ascii_lowercase()
+                    || bytes[j].is_ascii_digit()
+                    || matches!(bytes[j], b'_' | b'-' | b'+'))
+            {
+                j += 1;
+            }
+            if j > i + 1 && j - (i + 1) <= 48 && j < len && bytes[j] == b':' {
+                let name = &text[i + 1..j];
+                // Ignore common URL schemes / time tokens like `12:30`
+                if name.chars().any(|c| c.is_ascii_alphabetic()) && !out.iter().any(|e| e == name) {
+                    out.push(name.to_owned());
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Converts Slack Canvas semantic HTML (`url_private_download` body) into clean,
@@ -651,21 +866,31 @@ pub fn canvas_html_to_markdown(html: &str) -> String {
 fn extract_html_attr(tag_body: &str, attr_name: &str) -> Option<String> {
     let lower = tag_body.to_ascii_lowercase();
     let needle = format!("{attr_name}=");
-    let pos = lower.find(&needle)?;
-    let after = tag_body[pos + needle.len()..].trim_start();
-    if let Some(rest) = after.strip_prefix('"') {
-        let end = rest.find('"')?;
-        Some(decode_html_entities(&rest[..end]))
-    } else if let Some(rest) = after.strip_prefix('\'') {
-        let end = rest.find('\'')?;
-        Some(decode_html_entities(&rest[..end]))
-    } else {
-        let val: String = after
-            .chars()
-            .take_while(|c| !c.is_whitespace() && *c != '>')
-            .collect();
-        (!val.is_empty()).then(|| decode_html_entities(&val))
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let pos = search_from + rel;
+        let left_ok = pos == 0
+            || lower.as_bytes()[pos - 1].is_ascii_whitespace()
+            || lower.as_bytes()[pos - 1] == b'/';
+        if left_ok {
+            let after = tag_body[pos + needle.len()..].trim_start();
+            if let Some(rest) = after.strip_prefix('"') {
+                let end = rest.find('"')?;
+                return Some(decode_html_entities(&rest[..end]));
+            } else if let Some(rest) = after.strip_prefix('\'') {
+                let end = rest.find('\'')?;
+                return Some(decode_html_entities(&rest[..end]));
+            } else {
+                let val: String = after
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != '>')
+                    .collect();
+                return (!val.is_empty()).then(|| decode_html_entities(&val));
+            }
+        }
+        search_from = pos + 1;
     }
+    None
 }
 
 fn decode_html_entities(s: &str) -> String {
@@ -744,5 +969,36 @@ mod tests {
             !md.contains("color:red"),
             "style blocks must be stripped: {md}"
         );
+    }
+
+    #[test]
+    fn sanitizes_canvas_html_and_extracts_linked_files_images_and_emojis() {
+        let html = r#"<!DOCTYPE html><html><head><style>.x{color:red}</style><script>alert(1)</script></head><body>
+            <h1>:mai: MAI Onboarding guide</h1>
+            <p>Welcome :candy:!</p>
+            <img src="https://files.slack.com/files-pri/T1-FIMG/banner.png" alt="banner" />
+            <table><tr><td><h2>New Hire Onboarding Checklist</h2></td><td>
+                <a data-href="ignored" href="https://microsoft-ai.enterprise.slack.com/docs/T1/F09DZULDCDV">F09DZULDCDV</a>
+                <p>See F09E6TJ0ZGD and :herb:</p>
+            </td></tr></table>
+        </body></html>"#;
+
+        let clean = sanitize_canvas_html(html);
+        assert!(!clean.contains("alert(1)"));
+        assert!(!clean.contains("color:red"));
+        assert!(clean.contains("<table>"));
+        assert!(clean.contains("F09DZULDCDV"));
+
+        let ids = extract_canvas_file_ids(&clean, "F_SELF_0001");
+        assert_eq!(ids, vec!["F09DZULDCDV", "F09E6TJ0ZGD"]);
+
+        let imgs = extract_canvas_image_urls(&clean);
+        assert_eq!(
+            imgs,
+            vec!["https://files.slack.com/files-pri/T1-FIMG/banner.png"]
+        );
+
+        let emojis = extract_custom_emoji_names(&clean);
+        assert_eq!(emojis, vec!["mai", "candy", "herb"]);
     }
 }

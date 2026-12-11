@@ -135,4 +135,79 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     await user.click(screen.getByRole("button", { name: "Grant Files & Canvases Access" }));
     expect(posted).toContainEqual({ op: "authorizeFilesScopes" });
   });
+
+  it("renders native Slack Canvas HTML tables, checklists, linked Canvas chips, custom/standard emojis, and links", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <FileApp
+        initialSnapshot={demoCanvasSnapshot({
+          contentHtml: `
+            <h1>:mai: MAI Onboarding guide</h1>
+            <hr />
+            <p>Welcome! We are so happy to have you onboard with us :candy:</p>
+            <p><strong>Last updated:</strong> <time>Monday, November 2nd</time></p>
+            <table>
+              <tbody>
+                <tr>
+                  <td><h2>New Hire Onboarding Checklist</h2></td>
+                  <td>
+                    <p>F09DZULDCDV</p>
+                    <ul><li>:herb: Start here!</li></ul>
+                  </td>
+                </tr>
+                <tr>
+                  <td><h2>How we work</h2></td>
+                  <td>
+                    <ul class="checklist">
+                      <li class="unchecked">Read <a href="https://microsoft.ai/memo">MAI Philosophy Memo</a></li>
+                      <li class="checked">Complete setup</li>
+                    </ul>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          `,
+          linkedFiles: {
+            F09DZULDCDV: {
+              id: "F09DZULDCDV",
+              title: ":robot_face: MAI Employee Onboarding",
+              isCanvas: true,
+              permalink: "https://microsoft-ai.enterprise.slack.com/docs/T1/F09DZULDCDV",
+            },
+          },
+          customEmojis: {
+            mai: "data:image/png;base64,iVBORw0KGgo=",
+          },
+          workspaceHost: "microsoft-ai.enterprise.slack.com",
+        })}
+      />,
+    );
+
+    // Table renders as real 2-column layout table (no stray pipe characters!).
+    const table = screen.getByRole("table");
+    expect(table).toHaveClass("canvas-layout-table");
+    expect(table.textContent).not.toContain("| F09DZULDCDV");
+
+    // Standard emojis `:candy:` and `:herb:` resolved + custom `:mai:` rendered as <img>.
+    expect(screen.getByText(/🍬/)).toBeInTheDocument();
+    expect(screen.getByText(/🌿/)).toBeInTheDocument();
+    expect(screen.getAllByAltText(":mai:").length).toBeGreaterThan(0);
+
+    // Date pill and hyperlink preserved.
+    expect(screen.getByText("Monday, November 2nd")).toBeInTheDocument();
+    const memoLink = screen.getByRole("link", { name: "MAI Philosophy Memo" });
+    expect(memoLink).toHaveAttribute("href", "https://microsoft.ai/memo");
+
+    // Linked Canvas chip resolves raw ID -> title with emoji and opens in OpenIDEA tab on click!
+    const chip = screen.getByRole("button", { name: /MAI Employee Onboarding/ });
+    expect(chip).toHaveTextContent("🤖");
+    await user.click(chip);
+    expect(posted).toContainEqual({
+      op: "openFile",
+      fileId: "F09DZULDCDV",
+      url: "https://microsoft-ai.enterprise.slack.com/docs/T1/F09DZULDCDV",
+      split: false,
+    });
+  });
 });

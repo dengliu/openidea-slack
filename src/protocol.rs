@@ -197,9 +197,23 @@ pub enum FileTabCommand {
     Ready,
     Refresh,
     ToggleStar,
-    SaveCanvas { markdown: String },
-    CopyText { text: String },
-    OpenExternal { url: String },
+    SaveCanvas {
+        markdown: String,
+    },
+    CopyText {
+        text: String,
+    },
+    OpenExternal {
+        url: String,
+    },
+    OpenFile {
+        #[serde(default)]
+        file_id: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        split: bool,
+    },
     InvestigateInAgent,
     AuthorizeFilesScopes,
 }

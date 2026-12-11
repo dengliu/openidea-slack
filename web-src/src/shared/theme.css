@@ -2383,9 +2383,11 @@ textarea:focus-visible {
 
 /* ---------- Slack Canvas & File Editor Tab ---------- */
 .file-tab {
+  position: relative;
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: 100%;
+  width: 100%;
   background: var(--bg);
   color: var(--fg);
   overflow: hidden;
@@ -2522,14 +2524,37 @@ textarea:focus-visible {
   font-size: 11.5px;
 }
 
+.canvas-main-col {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.canvas-cover-wrap {
+  width: 100%;
+  max-height: 180px;
+  overflow: hidden;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated);
+}
+
+.canvas-cover-banner {
+  width: 100%;
+  height: 140px;
+  object-fit: cover;
+  display: block;
+}
+
 .canvas-doc {
   flex: 1;
   min-width: 0;
-  max-width: 820px;
+  width: 100%;
+  max-width: 920px;
   margin: 0 auto;
   padding: 28px 36px 56px;
   font-size: 14px;
-  line-height: 1.65;
+  line-height: 1.6;
 }
 
 .canvas-doc h1 {
@@ -2538,36 +2563,249 @@ textarea:focus-visible {
   line-height: 1.25;
   margin: 0 0 14px;
   color: var(--fg-strong);
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .canvas-doc h2 {
-  font-size: 19px;
+  font-size: 18px;
   font-weight: 650;
-  margin: 24px 0 10px;
-  padding-bottom: 4px;
-  border-bottom: 1px solid var(--border);
+  margin: 22px 0 10px;
   color: var(--fg-strong);
 }
 
 .canvas-doc h3 {
   font-size: 15.5px;
   font-weight: 600;
-  margin: 18px 0 8px;
+  margin: 16px 0 8px;
   color: var(--fg-strong);
 }
 
 .canvas-doc p {
-  margin: 0 0 12px;
+  margin: 0 0 10px;
 }
 
 .canvas-doc ul,
 .canvas-doc ol {
-  margin: 0 0 12px;
-  padding-left: 22px;
+  margin: 0 0 10px;
+  padding-left: 20px;
 }
 
 .canvas-doc li {
-  margin-bottom: 4px;
+  margin-bottom: 5px;
+}
+
+/* Native Slack Canvas tables & 2-column section layout tables */
+.canvas-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 14px 0 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.canvas-table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+.canvas-table th,
+.canvas-table td {
+  border-bottom: 1px solid var(--border);
+  border-right: 1px solid var(--border);
+  padding: 12px 16px;
+  vertical-align: top;
+  text-align: left;
+}
+
+.canvas-table tr:last-child > th,
+.canvas-table tr:last-child > td {
+  border-bottom: none;
+}
+
+.canvas-table th:last-child,
+.canvas-table td:last-child {
+  border-right: none;
+}
+
+.canvas-table th {
+  background: var(--bg-elevated);
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+.canvas-table td > :first-child,
+.canvas-table th > :first-child {
+  margin-top: 0;
+}
+
+.canvas-table td > :last-child,
+.canvas-table th > :last-child {
+  margin-bottom: 0;
+}
+
+.canvas-layout-table > tbody > tr > td:first-child,
+.canvas-layout-table > tr > td:first-child,
+.canvas-layout-table > tbody > tr > th:first-child,
+.canvas-layout-table > tr > th:first-child {
+  width: 30%;
+  min-width: 170px;
+  max-width: 280px;
+  background: var(--bg-elevated);
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+.canvas-layout-table td h1,
+.canvas-layout-table td h2,
+.canvas-layout-table td h3,
+.canvas-layout-table td h4 {
+  font-size: 15px;
+  font-weight: 650;
+  margin: 0 0 6px;
+  padding: 0;
+  border: none;
+}
+
+.canvas-layout-table td h1:last-child,
+.canvas-layout-table td h2:last-child,
+.canvas-layout-table td h3:last-child,
+.canvas-layout-table td h4:last-child {
+  margin-bottom: 0;
+}
+
+/* Native Slack Canvas checklists */
+.canvas-checklist {
+  list-style: none !important;
+  padding-left: 0 !important;
+  margin: 4px 0 10px;
+}
+
+.canvas-checklist-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.canvas-checkbox {
+  width: 15px;
+  height: 15px;
+  margin-top: 3px;
+  border-radius: 3px;
+  border: 1.5px solid var(--fg-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+  background: var(--bg);
+  color: transparent;
+}
+
+.canvas-checkbox.checked {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--fg-on-accent);
+}
+
+.canvas-checklist-item.checked .canvas-checklist-body {
+  color: var(--fg-muted);
+  text-decoration: line-through;
+}
+
+.canvas-checklist-body {
+  flex: 1;
+  min-width: 0;
+}
+
+/* Linked Canvas chips, links, date pills, custom emojis, and inline images */
+.canvas-chip-line {
+  margin: 0 0 8px;
+}
+
+.canvas-file-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px 2px 6px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--link) 12%, transparent);
+  color: var(--link);
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.45;
+  cursor: pointer;
+  text-align: left;
+  vertical-align: middle;
+}
+
+.canvas-file-chip:hover {
+  background: color-mix(in srgb, var(--link) 20%, transparent);
+  text-decoration: underline;
+}
+
+.canvas-file-chip-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.canvas-link {
+  color: var(--link);
+  text-decoration: none;
+  word-break: break-word;
+}
+
+.canvas-link:hover {
+  text-decoration: underline;
+}
+
+.canvas-channel-link {
+  text-decoration: none;
+}
+
+.canvas-channel-link:hover {
+  text-decoration: underline;
+}
+
+.canvas-date-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--fg);
+  vertical-align: baseline;
+}
+
+.canvas-custom-emoji {
+  width: 1.2em;
+  height: 1.2em;
+  object-fit: contain;
+  vertical-align: -0.2em;
+  border-radius: 3px;
+  display: inline-block;
+}
+
+.canvas-inline-img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  margin: 8px 0;
+  display: block;
 }
 
 .canvas-doc pre {

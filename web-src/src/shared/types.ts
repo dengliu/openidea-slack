@@ -210,14 +210,29 @@ export interface SlackFile {
   isCanvas: boolean;
   readTimeMin?: number | null;
   lastViewedAt?: number | null;
+  headerImageUrl?: string | null;
+}
+
+export interface LinkedFileRef {
+  id: string;
+  title: string;
+  isCanvas: boolean;
+  permalink?: string | null;
 }
 
 export interface FileTabSnapshot {
   tabKey: string;
   file: SlackFile;
+  contentHtml?: string | null;
   contentMarkdown?: string | null;
   contentCode?: string | null;
   mediaDataUrl?: string | null;
+  coverImageDataUrl?: string | null;
+  inlineImages?: Record<string, string>;
+  linkedFiles?: Record<string, LinkedFileRef>;
+  customEmojis?: Record<string, string>;
+  channels?: Record<string, string>;
+  workspaceHost?: string | null;
   canEdit: boolean;
   loading: boolean;
   missingScope?: string | null;

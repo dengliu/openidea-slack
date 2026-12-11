@@ -1172,6 +1172,102 @@ pub fn download_private_file(url: &str) -> Result<(Vec<u8>, String), SlackApiErr
     Ok((resp.body, mime))
 }
 
+/// Lists workspace custom emojis (`emoji.list`), resolving `alias:...` references to HTTPS URLs.
+pub fn list_custom_emojis(
+    workspace_host: Option<&str>,
+) -> Result<BTreeMap<String, String>, SlackApiError> {
+    let v = get_query(workspace_host, "emoji.list", SECRET_USER_TOKEN, &[])?;
+    let Some(obj) = v["emoji"].as_object() else {
+        return Ok(BTreeMap::new());
+    };
+    let mut raw: BTreeMap<String, String> = BTreeMap::new();
+    for (k, val) in obj {
+        if let Some(s) = val.as_str() {
+            raw.insert(k.clone(), s.to_owned());
+        }
+    }
+    let mut resolved = BTreeMap::new();
+    for (name, val) in &raw {
+        let mut cur = val.as_str();
+        for _ in 0..5 {
+            if let Some(target) = cur.strip_prefix("alias:")
+                && let Some(next) = raw.get(target)
+            {
+                cur = next.as_str();
+                continue;
+            }
+            break;
+        }
+        if cur.starts_with("https://") {
+            resolved.insert(name.clone(), cur.to_owned());
+        }
+    }
+    Ok(resolved)
+}
+
+/// Fetches a Slack-hosted image asset (`files.slack.com` with Bearer auth, or public
+/// `*.slack-edge.com` / `*.slack-imgs.com` without auth) and encodes it as a `data:` URL.
+pub fn fetch_slack_asset_data_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("https://")?;
+    let host = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (bytes, resp_mime) =
+        if host == "files.slack.com" || host == "slack.com" || host.ends_with(".slack.com") {
+            download_private_file(url).ok()?
+        } else if host == "slack-edge.com"
+            || host.ends_with(".slack-edge.com")
+            || host == "slack-imgs.com"
+            || host.ends_with(".slack-imgs.com")
+        {
+            let req = HttpRequest {
+                method: "GET".into(),
+                url: url.to_owned(),
+                headers: vec![("User-Agent".into(), "OpenIDEA-Slack/0.1".into())],
+                body: None,
+                timeout_ms: Some(10_000),
+            };
+            let resp = host::fetch(&req).ok()?;
+            if resp.status >= 400 || resp.body.is_empty() || resp.body.len() > 2 * 1024 * 1024 {
+                return None;
+            }
+            let mime = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .map(|(_, v)| {
+                    v.split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .unwrap_or_default();
+            (resp.body, mime)
+        } else {
+            return None;
+        };
+
+    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+        return None;
+    }
+    let mime = if resp_mime.starts_with("image/") {
+        resp_mime
+    } else {
+        sniff_image_mime(&bytes).to_owned()
+    };
+    Some(format!(
+        "data:{mime};base64,{}",
+        base64_standard_encode(&bytes)
+    ))
+}
+
 /// Creates a new standalone Slack Canvas (`canvases.create`) from Markdown and returns its canvas ID.
 pub fn create_canvas(
     workspace_host: Option<&str>,

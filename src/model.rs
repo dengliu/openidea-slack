@@ -632,6 +632,19 @@ pub struct SlackFile {
     pub read_time_min: Option<u32>,
     #[serde(default)]
     pub last_viewed_at: Option<i64>,
+    #[serde(default)]
+    pub header_image_url: Option<String>,
+}
+
+/// Lightweight metadata for a Slack Canvas / File referenced inside another Canvas.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkedFileRef {
+    pub id: String,
+    pub title: String,
+    pub is_canvas: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permalink: Option<String>,
 }
 
 /// Snapshot pushed to a keyed Slack Canvas / File editor tab (`web/file.html`).
@@ -641,11 +654,25 @@ pub struct FileTabSnapshot {
     pub tab_key: String,
     pub file: SlackFile,
     #[serde(default)]
+    pub content_html: Option<String>,
+    #[serde(default)]
     pub content_markdown: Option<String>,
     #[serde(default)]
     pub content_code: Option<String>,
     #[serde(default)]
     pub media_data_url: Option<String>,
+    #[serde(default)]
+    pub cover_image_data_url: Option<String>,
+    #[serde(default)]
+    pub inline_images: BTreeMap<String, String>,
+    #[serde(default)]
+    pub linked_files: BTreeMap<String, LinkedFileRef>,
+    #[serde(default)]
+    pub custom_emojis: BTreeMap<String, String>,
+    #[serde(default)]
+    pub channels: BTreeMap<String, String>,
+    #[serde(default)]
+    pub workspace_host: Option<String>,
     pub can_edit: bool,
     pub loading: bool,
     #[serde(default)]

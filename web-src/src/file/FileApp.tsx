@@ -17,6 +17,7 @@ import {
 } from "../shared/icons";
 import { SlackMarkdown } from "../shared/markdown";
 import type { FileTabSnapshot, SlackFile } from "../shared/types";
+import { CanvasHtmlView, EmojiText, extractHtmlOutline } from "./CanvasHtmlView";
 
 function send(msg: Record<string, unknown>) {
   window.openidea?.postMessage(JSON.stringify(msg));
@@ -125,16 +126,17 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
     send({ op: "ready" });
   }, []);
 
-  const outline = useMemo(
-    () => (snapshot?.contentMarkdown ? extractMarkdownOutline(snapshot.contentMarkdown) : []),
-    [snapshot?.contentMarkdown],
-  );
+  const outline = useMemo(() => {
+    if (snapshot?.contentHtml) return extractHtmlOutline(snapshot.contentHtml);
+    if (snapshot?.contentMarkdown) return extractMarkdownOutline(snapshot.contentMarkdown);
+    return [];
+  }, [snapshot?.contentHtml, snapshot?.contentMarkdown]);
 
   const jumpToHeading = (headingIndex: number) => {
     const root = docBodyRef.current;
     if (!root) return;
-    const headings = root.querySelectorAll("h1, h2, h3, h4");
-    const target = headings[headingIndex];
+    const byAttr = root.querySelector(`[data-outline-idx="${headingIndex}"]`);
+    const target = byAttr ?? root.querySelectorAll("h1, h2, h3, h4")[headingIndex];
     target?.scrollIntoView?.({ behavior: "smooth", block: "start" });
   };
 
@@ -188,7 +190,9 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
           </span>
           <div className="file-header-titles">
             <div className="file-header-title-row">
-              <span className="file-header-title">{file.title}</span>
+              <span className="file-header-title">
+                <EmojiText text={file.title} customEmojis={snapshot.customEmojis} />
+              </span>
               {snapshot.demoMode && <span className="pill warning">Demo</span>}
             </div>
             <div className="file-header-meta">
@@ -341,7 +345,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
               </div>
             </div>
           </div>
-        ) : snapshot.contentMarkdown ? (
+        ) : snapshot.contentHtml || snapshot.contentMarkdown ? (
           <div className="canvas-layout">
             {outline.length > 1 && (
               <nav className="canvas-outline" aria-label="Document outline">
@@ -354,18 +358,45 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
                     title={h.text}
                     onClick={() => jumpToHeading(h.index)}
                   >
-                    {h.text}
+                    <EmojiText text={h.text} customEmojis={snapshot.customEmojis} />
                   </button>
                 ))}
               </nav>
             )}
-            <article className="canvas-doc" ref={docBodyRef}>
-              <SlackMarkdown
-                text={snapshot.contentMarkdown}
-                users={snapshot.users}
-                onOpenUrl={(url) => send({ op: "openExternal", url })}
-              />
-            </article>
+            <div className="canvas-main-col">
+              {snapshot.coverImageDataUrl && (
+                <div className="canvas-cover-wrap">
+                  <img
+                    className="canvas-cover-banner"
+                    src={snapshot.coverImageDataUrl}
+                    alt=""
+                  />
+                </div>
+              )}
+              <article className="canvas-doc" ref={docBodyRef}>
+                {snapshot.contentHtml ? (
+                  <CanvasHtmlView
+                    html={snapshot.contentHtml}
+                    users={snapshot.users}
+                    channels={snapshot.channels}
+                    linkedFiles={snapshot.linkedFiles}
+                    inlineImages={snapshot.inlineImages}
+                    customEmojis={snapshot.customEmojis}
+                    workspaceHost={snapshot.workspaceHost}
+                    onOpenUrl={(url) => send({ op: "openExternal", url })}
+                    onOpenFile={(targetId, url) =>
+                      send({ op: "openFile", fileId: targetId, url: url ?? null, split: false })
+                    }
+                  />
+                ) : (
+                  <SlackMarkdown
+                    text={snapshot.contentMarkdown!}
+                    users={snapshot.users}
+                    onOpenUrl={(url) => send({ op: "openExternal", url })}
+                  />
+                )}
+              </article>
+            </div>
           </div>
         ) : snapshot.mediaDataUrl && file.kind === "image" ? (
           <div className="file-media-stage">
