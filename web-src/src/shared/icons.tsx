@@ -377,3 +377,39 @@ export function CopyTextIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function CanvasIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.2" stroke="currentColor" strokeWidth="1.3" />
+      <path d="M5 5.6h6M5 8.2h6M5 10.8h3.6" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function FileDocIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 2.2h5.2L12.8 5.8v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z" stroke="currentColor" strokeWidth="1.3" strokeLinejoin="round" />
+      <path d="M9 2.3v3.7h3.7M5.3 8.4h5.4M5.3 11h3.6" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function ImageFileIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.6" stroke="currentColor" strokeWidth="1.3" />
+      <circle cx="5.8" cy="6.2" r="1.1" fill="currentColor" />
+      <path d="M3.2 11.4l3-3.1 2.2 2.2 1.8-1.9 2.6 2.8" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function StarFilledIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 2.2l1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4-2.9-2.8 4-.6L8 2.2Z" fill="currentColor" stroke="currentColor" strokeWidth="1.1" strokeLinejoin="round" />
+    </Svg>
+  );
+}

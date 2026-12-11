@@ -135,6 +135,15 @@ web = "web/chat.html"
 keepAlive = true
 restorable = true
 
+[[contributes.webTabs]]
+id = "file"
+title = "Slack Canvas / File"
+icon = "icons/file.svg"
+iconDark = "icons/file_dark.svg"
+web = "web/file.html"
+keepAlive = true
+restorable = true
+
 [[contributes.statusBar]]
 id = "slack-status"
 icon = "icons/slack.svg"
@@ -157,6 +166,16 @@ category = "Slack"
 [[contributes.commands]]
 id = "open-conversation"
 title = "Slack: Open Channel, Thread or DM…"
+category = "Slack"
+
+[[contributes.commands]]
+id = "open-file"
+title = "Slack: Open Canvas or File…"
+category = "Slack"
+
+[[contributes.commands]]
+id = "create-canvas"
+title = "Slack: New Canvas…"
 category = "Slack"
 
 [[contributes.commands]]

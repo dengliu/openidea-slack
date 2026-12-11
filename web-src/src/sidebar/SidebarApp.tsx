@@ -5,11 +5,15 @@ import {
   BellIcon,
   BellOffIcon,
   BoltIcon,
+  CanvasIcon,
   CheckIcon,
   ChevronIcon,
+  CodeIcon,
+  FileDocIcon,
   FolderIcon,
   GlobeIcon,
   HashIcon,
+  ImageFileIcon,
   LockIcon,
   MoreIcon,
   PinIcon,
@@ -18,6 +22,7 @@ import {
   SearchIcon,
   SettingsIcon,
   SplitRightIcon,
+  StarFilledIcon,
   StarIcon,
   ThreadIcon,
   TrashIcon,
@@ -32,6 +37,7 @@ import {
   type SectionSort,
   type SidebarSection,
   type SidebarSnapshot,
+  type SlackFile,
   type ThreadSummary,
 } from "../shared/types";
 
@@ -144,9 +150,33 @@ function applyFilterAndSort(rows: RowItem[], filter: SectionFilter, sort: Sectio
   return sorted;
 }
 
+function formatFileEditedAgo(epochSec: number): string {
+  if (!epochSec || epochSec <= 0) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - epochSec);
+  if (diff < 60) return "just now";
+  if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+  const days = Math.floor(diff / 86400);
+  if (days === 1) return "yesterday";
+  if (days < 30) return `${days}d ago`;
+  return new Date(epochSec * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function SidebarFileGlyph({ file }: { file: SlackFile }) {
+  if (file.isCanvas || file.kind === "canvas") return <CanvasIcon size={13} />;
+  if (file.kind === "image") return <ImageFileIcon size={13} />;
+  if (file.kind === "code") return <CodeIcon size={13} />;
+  return <FileDocIcon size={13} />;
+}
+
 export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: SidebarSnapshot | null }) {
   const [snapshot, setSnapshot] = useState<SidebarSnapshot | null>(initialSnapshot);
   const [workspaceInput, setWorkspaceInput] = useState(initialSnapshot?.workspaceHost ?? "");
+  const [sidebarTab, setSidebarTab] = useState<"home" | "files">("home");
+  const [fileFilter, setFileFilter] = useState<"all" | "canvas" | "files" | "starred">("all");
+  const [fileQuery, setFileQuery] = useState("");
+  const [showNewCanvas, setShowNewCanvas] = useState(false);
+  const [newCanvasTitle, setNewCanvasTitle] = useState("");
   const [query, setQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [localCollapsed, setLocalCollapsed] = useState<Record<string, boolean>>({});
@@ -619,6 +649,245 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
         </div>
       ) : (
         <>
+          <div className="sidebar-mode-tabs" role="tablist" aria-label="Slack sidebar views">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sidebarTab === "home"}
+              className={`sidebar-mode-tab ${sidebarTab === "home" ? "active" : ""}`}
+              onClick={() => setSidebarTab("home")}
+            >
+              <span>Home</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={sidebarTab === "files"}
+              className={`sidebar-mode-tab ${sidebarTab === "files" ? "active" : ""}`}
+              onClick={() => {
+                setSidebarTab("files");
+                if (!(snapshot.files?.length)) {
+                  send({ op: "refreshFiles" });
+                }
+              }}
+            >
+              <CanvasIcon size={12} />
+              <span>Files</span>
+              {(snapshot.files?.length ?? 0) > 0 && (
+                <span className="pill">{snapshot.files!.length}</span>
+              )}
+            </button>
+          </div>
+
+          {sidebarTab === "files" ? (() => {
+            const allFiles = snapshot.files ?? [];
+            const recentIds = snapshot.recentFileIds ?? [];
+            const q = fileQuery.trim().toLowerCase();
+            const matchesQuery = (f: SlackFile) =>
+              !q ||
+              f.title.toLowerCase().includes(q) ||
+              f.name.toLowerCase().includes(q) ||
+              f.authorName.toLowerCase().includes(q) ||
+              f.prettyType.toLowerCase().includes(q);
+            const filteredFiles = allFiles.filter((f) => {
+              if (!matchesQuery(f)) return false;
+              if (fileFilter === "canvas") return f.isCanvas || f.kind === "canvas";
+              if (fileFilter === "files") return !f.isCanvas && f.kind !== "canvas";
+              if (fileFilter === "starred") return f.isStarred;
+              return true;
+            });
+            const fileById = new Map(allFiles.map((f) => [f.id, f]));
+            const recentFiles = !q && fileFilter === "all"
+              ? recentIds
+                  .map((id) => fileById.get(id))
+                  .filter((f): f is SlackFile => !!f)
+                  .slice(0, 5)
+              : [];
+            const renderFileRow = (f: SlackFile, sectionPrefix: string) => {
+              const edited = formatFileEditedAgo(f.updated || f.created);
+              return (
+                <div
+                  key={`${sectionPrefix}:${f.id}`}
+                  role="treeitem"
+                  className="file-row"
+                  onClick={() => send({ op: "openFile", fileId: f.id, focus: true, split: false })}
+                >
+                  <span className={`file-type-badge kind-${f.kind}`} aria-hidden="true">
+                    <SidebarFileGlyph file={f} />
+                  </span>
+                  <div className="file-row-main">
+                    <div className="file-row-title">{f.title}</div>
+                    <div className="file-row-meta">
+                      <span>{f.isCanvas ? "Canvas" : f.prettyType}</span>
+                      {f.authorName && <span>· {f.authorName}</span>}
+                      {edited && <span>· {edited}</span>}
+                      {f.readTimeMin ? <span>· {f.readTimeMin} min read</span> : null}
+                    </div>
+                  </div>
+                  <div className="file-row-actions">
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      aria-label={`Open ${f.title} in Split Right`}
+                      title="Open in Split Right"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        send({ op: "openFile", fileId: f.id, focus: true, split: true });
+                      }}
+                    >
+                      <SplitRightIcon size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`icon-btn ${f.isStarred ? "active" : ""}`}
+                      aria-label={f.isStarred ? `Unstar ${f.title}` : `Star ${f.title}`}
+                      title={f.isStarred ? "Remove star" : "Star"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        send({ op: "toggleStarFile", fileId: f.id });
+                      }}
+                    >
+                      {f.isStarred ? <StarFilledIcon size={12} /> : <StarIcon size={12} />}
+                    </button>
+                  </div>
+                </div>
+              );
+            };
+
+            return (
+              <div className="files-hub">
+                <div className="files-hub-toolbar">
+                  <div className="search-wrap" style={{ flex: 1 }}>
+                    <SearchIcon />
+                    <input
+                      type="search"
+                      className="search-input"
+                      value={fileQuery}
+                      placeholder="Search canvases and files…"
+                      aria-label="Search Slack canvases and files"
+                      onChange={(e) => setFileQuery(e.target.value)}
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="New Canvas"
+                    title="Create new Slack Canvas"
+                    onClick={() => setShowNewCanvas((v) => !v)}
+                  >
+                    <PlusIcon size={13} />
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    aria-label="Refresh files and canvases"
+                    title="Refresh files & canvases"
+                    onClick={() => send({ op: "refreshFiles" })}
+                  >
+                    <RefreshIcon size={13} />
+                  </button>
+                </div>
+
+                {showNewCanvas && (
+                  <form
+                    className="files-new-canvas-form"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const title = newCanvasTitle.trim();
+                      if (!title) return;
+                      send({ op: "createCanvas", title });
+                      setNewCanvasTitle("");
+                      setShowNewCanvas(false);
+                    }}
+                  >
+                    <input
+                      type="text"
+                      className="section-inline-input"
+                      placeholder="New Canvas title…"
+                      aria-label="New Canvas title"
+                      value={newCanvasTitle}
+                      onChange={(e) => setNewCanvasTitle(e.target.value)}
+                      autoFocus
+                    />
+                    <button type="submit" className="btn primary" disabled={!newCanvasTitle.trim()}>
+                      Create
+                    </button>
+                  </form>
+                )}
+
+                <div className="files-filter-pills" role="group" aria-label="Filter file type">
+                  {(
+                    [
+                      ["all", "All"],
+                      ["canvas", "Canvases"],
+                      ["files", "Files"],
+                      ["starred", "Starred"],
+                    ] as const
+                  ).map(([val, lbl]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`files-filter-pill ${fileFilter === val ? "active" : ""}`}
+                      aria-pressed={fileFilter === val}
+                      onClick={() => setFileFilter(val)}
+                    >
+                      {lbl}
+                    </button>
+                  ))}
+                </div>
+
+                {snapshot.filesMissingScope && (
+                  <div className="banner info" role="status" style={{ margin: "6px 8px" }}>
+                    <span>
+                      Grant <code>{snapshot.filesMissingScope}</code> to list all Slack Canvases &amp; Files.
+                    </span>
+                    <button
+                      type="button"
+                      className="btn primary"
+                      onClick={() => send({ op: "authorizeFilesScopes" })}
+                    >
+                      Grant Access
+                    </button>
+                  </div>
+                )}
+
+                <div className="sidebar-list" role="tree" aria-label="Slack files and canvases">
+                  {recentFiles.length > 0 && (
+                    <div className="section">
+                      <div className="section-header-row">
+                        <span className="files-section-heading">Recently viewed</span>
+                      </div>
+                      {recentFiles.map((f) => renderFileRow(f, "recent"))}
+                    </div>
+                  )}
+
+                  <div className="section">
+                    <div className="section-header-row">
+                      <span className="files-section-heading">
+                        {fileFilter === "canvas"
+                          ? "Canvases"
+                          : fileFilter === "files"
+                            ? "Files"
+                            : fileFilter === "starred"
+                              ? "Starred"
+                              : "All files"}
+                      </span>
+                    </div>
+                    {filteredFiles.length > 0 ? (
+                      filteredFiles.map((f) => renderFileRow(f, "all"))
+                    ) : (
+                      <div className="empty-state" style={{ padding: "18px 12px" }}>
+                        {allFiles.length === 0
+                          ? "No canvases or files synced yet. Open a channel with shared files or click Refresh."
+                          : "No matching canvases or files."}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })() : (
+          <>
           <div className="search-wrap">
             <SearchIcon />
             <input
@@ -1011,6 +1280,8 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
               );
             })}
           </div>
+          </>
+          )}
         </>
       )}
     </div>

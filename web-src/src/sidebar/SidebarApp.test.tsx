@@ -359,4 +359,80 @@ describe("SidebarApp", () => {
       workspaceHost: "microsoft-ai.enterprise.slack.com",
     });
   });
+
+  it("switches to Files hub, filters Canvases vs Files, opens a Canvas in OpenIDEA tab, and creates a new Canvas", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          files: [
+            {
+              id: "F_RFC",
+              title: "[RFC] Tachyon CI/CD",
+              name: "rfc.canvas",
+              filetype: "quip",
+              prettyType: "Canvas",
+              mimetype: "application/vnd.slack-docs",
+              size: 2048,
+              userId: "U_ME",
+              authorName: "Deng Liu",
+              created: 1765900000,
+              updated: 1765905000,
+              permalink: "https://microsoft-ai.enterprise.slack.com/docs/T1/F_RFC",
+              kind: "canvas",
+              isCanvas: true,
+              isStarred: false,
+              readTimeMin: 4,
+              channels: ["C_ENG"],
+            },
+            {
+              id: "F_PDF",
+              title: "Architecture Spec.pdf",
+              name: "architecture.pdf",
+              filetype: "pdf",
+              prettyType: "PDF",
+              mimetype: "application/pdf",
+              size: 120000,
+              userId: "U_ALEX",
+              authorName: "Alex Rivera",
+              created: 1765800000,
+              updated: 1765800000,
+              permalink: "https://microsoft-ai.enterprise.slack.com/files/F_PDF",
+              kind: "pdf",
+              isCanvas: false,
+              isStarred: true,
+              channels: ["C_ENG"],
+            },
+          ],
+          recentFileIds: ["F_RFC"],
+        })}
+      />,
+    );
+
+    // Switch to Files hub tab.
+    await user.click(screen.getByRole("tab", { name: /Files/ }));
+    expect(screen.getByText("Recently viewed")).toBeInTheDocument();
+    expect(screen.getAllByText("[RFC] Tachyon CI/CD").length).toBeGreaterThan(0);
+    expect(screen.getByText("Architecture Spec.pdf")).toBeInTheDocument();
+
+    // Filter to Canvases only.
+    await user.click(screen.getByRole("button", { name: "Canvases" }));
+    expect(screen.getByText("[RFC] Tachyon CI/CD")).toBeInTheDocument();
+    expect(screen.queryByText("Architecture Spec.pdf")).not.toBeInTheDocument();
+
+    // Click Canvas row opens it in an OpenIDEA editor tab!
+    await user.click(screen.getByText("[RFC] Tachyon CI/CD"));
+    expect(posted).toContainEqual({
+      op: "openFile",
+      fileId: "F_RFC",
+      focus: true,
+      split: false,
+    });
+
+    // Create new Canvas from Files hub.
+    await user.click(screen.getByRole("button", { name: "New Canvas" }));
+    await user.type(screen.getByLabelText("New Canvas title"), "Release Plan{Enter}");
+    expect(posted).toContainEqual({ op: "createCanvas", title: "Release Plan" });
+  });
 });

@@ -6,10 +6,10 @@
 //! are persisted in `host::storage` (well within the 64 MiB limit).
 use crate::code_links::{extract_code_anchors, extract_diff_blocks};
 use crate::model::{
-    BadgeMode, Conversation, ConversationKey, ConversationKind, DraftEntry, Message, OAuthFlow,
-    PluginSettings, Reaction, SectionFilter, SectionSort, SectionSource, SectionType,
-    SidebarSection, SidebarSnapshot, SyncMode, TabSnapshot, ThreadSummary, UserProfile, UserView,
-    WorkspaceInfo,
+    BadgeMode, Conversation, ConversationKey, ConversationKind, DraftEntry, FileTabSnapshot,
+    Message, OAuthFlow, PluginSettings, Reaction, SectionFilter, SectionSort, SectionSource,
+    SectionType, SidebarSection, SidebarSnapshot, SlackFile, SlackFileKind, SyncMode, TabSnapshot,
+    ThreadSummary, UserProfile, UserView, WorkspaceInfo,
 };
 use crate::slack_sections::SyncedSectionConfig;
 use openidea_plugin::host;
@@ -60,8 +60,31 @@ pub struct PersistedState {
     /// Recently seen/resolved Datadog dashboard IDs (newest first, max 12) for fast `/s/` widget title lookup.
     #[serde(default)]
     pub recent_datadog_dashboards: Vec<String>,
+    /// Slack Canvases & Files indexed by file ID (`F...`).
+    #[serde(default)]
+    pub files: BTreeMap<String, SlackFile>,
+    /// Locally starred Slack File / Canvas IDs.
+    #[serde(default)]
+    pub starred_file_ids: BTreeSet<String>,
+    /// Recently opened Slack File / Canvas IDs (newest first, max 20).
+    #[serde(default)]
+    pub recent_file_ids: Vec<String>,
+    /// Missing OAuth scope reported by `files.list` (e.g. `"files:read"`), if any.
+    #[serde(default)]
+    pub files_missing_scope: Option<String>,
     /// Cached messages keyed by `ConversationKey::as_key_string()` (`ch:...`, `th:...`, `dm:...`).
     pub messages: BTreeMap<String, Vec<Message>>,
+}
+
+/// In-memory loaded content for an open Slack Canvas or File editor tab.
+#[derive(Clone, Debug, Default)]
+pub struct CachedFileContent {
+    pub content_markdown: Option<String>,
+    pub content_code: Option<String>,
+    pub media_data_url: Option<String>,
+    pub missing_scope: Option<String>,
+    pub last_error: Option<String>,
+    pub loaded: bool,
 }
 
 #[derive(Default)]
@@ -84,6 +107,8 @@ pub struct SlackState {
     pub settings: PluginSettings,
     pub sync_mode: SyncMode,
     pub open_tabs: BTreeSet<String>,
+    pub open_file_tabs: BTreeSet<String>,
+    pub file_contents: BTreeMap<String, CachedFileContent>,
     pub visible_tabs: BTreeSet<String>,
     pub active_tab_key: Option<String>,
     pub last_error: Option<String>,
@@ -1154,6 +1179,140 @@ impl SlackState {
             channels,
             threads,
             dms,
+            files: self.sorted_files(),
+            recent_file_ids: self.persisted.recent_file_ids.clone(),
+            files_missing_scope: self.persisted.files_missing_scope.clone(),
+        }
+    }
+
+    pub fn upsert_files(&mut self, incoming: Vec<SlackFile>) {
+        for mut f in incoming {
+            if f.is_starred {
+                self.persisted.starred_file_ids.insert(f.id.clone());
+            } else if self.persisted.starred_file_ids.contains(&f.id) {
+                f.is_starred = true;
+            }
+            if let Some(prev) = self.persisted.files.get(&f.id) {
+                if f.last_viewed_at.is_none() {
+                    f.last_viewed_at = prev.last_viewed_at;
+                }
+                if f.read_time_min.is_none() {
+                    f.read_time_min = prev.read_time_min;
+                }
+                if f.preview_text.is_none() {
+                    f.preview_text = prev.preview_text.clone();
+                }
+                if f.url_private_download.is_none() {
+                    f.url_private_download = prev.url_private_download.clone();
+                }
+                if f.permalink.is_none() {
+                    f.permalink = prev.permalink.clone();
+                }
+            }
+            self.persisted.files.insert(f.id.clone(), f);
+        }
+        // Cap catalog to 150 newest/starred files so persisted state stays compact.
+        if self.persisted.files.len() > 150 {
+            let mut ranked: Vec<(String, bool, i64)> = self
+                .persisted
+                .files
+                .values()
+                .map(|f| {
+                    (
+                        f.id.clone(),
+                        f.is_starred || self.persisted.starred_file_ids.contains(&f.id),
+                        f.last_viewed_at.unwrap_or(f.updated.max(f.created)),
+                    )
+                })
+                .collect();
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+            let keep: BTreeSet<String> = ranked.into_iter().take(150).map(|x| x.0).collect();
+            self.persisted.files.retain(|k, _| keep.contains(k));
+        }
+    }
+
+    pub fn record_file_viewed(&mut self, file_id: &str, now_sec: i64) {
+        self.persisted.recent_file_ids.retain(|id| id != file_id);
+        self.persisted.recent_file_ids.insert(0, file_id.to_owned());
+        self.persisted.recent_file_ids.truncate(20);
+        if let Some(f) = self.persisted.files.get_mut(file_id) {
+            f.last_viewed_at = Some(now_sec);
+        }
+    }
+
+    pub fn toggle_file_star(&mut self, file_id: &str) -> bool {
+        let starred = if self.persisted.starred_file_ids.remove(file_id) {
+            false
+        } else {
+            self.persisted.starred_file_ids.insert(file_id.to_owned());
+            true
+        };
+        if let Some(f) = self.persisted.files.get_mut(file_id) {
+            f.is_starred = starred;
+        }
+        starred
+    }
+
+    pub fn sorted_files(&self) -> Vec<SlackFile> {
+        let mut out: Vec<SlackFile> = self
+            .persisted
+            .files
+            .values()
+            .cloned()
+            .map(|mut f| {
+                f.is_starred = f.is_starred || self.persisted.starred_file_ids.contains(&f.id);
+                f
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            let a_ts = a.last_viewed_at.unwrap_or(a.updated.max(a.created));
+            let b_ts = b.last_viewed_at.unwrap_or(b.updated.max(b.created));
+            b_ts.cmp(&a_ts).then_with(|| a.title.cmp(&b.title))
+        });
+        out
+    }
+
+    pub fn file_tab_snapshot(&self, file_id: &str) -> FileTabSnapshot {
+        let mut file = self
+            .persisted
+            .files
+            .get(file_id)
+            .cloned()
+            .unwrap_or_else(|| SlackFile {
+                id: file_id.to_owned(),
+                title: format!("Slack File {file_id}"),
+                kind: SlackFileKind::Canvas,
+                pretty_type: "Canvas".into(),
+                is_canvas: true,
+                ..SlackFile::default()
+            });
+        file.is_starred = file.is_starred || self.persisted.starred_file_ids.contains(file_id);
+        let cached = self.file_contents.get(file_id);
+        let users = self
+            .persisted
+            .users
+            .iter()
+            .map(|(id, u)| (id.clone(), u.display_name.clone()))
+            .collect();
+        let mut user_profiles = BTreeMap::new();
+        if !file.user_id.is_empty()
+            && let Some(view) = self.user_view(&file.user_id)
+        {
+            user_profiles.insert(file.user_id.clone(), view);
+        }
+        FileTabSnapshot {
+            tab_key: format!("file:{file_id}"),
+            can_edit: file.is_canvas,
+            loading: cached.is_none_or(|c| !c.loaded),
+            content_markdown: cached.and_then(|c| c.content_markdown.clone()),
+            content_code: cached.and_then(|c| c.content_code.clone()),
+            media_data_url: cached.and_then(|c| c.media_data_url.clone()),
+            missing_scope: cached.and_then(|c| c.missing_scope.clone()),
+            last_error: cached.and_then(|c| c.last_error.clone()),
+            file,
+            users,
+            user_profiles,
+            demo_mode: self.persisted.demo_mode,
         }
     }
 
@@ -1743,6 +1902,114 @@ impl SlackState {
                 0,
                 false,
             )],
+        );
+
+        self.persisted.files.clear();
+        self.persisted.starred_file_ids.clear();
+        self.persisted.recent_file_ids.clear();
+        self.persisted.files_missing_scope = None;
+        self.file_contents.clear();
+
+        let demo_canvas_md = "# [RFC] Tachyon new mai-dev branch and CI/CD improvement\n\n## Context\n\nIn current world, a Tachyon change reaches an MAI run through these steps:\n\n1. PR to `main`.\n2. `Tachyon-Official` publishes to `tachyonprodacr` and `Tachyon-Feed`.\n3. Manual runs the mirror pipeline in Mango or Yolo.\n\nThis RFC goal is to create a Tachyon development branch with CI/CD and a faster development/deployment path, both for faster development iteration and faster deployment to MAI runs.\n\n- A change merged to `mai-dev` is available for use in MAI PyPI servers within 1-2 hours.\n- Every change in `mai-dev` eventually lands in `main`. `mai-dev` is a staging branch, not a fork.\n\n## Overall Plan\n\n### 1. Branch Model\n\n- Create `mai-dev` from `main`. PR on `mai-dev` will require `Tachyon-PullRequest` build validation and reviewers.\n- [x] Document promotion cadence from `mai-dev` to `main`\n- [ ] Enable automated mirror trigger on merge\n\n| Stage | Branch | Publish SLA |\n| --- | --- | --- |\n| Staging | `mai-dev` | 1-2 hours |\n| Production | `main` | Daily release |\n";
+        let demo_oncall_md = "# HPC Storage — On-call Rotation & Runbook\n\n## Primary Checklist\n\n- [x] Verify `pv-cleanup` CronJob health across `falcon-*` clusters\n- [ ] Check NVMe cache saturation on `aks-system-*` nodes\n\n## Quick Escalation\n\nPing `#backend-alerts` for checkout or storage SLO regressions.\n";
+        let demo_files = vec![
+            SlackFile {
+                id: "F0DEMO_RFC".into(),
+                title: "[RFC] Tachyon new mai-dev branch and CI/CD improvement".into(),
+                name: "rfc-tachyon-mai-dev.canvas".into(),
+                kind: SlackFileKind::Canvas,
+                filetype: "quip".into(),
+                pretty_type: "Canvas".into(),
+                mimetype: "application/vnd.slack-docs".into(),
+                size: demo_canvas_md.len() as u64,
+                user_id: "U_MAYA".into(),
+                author_name: "Maya Chen".into(),
+                created: 1765300000,
+                updated: 1765392000,
+                url_private: None,
+                url_private_download: None,
+                permalink: Some("https://acme-eng.slack.com/docs/T0DEMO/F0DEMO_RFC".into()),
+                preview_text: Some("RFC for Tachyon mai-dev staging branch and CI/CD automation".into()),
+                channels: vec!["C_ALERTS".into()],
+                is_starred: false,
+                is_canvas: true,
+                read_time_min: Some(7),
+                last_viewed_at: Some(1765392500),
+            },
+            SlackFile {
+                id: "F0DEMO_ONCALL".into(),
+                title: "HPC Storage — On-call Rotation & Runbook".into(),
+                name: "hpc-storage-oncall.canvas".into(),
+                kind: SlackFileKind::Canvas,
+                filetype: "quip".into(),
+                pretty_type: "Canvas".into(),
+                mimetype: "application/vnd.slack-docs".into(),
+                size: demo_oncall_md.len() as u64,
+                user_id: "U_ALEX".into(),
+                author_name: "Alex Rivera".into(),
+                created: 1765200000,
+                updated: 1765380000,
+                url_private: None,
+                url_private_download: None,
+                permalink: Some("https://acme-eng.slack.com/docs/T0DEMO/F0DEMO_ONCALL".into()),
+                preview_text: Some("On-call rotation and pv-cleanup runbook".into()),
+                channels: vec!["C_ALERTS".into()],
+                is_starred: true,
+                is_canvas: true,
+                read_time_min: Some(3),
+                last_viewed_at: Some(1765385000),
+            },
+            SlackFile {
+                id: "F0DEMO_REPORT".into(),
+                title: "tachyon_io_uring_report.pdf".into(),
+                name: "tachyon_io_uring_report.pdf".into(),
+                kind: SlackFileKind::Pdf,
+                filetype: "pdf".into(),
+                pretty_type: "PDF".into(),
+                mimetype: "application/pdf".into(),
+                size: 482_304,
+                user_id: "U_SAM".into(),
+                author_name: "Sam Patel".into(),
+                created: 1765100000,
+                updated: 1765350000,
+                url_private: None,
+                url_private_download: None,
+                permalink: Some("https://acme-eng.slack.com/files/U_SAM/F0DEMO_REPORT/tachyon_io_uring_report.pdf".into()),
+                preview_text: Some("Benchmark comparing io_uring vs epoll throughput on NVMe checkpointing.".into()),
+                channels: vec!["C_REVIEWS".into()],
+                is_starred: false,
+                is_canvas: false,
+                read_time_min: None,
+                last_viewed_at: Some(1765360000),
+            },
+        ];
+        self.upsert_files(demo_files);
+        self.persisted.recent_file_ids = vec!["F0DEMO_RFC".into(), "F0DEMO_ONCALL".into()];
+        self.file_contents.insert(
+            "F0DEMO_RFC".into(),
+            CachedFileContent {
+                content_markdown: Some(demo_canvas_md.into()),
+                loaded: true,
+                ..CachedFileContent::default()
+            },
+        );
+        self.file_contents.insert(
+            "F0DEMO_ONCALL".into(),
+            CachedFileContent {
+                content_markdown: Some(demo_oncall_md.into()),
+                loaded: true,
+                ..CachedFileContent::default()
+            },
+        );
+        self.file_contents.insert(
+            "F0DEMO_REPORT".into(),
+            CachedFileContent {
+                content_markdown: Some(
+                    "## Benchmark Summary\n\n- **io_uring** reduced p99 checkpoint write latency by **38%**.\n- Recommended buffer ring depth: `256`.".into(),
+                ),
+                loaded: true,
+                ..CachedFileContent::default()
+            },
         );
 
         self.save();

@@ -184,6 +184,7 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 image_url,
                 image_data_url: None,
                 is_file: false,
+                file_id: None,
                 needs_permission: false,
                 auth_provider: None,
                 auth_prompt: None,
@@ -193,7 +194,12 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
 
     if let Some(files) = m["files"].as_array() {
         for f in files {
+            let file_id = f["id"].as_str().map(str::trim).filter(|s| !s.is_empty());
             let mime = f["mimetype"].as_str().unwrap_or_default();
+            let filetype = f["filetype"].as_str().unwrap_or_default();
+            let mode = f["mode"].as_str().unwrap_or_default();
+            let kind = crate::slack_files::classify_file_kind(filetype, mime, mode);
+            let is_canvas = kind == crate::model::SlackFileKind::Canvas;
             let image_url = https_opt(f["thumb_480"].as_str())
                 .or_else(|| https_opt(f["thumb_360"].as_str()))
                 .or_else(|| https_opt(f["thumb_720"].as_str()))
@@ -204,31 +210,66 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                         None
                     }
                 });
-            let Some(img) = image_url else {
-                continue;
-            };
             let url = f["permalink"]
                 .as_str()
                 .or_else(|| f["url_private"].as_str())
-                .unwrap_or(&img)
+                .or(image_url.as_deref())
+                .unwrap_or_default()
                 .to_owned();
+            if url.is_empty() && file_id.is_none() && image_url.is_none() {
+                continue;
+            }
+            let title = clean_opt(f["title"].as_str())
+                .or_else(|| clean_opt(f["name"].as_str()))
+                .or_else(|| is_canvas.then(|| "Slack Canvas".to_owned()));
+            let pretty = clean_opt(f["pretty_type"].as_str()).or_else(|| {
+                Some(match kind {
+                    crate::model::SlackFileKind::Canvas => "Canvas".into(),
+                    crate::model::SlackFileKind::Pdf => "PDF".into(),
+                    crate::model::SlackFileKind::Image => "Image".into(),
+                    crate::model::SlackFileKind::Code => "Code".into(),
+                    crate::model::SlackFileKind::Document => "Document".into(),
+                    crate::model::SlackFileKind::Other => "File".into(),
+                })
+            });
+            let mut fields = Vec::new();
+            if let Some(sz) = f["size"].as_u64().filter(|&n| n > 0) {
+                fields.push(format_byte_size(sz));
+            }
+            let badge = if is_canvas {
+                Some("Canvas".into())
+            } else if kind == crate::model::SlackFileKind::Pdf {
+                Some("PDF".into())
+            } else {
+                None
+            };
+            let color = if is_canvas {
+                Some("#1d9bd1".into())
+            } else if kind == crate::model::SlackFileKind::Pdf {
+                Some("#e01e5a".into())
+            } else {
+                None
+            };
             out.push(LinkPreview {
                 url,
-                title: clean_opt(f["title"].as_str()).or_else(|| clean_opt(f["name"].as_str())),
-                text: None,
-                site_name: clean_opt(f["pretty_type"].as_str()),
+                title,
+                text: clean_opt(f["preview_plain_text"].as_str())
+                    .or_else(|| clean_opt(f["preview"].as_str()))
+                    .map(|s| s.chars().take(180).collect()),
+                site_name: pretty,
                 author_name: None,
-                badge: None,
-                fields: Vec::new(),
-                color: None,
-                footer: None,
+                badge,
+                fields,
+                color,
+                footer: is_canvas.then(|| "Click to open in OpenIDEA tab".into()),
                 service_icon_url: None,
                 service_icon_data_url: None,
                 thumb_url: None,
                 thumb_data_url: None,
-                image_url: Some(img),
+                image_url,
                 image_data_url: None,
                 is_file: true,
+                file_id: file_id.map(str::to_owned),
                 needs_permission: false,
                 auth_provider: None,
                 auth_prompt: None,
@@ -237,6 +278,16 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
     }
 
     out
+}
+
+fn format_byte_size(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", (bytes as f64 / 1024.0).max(1.0))
+    } else {
+        format!("{bytes} B")
+    }
 }
 
 /// Converts Slack `<https://...|label>` tokens inside attachment footers/blocks into readable labels.

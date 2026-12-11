@@ -1037,6 +1037,182 @@ pub fn search_messages(
     Ok(out)
 }
 
+/// Lists Slack Files & Canvases (`files.list`; use `types = "spaces"` for Canvases or `"all"` for all files).
+pub fn list_files(
+    workspace_host: Option<&str>,
+    types: &str,
+    count: u32,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    let count_str = count.clamp(1, 100).to_string();
+    let v = get_query(
+        workspace_host,
+        "files.list",
+        SECRET_USER_TOKEN,
+        &[("types", types), ("count", count_str.as_str())],
+    )?;
+    let files = v["files"].as_array().cloned().unwrap_or_default();
+    let mut out = Vec::with_capacity(files.len());
+    for f in &files {
+        if let Some(parsed) = crate::slack_files::parse_slack_file(f, users) {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
+/// Searches Slack Files & Canvases (`search.files`).
+pub fn search_files(
+    workspace_host: Option<&str>,
+    query: &str,
+    count: u32,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    let count_str = count.clamp(1, 100).to_string();
+    let v = get_query(
+        workspace_host,
+        "search.files",
+        SECRET_USER_TOKEN,
+        &[("query", query), ("count", count_str.as_str())],
+    )?;
+    let matches = v["files"]["matches"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(matches.len());
+    for f in &matches {
+        if let Some(parsed) = crate::slack_files::parse_slack_file(f, users) {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
+/// Fetches detailed metadata for a single Slack File or Canvas (`files.info`).
+pub fn fetch_file_info(
+    workspace_host: Option<&str>,
+    file_id: &str,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<crate::model::SlackFile, SlackApiError> {
+    let v = get_query(
+        workspace_host,
+        "files.info",
+        SECRET_USER_TOKEN,
+        &[("file", file_id)],
+    )?;
+    crate::slack_files::parse_slack_file(&v["file"], users)
+        .ok_or_else(|| SlackApiError::Api("file_not_found".into()))
+}
+
+/// Downloads a private Slack file or Canvas HTML document (`url_private_download` / `url_private`)
+/// strictly from Slack-owned HTTPS hosts using the Keychain Bearer token (max 4 MiB).
+pub fn download_private_file(url: &str) -> Result<(Vec<u8>, String), SlackApiError> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(SlackApiError::Transport("unsupported file URL".into()));
+    };
+    let host = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !(host == "files.slack.com" || host == "slack.com" || host.ends_with(".slack.com")) {
+        return Err(SlackApiError::Transport(
+            "refused non-Slack private file host".into(),
+        ));
+    }
+    let req = HttpRequest {
+        method: "GET".into(),
+        url: url.to_owned(),
+        headers: build_headers(SECRET_USER_TOKEN, None),
+        body: None,
+        timeout_ms: Some(15_000),
+    };
+    let resp = host::fetch(&req).map_err(|e| SlackApiError::Transport(format_error(&e)))?;
+    if resp.status == 429 {
+        let retry = resp
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .and_then(|(_, v)| v.trim().parse::<u32>().ok())
+            .unwrap_or(15)
+            .clamp(1, 300);
+        return Err(SlackApiError::RateLimited {
+            retry_after_sec: retry,
+        });
+    }
+    if resp.status == 401 || resp.status == 403 {
+        return Err(SlackApiError::Api("token_expired".into()));
+    }
+    if resp.status >= 400 {
+        return Err(SlackApiError::Transport(format!(
+            "File download HTTP {}",
+            resp.status
+        )));
+    }
+    if resp.body.len() > 4 * 1024 * 1024 {
+        return Err(SlackApiError::Transport(
+            "File exceeds 4 MiB inline preview limit — open in Slack instead.".into(),
+        ));
+    }
+    let mime = resp
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| {
+            v.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    Ok((resp.body, mime))
+}
+
+/// Creates a new standalone Slack Canvas (`canvases.create`) from Markdown and returns its canvas ID.
+pub fn create_canvas(
+    workspace_host: Option<&str>,
+    title: &str,
+    markdown: &str,
+) -> Result<String, SlackApiError> {
+    let body = serde_json::json!({
+        "title": title,
+        "document_content": {
+            "type": "markdown",
+            "markdown": markdown,
+        }
+    });
+    let v = post_json(workspace_host, "canvases.create", SECRET_USER_TOKEN, &body)?;
+    v["canvas_id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| SlackApiError::Api("missing_canvas_id".into()))
+}
+
+/// Replaces a Slack Canvas's document content with updated Markdown (`canvases.edit`).
+pub fn edit_canvas(
+    workspace_host: Option<&str>,
+    canvas_id: &str,
+    markdown: &str,
+) -> Result<(), SlackApiError> {
+    let body = serde_json::json!({
+        "canvas_id": canvas_id,
+        "changes": [{
+            "operation": "replace",
+            "document_content": {
+                "type": "markdown",
+                "markdown": markdown,
+            }
+        }]
+    });
+    let _ = post_json(workspace_host, "canvases.edit", SECRET_USER_TOKEN, &body)?;
+    Ok(())
+}
+
 /// Requests a dynamic Socket Mode `wss://` URL via `apps.connections.open` using `slack_app_token`.
 pub fn open_socket_connection() -> Result<String, SlackApiError> {
     let v = post_json(

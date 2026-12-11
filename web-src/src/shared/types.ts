@@ -82,6 +82,7 @@ export interface LinkPreview {
   imageUrl?: string | null;
   imageDataUrl?: string | null;
   isFile?: boolean;
+  fileId?: string | null;
   needsPermission?: boolean;
   authProvider?: string | null;
   authPrompt?: string | null;
@@ -180,6 +181,50 @@ export interface SidebarSnapshot {
   channels: Conversation[];
   threads: ThreadSummary[];
   dms: Conversation[];
+  files?: SlackFile[];
+  recentFileIds?: string[];
+  filesMissingScope?: string | null;
+}
+
+export type SlackFileKind = "canvas" | "pdf" | "image" | "code" | "document" | "other";
+
+export interface SlackFile {
+  id: string;
+  title: string;
+  name: string;
+  kind: SlackFileKind;
+  filetype: string;
+  prettyType: string;
+  mimetype: string;
+  size: number;
+  userId: string;
+  authorName: string;
+  created: number;
+  updated: number;
+  urlPrivate?: string | null;
+  urlPrivateDownload?: string | null;
+  permalink?: string | null;
+  previewText?: string | null;
+  channels?: string[];
+  isStarred: boolean;
+  isCanvas: boolean;
+  readTimeMin?: number | null;
+  lastViewedAt?: number | null;
+}
+
+export interface FileTabSnapshot {
+  tabKey: string;
+  file: SlackFile;
+  contentMarkdown?: string | null;
+  contentCode?: string | null;
+  mediaDataUrl?: string | null;
+  canEdit: boolean;
+  loading: boolean;
+  missingScope?: string | null;
+  lastError?: string | null;
+  users: Record<string, string>;
+  userProfiles?: Record<string, UserView>;
+  demoMode: boolean;
 }
 
 export interface TabSnapshot {

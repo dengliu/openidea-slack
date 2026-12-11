@@ -6,6 +6,7 @@ export interface LinkPreviewCardProps {
   compact?: boolean;
   authState?: ProviderAuthState | null;
   onOpenUrl?: (url: string) => void;
+  onOpenFile?: (fileId: string, url?: string) => void;
   onDismiss?: () => void;
   onLoadThumbnail?: () => void;
   onConnectProvider?: (provider: string, url: string) => void;
@@ -24,6 +25,7 @@ export function LinkPreviewCard({
   compact = false,
   authState = null,
   onOpenUrl,
+  onOpenFile,
   onDismiss,
   onLoadThumbnail,
   onConnectProvider,
@@ -32,6 +34,10 @@ export function LinkPreviewCard({
 }: LinkPreviewCardProps) {
   const accentColor = preview.color || undefined;
   const open = () => {
+    if (preview.fileId && onOpenFile) {
+      onOpenFile(preview.fileId, preview.url || undefined);
+      return;
+    }
     if (preview.url) onOpenUrl?.(preview.url);
   };
 
@@ -304,18 +310,22 @@ export function LinkPreviewCard({
           )}
 
           <div className="unfurl-title-row">
-            {preview.url ? (
+            {preview.url || preview.fileId ? (
               <a
                 className="unfurl-title"
-                href={preview.url}
-                title={preview.url}
+                href={preview.url || "#"}
+                title={preview.fileId ? "Open in OpenIDEA Tab" : preview.url}
                 onClick={(e) => {
                   e.preventDefault();
                   open();
                 }}
               >
                 <span>{preview.title || preview.url}</span>
-                <ExternalLinkIcon size={11} />
+                {preview.fileId ? (
+                  <span className="pill" style={{ marginLeft: 4 }}>Open in Tab</span>
+                ) : (
+                  <ExternalLinkIcon size={11} />
+                )}
               </a>
             ) : (
               preview.title && <span className="unfurl-title">{preview.title}</span>

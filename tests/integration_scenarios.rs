@@ -3915,3 +3915,168 @@ fn scenario_24_message_hover_actions_edit_delete_and_socket_message_deleted() {
         .tab_snapshot(&ConversationKey::channel("C_ENG", false));
     assert!(snap3.messages.is_empty());
 }
+
+#[test]
+fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-canvas-token");
+
+    host.on_fetch(|req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_ENG", "name": "engineering", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/files.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "files": [
+                    {
+                        "id": "F_RFC_99",
+                        "title": "[RFC] Tachyon new mai-dev branch",
+                        "name": "rfc.canvas",
+                        "filetype": "quip",
+                        "pretty_type": "Canvas",
+                        "mimetype": "application/vnd.slack-docs",
+                        "size": 1024,
+                        "user": "U_ME",
+                        "created": 1765900000,
+                        "updated": 1765905000,
+                        "permalink": "https://microsoft-ai.enterprise.slack.com/docs/T1/F_RFC_99",
+                        "url_private_download": "https://files.slack.com/files-pri/T1-F_RFC_99/download/canvas",
+                        "channels": ["C_ENG"]
+                    }
+                ]
+            })));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_RFC_99",
+                    "title": "[RFC] Tachyon new mai-dev branch",
+                    "name": "rfc.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "size": 1024,
+                    "user": "U_ME",
+                    "created": 1765900000,
+                    "updated": 1765905000,
+                    "permalink": "https://microsoft-ai.enterprise.slack.com/docs/T1/F_RFC_99",
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_RFC_99/download/canvas",
+                    "channels": ["C_ENG"]
+                }
+            })));
+        }
+        if req.url == "https://files.slack.com/files-pri/T1-F_RFC_99/download/canvas" {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: b"<h1>[RFC] Tachyon new mai-dev branch</h1><h2>Problem</h2><p>CI runs on <code>main</code>.</p><ul><li>Item 1</li><li>Item 2</li></ul>".to_vec(),
+            });
+        }
+        if req.url.ends_with("/canvases.edit") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            assert_eq!(body["canvas_id"], "F_RFC_99");
+            assert_eq!(body["changes"][0]["operation"], "replace");
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.ends_with("/canvases.create") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "canvas_id": "F_NEW_CANVAS"
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // 1. Refresh files from sidebar populates `files` with our Canvas.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"refreshFiles"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    let sidebar = plugin.state.sidebar_snapshot();
+    assert_eq!(sidebar.files.len(), 1);
+    assert_eq!(sidebar.files[0].id, "F_RFC_99");
+    assert!(sidebar.files[0].is_canvas);
+
+    // 2. Opening the Canvas opens an OpenIDEA `file` editor tab and converts HTML -> Markdown.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({"op": "openFile", "fileId": "F_RFC_99", "focus": true, "split": false}).to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let file_snap = plugin.state.file_tab_snapshot("F_RFC_99");
+    let md = file_snap
+        .content_markdown
+        .as_deref()
+        .expect("canvas HTML should convert to Markdown");
+    assert!(md.contains("# [RFC] Tachyon new mai-dev branch"));
+    assert!(md.contains("## Problem"));
+    assert!(md.contains("`main`"));
+    assert!(md.contains("- Item 1"));
+    assert!(file_snap.can_edit);
+
+    // 3. Editing the Canvas in the OpenIDEA tab calls `canvases.edit` and updates cached Markdown.
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_RFC_99",
+                serde_json::json!({
+                    "op": "saveCanvas",
+                    "markdown": "# [RFC] Tachyon\n\nApproved!"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let updated_snap = plugin.state.file_tab_snapshot("F_RFC_99");
+    assert_eq!(
+        updated_snap.content_markdown.as_deref(),
+        Some("# [RFC] Tachyon\n\nApproved!")
+    );
+
+    // 4. Starring the file updates `is_starred` in snapshot.
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message("file:F_RFC_99", r#"{"op":"toggleStar"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert!(plugin.state.file_tab_snapshot("F_RFC_99").file.is_starred);
+}

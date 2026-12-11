@@ -2,7 +2,8 @@
 //! Slack sidebar web view (`web/sidebar.html`), and individual keyed
 //! conversation web tabs (`web/chat.html`).
 use crate::model::{
-    LinkPreview, ProviderAuthState, SectionFilter, SectionSort, SidebarSnapshot, TabSnapshot,
+    FileTabSnapshot, LinkPreview, ProviderAuthState, SectionFilter, SectionSort, SidebarSnapshot,
+    TabSnapshot,
 };
 use serde::{Deserialize, Serialize};
 
@@ -75,6 +76,19 @@ pub enum SidebarCommand {
         channel_id: String,
         section_id: String,
     },
+    RefreshFiles,
+    OpenFile {
+        file_id: String,
+        #[serde(default)]
+        split: bool,
+    },
+    ToggleStarFile {
+        file_id: String,
+    },
+    CreateCanvas {
+        title: String,
+    },
+    AuthorizeFilesScopes,
     OpenExternal {
         url: String,
     },
@@ -163,9 +177,44 @@ pub enum TabCommand {
     ToggleMute,
     MarkRead,
     ReauthorizeSlack,
+    OpenFile {
+        #[serde(default)]
+        file_id: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        split: bool,
+    },
     OpenInSlack {
         url: Option<String>,
     },
+}
+
+/// Messages sent from a Slack Canvas / File editor tab (`web/file.html`) to Rust Wasm.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum FileTabCommand {
+    Ready,
+    Refresh,
+    ToggleStar,
+    SaveCanvas { markdown: String },
+    CopyText { text: String },
+    OpenExternal { url: String },
+    InvestigateInAgent,
+    AuthorizeFilesScopes,
+}
+
+/// Outbound envelopes pushed from Rust Wasm to a keyed `web/file.html` tab instance.
+#[derive(Clone, Debug, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum FileTabOutbound {
+    State { snapshot: Box<FileTabSnapshot> },
+    Saved,
+    Error { message: String },
 }
 
 /// Outbound envelopes pushed from Rust Wasm to `web/sidebar.html`.

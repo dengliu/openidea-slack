@@ -179,6 +179,17 @@ function sameFormats(a: ActiveFormats, b: ActiveFormats): boolean {
   );
 }
 
+const SLACK_FILE_OR_CANVAS_URL_RE =
+  /^https?:\/\/[^/]*slack\.com\/(?:docs\/[^/]+\/F[A-Z0-9]+|canvas\/F[A-Z0-9]+|files\/[^/]+\/F[A-Z0-9]+)/i;
+
+function openUrlOrSlackFile(url: string) {
+  if (SLACK_FILE_OR_CANVAS_URL_RE.test(url.trim())) {
+    send({ op: "openFile", url: url.trim(), split: true });
+  } else {
+    send({ op: "openInSlack", url });
+  }
+}
+
 export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnapshot | null }) {
   const [snapshot, setSnapshot] = useState<TabSnapshot | null>(initialSnapshot);
   const [draft, setDraft] = useState(initialSnapshot?.draft.text ?? "");
@@ -1165,7 +1176,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                   }, 1800);
                 }
               }}
-              onOpenUrl={(url) => send({ op: "openInSlack", url })}
+              onOpenUrl={openUrlOrSlackFile}
               onOpenThread={(split) => {
                 setMoreMenuTs(null);
                 send({ op: "openThread", channelId: msg.channelId, threadTs: msg.ts, split });
@@ -1509,7 +1520,10 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                       preview={preview}
                       compact
                       authState={preview.authProvider ? providerAuths[preview.authProvider] ?? null : null}
-                      onOpenUrl={(u) => send({ op: "openInSlack", url: u })}
+                      onOpenUrl={openUrlOrSlackFile}
+                      onOpenFile={(fileId, u) =>
+                        send({ op: "openFile", fileId, url: u ?? null, split: true })
+                      }
                       onConnectProvider={(provider, u) =>
                         send({ op: "connectProvider", provider, url: u })
                       }
@@ -1983,6 +1997,9 @@ function MessageRow({
                 preview={att}
                 authState={att.authProvider ? providerAuths[att.authProvider] ?? null : null}
                 onOpenUrl={onOpenUrl}
+                onOpenFile={(fileId, u) =>
+                  send({ op: "openFile", fileId, url: u ?? null, split: true })
+                }
                 onConnectProvider={(provider, u) =>
                   send({ op: "connectProvider", provider, url: u, messageTs: msg.ts })
                 }

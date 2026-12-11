@@ -11,6 +11,7 @@ pub mod protocol;
 pub mod provider_auth;
 pub mod redaction;
 pub mod slack_api;
+pub mod slack_files;
 pub mod slack_sections;
 pub mod state;
 
@@ -19,10 +20,12 @@ use crate::code_links::{
 };
 use crate::model::{
     ConversationKey, ConversationKind, DraftEntry, LinkPreview, Message, OAuthFlow,
-    ProviderAuthState, SyncMode,
+    ProviderAuthState, SlackFile, SlackFileKind, SyncMode,
 };
 use crate::pkce::PkceChallenge;
-use crate::protocol::{SidebarCommand, SidebarOutbound, TabCommand, TabOutbound};
+use crate::protocol::{
+    FileTabCommand, FileTabOutbound, SidebarCommand, SidebarOutbound, TabCommand, TabOutbound,
+};
 use crate::provider_auth::{
     DevicePollOutcome, PendingGitHubAuth, ProviderFetchResult, SECRET_DATADOG_API_KEY,
     SECRET_DATADOG_APP_KEY, SECRET_DATADOG_OAUTH_TOKEN, SECRET_DATADOG_REFRESH_TOKEN,
@@ -32,7 +35,7 @@ use crate::redaction::scan_and_redact;
 use crate::slack_api::{
     SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_REFRESH_TOKEN, SECRET_USER_TOKEN, SlackApiError,
 };
-use crate::state::SlackState;
+use crate::state::{CachedFileContent, SlackState};
 use openidea_plugin::host::{WebSocket, WebSocketRequest};
 use openidea_plugin::search::{SearchItem, SearchPage, SearchProvider, SearchTarget};
 use openidea_plugin::views::{TabPlacement, View, ViewEvent, Viewport, Views, WebTab, WebTabPatch};
@@ -44,6 +47,7 @@ use openidea_plugin::{
 use serde_json::Value;
 
 const SIDEBAR_VIEW_ID: &str = "slack";
+const FILE_TAB_ID: &str = "file";
 const STATUS_ITEM_ID: &str = "slack-status";
 const TIMER_ACTIVE_POLL: &str = "slack-poll-active";
 const TIMER_BG_POLL: &str = "slack-poll-bg";
@@ -724,6 +728,7 @@ impl SlackPlugin {
         self.hydrate_avatars(&uids_to_hydrate, 16);
         self.enrich_history_link_previews(&mut msgs, 4);
         self.hydrate_message_thumbnails(&msgs, 12, false);
+        self.harvest_files_from_messages(&msgs);
         let changed = self.state.merge_messages(key, msgs);
         self.state.auth_expired = false;
         self.state.last_error = None;
@@ -1908,6 +1913,15 @@ impl SlackPlugin {
         workspace_override: Option<String>,
         pkce: PkceChallenge,
     ) -> Result<(), Error> {
+        self.sign_in_oauth_with_extra_scopes(workspace_override, &[], pkce)
+    }
+
+    pub fn sign_in_oauth_with_extra_scopes(
+        &mut self,
+        workspace_override: Option<String>,
+        extra_scopes: &[&str],
+        pkce: PkceChallenge,
+    ) -> Result<(), Error> {
         self.state.reload_settings();
 
         if let Some(raw_host) = workspace_override {
@@ -1953,22 +1967,38 @@ impl SlackPlugin {
         let flow = self.state.settings.oauth_flow;
         let auth_url = match flow {
             OAuthFlow::Pkce => {
-                let scopes = "channels:read channels:history groups:read groups:history im:read im:history mpim:read mpim:history chat:write reactions:read reactions:write search:read.public search:read.private search:read.im search:read.mpim users:read";
+                let mut scopes = String::from(
+                    "channels:read channels:history groups:read groups:history im:read im:history mpim:read mpim:history chat:write reactions:read reactions:write search:read.public search:read.private search:read.im search:read.mpim users:read",
+                );
+                for extra in extra_scopes {
+                    if !scopes.split_whitespace().any(|s| s == *extra) {
+                        scopes.push(' ');
+                        scopes.push_str(extra);
+                    }
+                }
                 format!(
                     "https://slack.com/oauth/v2_user/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
                     slack_api::url_encode(&client_id),
                     slack_api::url_encode(&redirect_uri),
-                    slack_api::url_encode(scopes),
+                    slack_api::url_encode(&scopes),
                     slack_api::url_encode(&pkce.state),
                     slack_api::url_encode(&pkce.challenge),
                 )
             }
             OAuthFlow::Classic => {
-                let scopes = "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write,reactions:read,reactions:write,users:read,search:read";
+                let mut scopes = String::from(
+                    "channels:read,channels:history,groups:read,groups:history,im:read,im:history,mpim:read,mpim:history,chat:write,reactions:read,reactions:write,users:read,search:read",
+                );
+                for extra in extra_scopes {
+                    if !scopes.split(',').any(|s| s == *extra) {
+                        scopes.push(',');
+                        scopes.push_str(extra);
+                    }
+                }
                 format!(
                     "https://slack.com/oauth/v2/authorize?client_id={}&user_scope={}&redirect_uri={}&state={}",
                     slack_api::url_encode(&client_id),
-                    slack_api::url_encode(scopes),
+                    slack_api::url_encode(&scopes),
                     slack_api::url_encode(&redirect_uri),
                     slack_api::url_encode(&pkce.state),
                 )
@@ -2342,6 +2372,39 @@ impl SlackPlugin {
                 self.state.save();
                 self.push_sidebar_snapshot();
             }
+            SidebarCommand::RefreshFiles => {
+                self.sync_files();
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::OpenFile { file_id, split } => {
+                self.open_file_tab(&file_id, None, true, split, ctx)?;
+            }
+            SidebarCommand::ToggleStarFile { file_id } => {
+                self.state.toggle_file_star(&file_id);
+                self.state.save();
+                self.push_sidebar_snapshot();
+                if self.state.open_file_tabs.contains(&file_id) {
+                    self.push_file_tab_snapshot(&file_id);
+                }
+            }
+            SidebarCommand::CreateCanvas { title } => {
+                let clean = title.trim();
+                if !clean.is_empty() {
+                    self.create_and_open_canvas(clean, ctx)?;
+                }
+            }
+            SidebarCommand::AuthorizeFilesScopes => {
+                let extra = ["files:read", "canvases:read", "canvases:write"];
+                if let Err(err) =
+                    self.sign_in_oauth_with_extra_scopes(None, &extra, PkceChallenge::generate())
+                {
+                    self.state.last_error = Some(format!("{err:?}"));
+                    self.push_sidebar_snapshot();
+                } else {
+                    self.sync_files();
+                    self.push_sidebar_snapshot();
+                }
+            }
             SidebarCommand::OpenExternal { url } => {
                 let _ = host::open_url(&url);
             }
@@ -2663,6 +2726,23 @@ impl SlackPlugin {
                     self.state.last_error = Some(format!("{err:?}"));
                     self.push_tab_snapshot(key);
                     self.push_sidebar_snapshot();
+                }
+            }
+            TabCommand::OpenFile {
+                file_id,
+                url,
+                split,
+            } => {
+                let resolved_id = file_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| url.as_deref().and_then(slack_files::parse_slack_file_url));
+                if let Some(fid) = resolved_id {
+                    self.open_file_tab(&fid, url.as_deref(), true, split, ctx)?;
+                } else if let Some(u) = url {
+                    let _ = host::open_url(&u);
                 }
             }
             TabCommand::OpenInSlack { url } => {
@@ -3362,6 +3442,670 @@ impl SlackPlugin {
             }
         }
     }
+    /// Syncs Slack Canvases (`types=spaces`) and Files (`types=all`) into the Files hub.
+    /// Falls back to `search.files` if `files.list` returns `missing_scope` and never errors globally.
+    pub fn sync_files(&mut self) {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        self.maybe_proactively_refresh_slack_oauth();
+        let ws_host = self.workspace_host().map(str::to_owned);
+        let mut collected: Vec<SlackFile> = Vec::new();
+        let mut missing_scope: Option<String> = None;
+
+        for types in ["spaces", "all"] {
+            let res =
+                slack_api::list_files(ws_host.as_deref(), types, 40, &self.state.persisted.users);
+            let res = match res {
+                Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                    slack_api::list_files(
+                        ws_host.as_deref(),
+                        types,
+                        40,
+                        &self.state.persisted.users,
+                    )
+                }
+                other => other,
+            };
+            match res {
+                Ok(files) => {
+                    collected.extend(files);
+                }
+                Err(SlackApiError::Api(ref code)) if code == "missing_scope" => {
+                    missing_scope = Some("files:read".into());
+                    break;
+                }
+                Err(SlackApiError::RateLimited { .. }) => {
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+
+        if collected.is_empty()
+            && missing_scope.is_some()
+            && let Ok(found) =
+                slack_api::search_files(ws_host.as_deref(), "*", 40, &self.state.persisted.users)
+            && !found.is_empty()
+        {
+            collected.extend(found);
+            missing_scope = None;
+        }
+
+        self.state.persisted.files_missing_scope = missing_scope;
+        if !collected.is_empty() {
+            self.state.upsert_files(collected);
+        }
+        self.state.save();
+    }
+
+    /// Indexes any Slack Files or Canvases attached or linked inside synced channel/DM messages.
+    pub fn harvest_files_from_messages(&mut self, msgs: &[Message]) {
+        let mut discovered: Vec<SlackFile> = Vec::new();
+        for msg in msgs {
+            for att in &msg.attachments {
+                let fid = att
+                    .file_id
+                    .clone()
+                    .or_else(|| slack_files::parse_slack_file_url(&att.url));
+                if let Some(id) = fid {
+                    let is_canvas = att.badge.as_deref() == Some("Canvas")
+                        || att.url.contains("/docs/")
+                        || att.url.contains("/canvas/");
+                    let kind = if is_canvas {
+                        SlackFileKind::Canvas
+                    } else if att.badge.as_deref() == Some("PDF") {
+                        SlackFileKind::Pdf
+                    } else if att.image_url.is_some() {
+                        SlackFileKind::Image
+                    } else {
+                        SlackFileKind::Document
+                    };
+                    discovered.push(SlackFile {
+                        id,
+                        title: att.title.clone().unwrap_or_else(|| {
+                            if is_canvas {
+                                "Slack Canvas".into()
+                            } else {
+                                "Slack File".into()
+                            }
+                        }),
+                        name: att.title.clone().unwrap_or_default(),
+                        kind,
+                        filetype: if is_canvas {
+                            "quip".into()
+                        } else {
+                            String::new()
+                        },
+                        pretty_type: att.site_name.clone().unwrap_or_else(|| {
+                            if is_canvas {
+                                "Canvas".into()
+                            } else {
+                                "File".into()
+                            }
+                        }),
+                        mimetype: if is_canvas {
+                            "application/vnd.slack-docs".into()
+                        } else {
+                            String::new()
+                        },
+                        size: 0,
+                        user_id: msg.user_id.clone(),
+                        author_name: msg.author_name.clone(),
+                        created: msg
+                            .ts
+                            .split('.')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0),
+                        updated: msg
+                            .ts
+                            .split('.')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0),
+                        url_private: None,
+                        url_private_download: None,
+                        permalink: (!att.url.is_empty()).then(|| att.url.clone()),
+                        preview_text: att.text.clone(),
+                        channels: vec![msg.channel_id.clone()],
+                        is_starred: false,
+                        is_canvas,
+                        read_time_min: None,
+                        last_viewed_at: None,
+                    });
+                }
+            }
+            for url in link_preview::extract_urls(&msg.text) {
+                if let Some(id) = slack_files::parse_slack_file_url(&url)
+                    && !self.state.persisted.files.contains_key(&id)
+                    && !discovered.iter().any(|f| f.id == id)
+                {
+                    let is_canvas = url.contains("/docs/") || url.contains("/canvas/");
+                    discovered.push(SlackFile {
+                        id: id.clone(),
+                        title: if is_canvas {
+                            format!("Slack Canvas ({id})")
+                        } else {
+                            format!("Slack File ({id})")
+                        },
+                        kind: if is_canvas {
+                            SlackFileKind::Canvas
+                        } else {
+                            SlackFileKind::Document
+                        },
+                        filetype: if is_canvas {
+                            "quip".into()
+                        } else {
+                            String::new()
+                        },
+                        pretty_type: if is_canvas {
+                            "Canvas".into()
+                        } else {
+                            "File".into()
+                        },
+                        user_id: msg.user_id.clone(),
+                        author_name: msg.author_name.clone(),
+                        created: msg
+                            .ts
+                            .split('.')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0),
+                        updated: msg
+                            .ts
+                            .split('.')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0),
+                        permalink: Some(url),
+                        channels: vec![msg.channel_id.clone()],
+                        is_canvas,
+                        ..SlackFile::default()
+                    });
+                }
+            }
+        }
+        if !discovered.is_empty() {
+            self.state.upsert_files(discovered);
+        }
+    }
+
+    /// Opens a Slack Canvas or File as a keyed, splittable OpenIDEA editor tab (`web/file.html`).
+    pub fn open_file_tab(
+        &mut self,
+        file_id: &str,
+        fallback_url: Option<&str>,
+        focus: bool,
+        split: bool,
+        _ctx: &Invocation,
+    ) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        let fid = file_id.trim();
+        if fid.is_empty() {
+            return Err(Error::Invalid("file id must not be empty".into()));
+        }
+        if !self.state.persisted.files.contains_key(fid) {
+            let is_canvas =
+                fallback_url.is_none_or(|u| u.contains("/docs/") || u.contains("/canvas/"));
+            self.state.upsert_files(vec![SlackFile {
+                id: fid.to_owned(),
+                title: if is_canvas {
+                    format!("Slack Canvas ({fid})")
+                } else {
+                    format!("Slack File ({fid})")
+                },
+                kind: if is_canvas {
+                    SlackFileKind::Canvas
+                } else {
+                    SlackFileKind::Document
+                },
+                pretty_type: if is_canvas {
+                    "Canvas".into()
+                } else {
+                    "File".into()
+                },
+                permalink: fallback_url.map(str::to_owned),
+                is_canvas,
+                ..SlackFile::default()
+            }]);
+        }
+        self.state.record_file_viewed(fid, Self::now_epoch_sec());
+        self.state.save();
+
+        let tab_key = format!("file:{fid}");
+        let initial_title = self
+            .state
+            .persisted
+            .files
+            .get(fid)
+            .map(|f| f.title.clone())
+            .unwrap_or_else(|| format!("Slack File {fid}"));
+        let mut tab = WebTab::new(FILE_TAB_ID, &tab_key, &initial_title);
+        tab.params = Some(
+            serde_json::json!({
+                "tabKey": tab_key,
+                "fileId": fid,
+            })
+            .to_string(),
+        );
+        tab.focus = focus;
+        tab.placement = if split {
+            TabPlacement::SplitRight
+        } else {
+            TabPlacement::Active
+        };
+        host::open_web_tab(&tab)?;
+        self.state.open_file_tabs.insert(fid.to_owned());
+
+        self.load_file_content(fid, false);
+        if let Some(updated_title) = self.state.persisted.files.get(fid).map(|f| f.title.clone())
+            && updated_title != initial_title
+        {
+            let _ = host::update_web_tab(
+                FILE_TAB_ID,
+                &tab_key,
+                &WebTabPatch {
+                    title: Some(updated_title),
+                    ..WebTabPatch::default()
+                },
+            );
+        }
+        self.push_file_tab_snapshot(fid);
+        self.push_sidebar_snapshot();
+        Ok(())
+    }
+
+    pub fn push_file_tab_snapshot(&self, file_id: &str) {
+        let snap = self.state.file_tab_snapshot(file_id);
+        let tab_key = format!("file:{file_id}");
+        if let Ok(json) = serde_json::to_string(&FileTabOutbound::State {
+            snapshot: Box::new(snap),
+        }) {
+            let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
+        }
+    }
+
+    pub fn load_file_content(&mut self, file_id: &str, force: bool) {
+        if self.state.persisted.demo_mode {
+            return;
+        }
+        if !force
+            && self
+                .state
+                .file_contents
+                .get(file_id)
+                .is_some_and(|c| c.loaded)
+        {
+            return;
+        }
+        if !self.state.is_authenticated() {
+            return;
+        }
+        self.maybe_proactively_refresh_slack_oauth();
+        let _task = host::begin_task("Loading Slack Canvas / File…", false);
+        let ws_host = self.workspace_host().map(str::to_owned);
+
+        let info_res =
+            slack_api::fetch_file_info(ws_host.as_deref(), file_id, &self.state.persisted.users);
+        let info_res = match info_res {
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                slack_api::fetch_file_info(ws_host.as_deref(), file_id, &self.state.persisted.users)
+            }
+            other => other,
+        };
+        let mut content = CachedFileContent {
+            loaded: true,
+            ..CachedFileContent::default()
+        };
+        match info_res {
+            Ok(file) => {
+                self.state.upsert_files(vec![file]);
+                self.state.persisted.files_missing_scope = None;
+            }
+            Err(SlackApiError::Api(ref code)) if code == "missing_scope" => {
+                content.missing_scope = Some("files:read".into());
+                self.state.persisted.files_missing_scope = Some("files:read".into());
+                self.state.file_contents.insert(file_id.to_owned(), content);
+                self.state.save();
+                return;
+            }
+            Err(err) if err.is_auth_expired() => {
+                self.handle_api_error(err);
+                content.last_error =
+                    Some("Slack session expired — re-sign in to load this file.".into());
+                self.state.file_contents.insert(file_id.to_owned(), content);
+                return;
+            }
+            Err(err) => {
+                content.last_error = Some(err.message());
+            }
+        }
+
+        let Some(file) = self.state.persisted.files.get(file_id).cloned() else {
+            self.state.file_contents.insert(file_id.to_owned(), content);
+            return;
+        };
+
+        let download_url = file
+            .url_private_download
+            .clone()
+            .or_else(|| file.url_private.clone());
+        if let Some(url) = download_url {
+            match slack_api::download_private_file(&url) {
+                Ok((bytes, resp_mime)) => {
+                    if file.is_canvas {
+                        let raw = String::from_utf8_lossy(&bytes);
+                        let md = slack_files::canvas_html_to_markdown(&raw);
+                        if !md.is_empty() {
+                            let mins = slack_files::estimate_read_time_min(&md);
+                            if let Some(stored) = self.state.persisted.files.get_mut(file_id) {
+                                stored.read_time_min = Some(mins);
+                            }
+                            content.content_markdown = Some(md);
+                            content.last_error = None;
+                        }
+                    } else if file.kind == SlackFileKind::Image {
+                        let mime = if resp_mime.starts_with("image/") {
+                            resp_mime
+                        } else {
+                            slack_api::sniff_image_mime(&bytes).to_owned()
+                        };
+                        content.media_data_url = Some(format!(
+                            "data:{mime};base64,{}",
+                            slack_api::base64_standard_encode(&bytes)
+                        ));
+                        content.last_error = None;
+                    } else if file.kind == SlackFileKind::Pdf {
+                        content.media_data_url = Some(format!(
+                            "data:application/pdf;base64,{}",
+                            slack_api::base64_standard_encode(&bytes)
+                        ));
+                        content.last_error = None;
+                    } else if slack_files::is_text_like_file(&file) {
+                        let text = String::from_utf8_lossy(&bytes).into_owned();
+                        if matches!(
+                            file.filetype.to_ascii_lowercase().as_str(),
+                            "markdown" | "md" | "post"
+                        ) {
+                            content.content_markdown = Some(text);
+                        } else {
+                            content.content_code = Some(text);
+                        }
+                        content.last_error = None;
+                    }
+                }
+                Err(err) => {
+                    if content.last_error.is_none() {
+                        content.last_error = Some(err.message());
+                    }
+                }
+            }
+        }
+        if content.content_markdown.is_none()
+            && content.content_code.is_none()
+            && content.media_data_url.is_none()
+            && let Some(prev) = &file.preview_text
+        {
+            if file.is_canvas {
+                content.content_markdown = Some(prev.clone());
+            } else {
+                content.content_code = Some(prev.clone());
+            }
+        }
+
+        self.state.file_contents.insert(file_id.to_owned(), content);
+        self.state.save();
+    }
+
+    fn create_and_open_canvas(&mut self, title: &str, ctx: &Invocation) -> Result<(), Error> {
+        let initial_md = format!("# {title}\n\n## Context\n\n");
+        let canvas_id = if self.state.persisted.demo_mode {
+            self.state.next_demo_seq += 1;
+            let id = format!("F0DEMO_{}", self.state.next_demo_seq);
+            let now = Self::now_epoch_sec();
+            self.state.upsert_files(vec![SlackFile {
+                id: id.clone(),
+                title: title.to_owned(),
+                name: format!("{title}.canvas"),
+                kind: SlackFileKind::Canvas,
+                filetype: "quip".into(),
+                pretty_type: "Canvas".into(),
+                mimetype: "application/vnd.slack-docs".into(),
+                size: initial_md.len() as u64,
+                user_id: "U_ME".into(),
+                author_name: "You".into(),
+                created: now,
+                updated: now,
+                is_canvas: true,
+                read_time_min: Some(1),
+                ..SlackFile::default()
+            }]);
+            self.state.file_contents.insert(
+                id.clone(),
+                CachedFileContent {
+                    content_markdown: Some(initial_md),
+                    loaded: true,
+                    ..CachedFileContent::default()
+                },
+            );
+            id
+        } else {
+            self.maybe_proactively_refresh_slack_oauth();
+            let ws_host = self.workspace_host().map(str::to_owned);
+            let res = slack_api::create_canvas(ws_host.as_deref(), title, &initial_md);
+            let res = match res {
+                Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                    slack_api::create_canvas(ws_host.as_deref(), title, &initial_md)
+                }
+                other => other,
+            };
+            match res {
+                Ok(id) => {
+                    let now = Self::now_epoch_sec();
+                    let me_uid = self
+                        .state
+                        .persisted
+                        .workspace
+                        .as_ref()
+                        .map(|w| w.user_id.clone())
+                        .unwrap_or_default();
+                    let me_name = self
+                        .state
+                        .persisted
+                        .workspace
+                        .as_ref()
+                        .map(|w| w.user_name.clone())
+                        .unwrap_or_else(|| "You".into());
+                    self.state.upsert_files(vec![SlackFile {
+                        id: id.clone(),
+                        title: title.to_owned(),
+                        kind: SlackFileKind::Canvas,
+                        filetype: "quip".into(),
+                        pretty_type: "Canvas".into(),
+                        mimetype: "application/vnd.slack-docs".into(),
+                        size: initial_md.len() as u64,
+                        user_id: me_uid,
+                        author_name: me_name,
+                        created: now,
+                        updated: now,
+                        is_canvas: true,
+                        read_time_min: Some(1),
+                        ..SlackFile::default()
+                    }]);
+                    self.state.file_contents.insert(
+                        id.clone(),
+                        CachedFileContent {
+                            content_markdown: Some(initial_md),
+                            loaded: true,
+                            ..CachedFileContent::default()
+                        },
+                    );
+                    id
+                }
+                Err(SlackApiError::Api(ref code)) if code == "missing_scope" => {
+                    self.state.persisted.files_missing_scope = Some("canvases:write".into());
+                    self.state.save();
+                    self.push_sidebar_snapshot();
+                    return Err(Error::Failed(
+                        "Missing Slack `canvases:write` scope — click Grant Files & Canvases access in the Files tab."
+                            .into(),
+                    ));
+                }
+                Err(err) => {
+                    let msg = err.message();
+                    self.handle_api_error(err);
+                    self.push_sidebar_snapshot();
+                    return Err(Error::Failed(msg));
+                }
+            }
+        };
+        self.open_file_tab(&canvas_id, None, true, false, ctx)
+    }
+
+    fn pick_file_id(&self, title: &str) -> Result<Option<String>, Error> {
+        let items: Vec<PickItem> = self
+            .state
+            .sorted_files()
+            .into_iter()
+            .map(|f| PickItem {
+                key: f.id,
+                label: f.title,
+                description: Some(format!("{} · {}", f.pretty_type, f.author_name)),
+            })
+            .collect();
+        if items.is_empty() {
+            host::notify(
+                NotificationLevel::Info,
+                "Slack Files",
+                "No Slack Canvases or Files synced yet. Open the Slack Sidebar › Files tab to load them.",
+            );
+            return Ok(None);
+        }
+        host::pick(title, &items)
+    }
+
+    fn handle_file_tab_command(
+        &mut self,
+        file_id: &str,
+        cmd: FileTabCommand,
+        _ctx: &Invocation,
+    ) -> Result<(), Error> {
+        let tab_key = format!("file:{file_id}");
+        match cmd {
+            FileTabCommand::Ready => {
+                self.state.open_file_tabs.insert(file_id.to_owned());
+                self.load_file_content(file_id, false);
+                self.push_file_tab_snapshot(file_id);
+            }
+            FileTabCommand::Refresh => {
+                self.load_file_content(file_id, true);
+                self.push_file_tab_snapshot(file_id);
+                self.push_sidebar_snapshot();
+            }
+            FileTabCommand::ToggleStar => {
+                self.state.toggle_file_star(file_id);
+                self.state.save();
+                self.push_file_tab_snapshot(file_id);
+                self.push_sidebar_snapshot();
+            }
+            FileTabCommand::SaveCanvas { markdown } => {
+                if !self.state.persisted.demo_mode && self.state.is_authenticated() {
+                    self.maybe_proactively_refresh_slack_oauth();
+                    let ws_host = self.workspace_host().map(str::to_owned);
+                    let res = slack_api::edit_canvas(ws_host.as_deref(), file_id, &markdown);
+                    let res = match res {
+                        Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                            slack_api::edit_canvas(ws_host.as_deref(), file_id, &markdown)
+                        }
+                        other => other,
+                    };
+                    if let Err(err) = res {
+                        let msg = if matches!(&err, SlackApiError::Api(c) if c == "missing_scope") {
+                            "Missing `canvases:write` scope — click Grant Files & Canvases access to edit Canvases."
+                                .to_owned()
+                        } else {
+                            err.message()
+                        };
+                        let _ = host::post_tab_message(
+                            FILE_TAB_ID,
+                            &tab_key,
+                            &serde_json::to_string(&FileTabOutbound::Error { message: msg })
+                                .unwrap_or_default(),
+                        );
+                        return Ok(());
+                    }
+                }
+                let mins = slack_files::estimate_read_time_min(&markdown);
+                if let Some(f) = self.state.persisted.files.get_mut(file_id) {
+                    f.updated = Self::now_epoch_sec();
+                    f.read_time_min = Some(mins);
+                }
+                self.state.file_contents.insert(
+                    file_id.to_owned(),
+                    CachedFileContent {
+                        content_markdown: Some(markdown),
+                        loaded: true,
+                        ..CachedFileContent::default()
+                    },
+                );
+                self.state.save();
+                let _ = host::post_tab_message(
+                    FILE_TAB_ID,
+                    &tab_key,
+                    &serde_json::to_string(&FileTabOutbound::Saved).unwrap_or_default(),
+                );
+                self.push_file_tab_snapshot(file_id);
+                self.push_sidebar_snapshot();
+            }
+            FileTabCommand::CopyText { text } => {
+                let _ = host::copy_to_clipboard(&text);
+            }
+            FileTabCommand::OpenExternal { url } => {
+                let _ = host::open_url(&url);
+            }
+            FileTabCommand::InvestigateInAgent => {
+                let snap = self.state.file_tab_snapshot(file_id);
+                let body = snap
+                    .content_markdown
+                    .or(snap.content_code)
+                    .or(snap.file.preview_text)
+                    .unwrap_or_default();
+                let excerpt: String = body.chars().take(6000).collect();
+                let prompt = format!(
+                    "Review this Slack {} ({}) and help investigate or implement the relevant changes in the current workspace:\n\n{}",
+                    snap.file.pretty_type, snap.file.title, excerpt
+                );
+                let task = NewTask {
+                    provider: self.state.settings.agent_provider.clone(),
+                    prompt,
+                    fork: None,
+                };
+                if let Err(err) = host::start_agent_task(&task) {
+                    let _ = host::post_tab_message(
+                        FILE_TAB_ID,
+                        &tab_key,
+                        &serde_json::to_string(&FileTabOutbound::Error {
+                            message: format!("Could not start agent task: {err:?}"),
+                        })
+                        .unwrap_or_default(),
+                    );
+                }
+            }
+            FileTabCommand::AuthorizeFilesScopes => {
+                let extra = ["files:read", "canvases:read", "canvases:write"];
+                if self
+                    .sign_in_oauth_with_extra_scopes(None, &extra, PkceChallenge::generate())
+                    .is_ok()
+                {
+                    self.load_file_content(file_id, true);
+                    self.push_file_tab_snapshot(file_id);
+                    self.push_sidebar_snapshot();
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Plugin for SlackPlugin {
@@ -3403,6 +4147,35 @@ impl Plugin for SlackPlugin {
                 };
                 if let Some(k) = key {
                     self.open_conversation_tab(&k, true, false, ctx)?;
+                }
+                Ok(None)
+            }
+            "open-file" => {
+                let file_id = if let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                    let stripped = raw.strip_prefix("file:").unwrap_or(raw);
+                    if slack_files::is_slack_file_id(stripped)
+                        || self.state.persisted.files.contains_key(stripped)
+                    {
+                        Some(stripped.to_owned())
+                    } else {
+                        slack_files::parse_slack_file_url(raw)
+                    }
+                } else {
+                    self.pick_file_id("Open Slack Canvas or File")?
+                };
+                if let Some(fid) = file_id {
+                    self.open_file_tab(&fid, None, true, false, ctx)?;
+                }
+                Ok(None)
+            }
+            "create-canvas" => {
+                let title = if let Some(raw) = arg.map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw.to_owned())
+                } else {
+                    host::input("New Slack Canvas title", None)?
+                };
+                if let Some(t) = title.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+                    self.create_and_open_canvas(&t, ctx)?;
                 }
                 Ok(None)
             }
@@ -3561,7 +4334,31 @@ impl Views for SlackPlugin {
             return Ok(());
         }
 
-        // Web tab events (`channel`, `thread`, `dm`).
+        // Web tab events (`file`, `channel`, `thread`, `dm`).
+        if view == FILE_TAB_ID {
+            if let Some(msg) = event.tab_message() {
+                let file_id = msg.key.strip_prefix("file:").unwrap_or(&msg.key);
+                if let Ok(cmd) = serde_json::from_str::<FileTabCommand>(&msg.text) {
+                    self.handle_file_tab_command(file_id, cmd, ctx)?;
+                }
+                return Ok(());
+            }
+            if let Some(vis) = event.tab_visibility() {
+                let file_id = vis.key.strip_prefix("file:").unwrap_or(&vis.key);
+                if vis.visible {
+                    self.state.open_file_tabs.insert(file_id.to_owned());
+                    self.push_file_tab_snapshot(file_id);
+                }
+                return Ok(());
+            }
+            if let Some(closed_key) = event.tab_closed() {
+                let file_id = closed_key.strip_prefix("file:").unwrap_or(&closed_key);
+                self.state.open_file_tabs.remove(file_id);
+                return Ok(());
+            }
+            return Ok(());
+        }
+
         if let Some(msg) = event.tab_message() {
             if let Some(key) = ConversationKey::parse(&msg.key)
                 && let Ok(cmd) = serde_json::from_str::<TabCommand>(&msg.text)
@@ -3635,6 +4432,30 @@ impl SearchProvider for SlackPlugin {
                     target: SearchTarget::Command {
                         id: "open-conversation".into(),
                         arg: Some(key),
+                    },
+                });
+                if items.len() >= max {
+                    return Ok(SearchPage {
+                        items,
+                        has_more: true,
+                    });
+                }
+            }
+        }
+
+        for f in &snap.files {
+            let f_match = q.is_empty()
+                || f.title.to_ascii_lowercase().contains(&q)
+                || f.author_name.to_ascii_lowercase().contains(&q)
+                || f.pretty_type.to_ascii_lowercase().contains(&q);
+            if f_match {
+                items.push(SearchItem {
+                    id: format!("file:{}", f.id),
+                    title: f.title.clone(),
+                    description: Some(format!("{} · {}", f.pretty_type, f.author_name)),
+                    target: SearchTarget::Command {
+                        id: "open-file".into(),
+                        arg: Some(f.id.clone()),
                     },
                 });
                 if items.len() >= max {

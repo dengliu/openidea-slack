@@ -17,6 +17,7 @@ export default defineConfig({
       input: {
         sidebar: path.resolve(import.meta.dirname, "sidebar.html"),
         chat: path.resolve(import.meta.dirname, "chat.html"),
+        file: path.resolve(import.meta.dirname, "file.html"),
       },
     },
   },

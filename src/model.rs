@@ -293,6 +293,9 @@ pub struct LinkPreview {
     pub image_data_url: Option<String>,
     #[serde(default)]
     pub is_file: bool,
+    /// Slack File or Canvas ID (`F...`) when this attachment represents a Slack File/Canvas openable in an editor tab.
+    #[serde(default)]
+    pub file_id: Option<String>,
     #[serde(default)]
     pub needs_permission: bool,
     /// Provider ID (`"github"` | `"datadog"`) when inline sign-in is available to preview a private link.
@@ -575,6 +578,83 @@ pub struct SidebarSnapshot {
     pub channels: Vec<Conversation>,
     pub threads: Vec<ThreadSummary>,
     pub dms: Vec<Conversation>,
+    #[serde(default)]
+    pub files: Vec<SlackFile>,
+    #[serde(default)]
+    pub recent_file_ids: Vec<String>,
+    #[serde(default)]
+    pub files_missing_scope: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SlackFileKind {
+    Canvas,
+    Pdf,
+    Image,
+    Code,
+    Document,
+    #[default]
+    Other,
+}
+
+/// Metadata for a Slack Canvas or File shown in the Sidebar Files hub and openable in an OpenIDEA editor tab.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SlackFile {
+    pub id: String,
+    pub title: String,
+    pub name: String,
+    pub kind: SlackFileKind,
+    pub filetype: String,
+    pub pretty_type: String,
+    pub mimetype: String,
+    pub size: u64,
+    pub user_id: String,
+    pub author_name: String,
+    pub created: i64,
+    pub updated: i64,
+    #[serde(default)]
+    pub url_private: Option<String>,
+    #[serde(default)]
+    pub url_private_download: Option<String>,
+    #[serde(default)]
+    pub permalink: Option<String>,
+    #[serde(default)]
+    pub preview_text: Option<String>,
+    #[serde(default)]
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub is_starred: bool,
+    #[serde(default)]
+    pub is_canvas: bool,
+    #[serde(default)]
+    pub read_time_min: Option<u32>,
+    #[serde(default)]
+    pub last_viewed_at: Option<i64>,
+}
+
+/// Snapshot pushed to a keyed Slack Canvas / File editor tab (`web/file.html`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTabSnapshot {
+    pub tab_key: String,
+    pub file: SlackFile,
+    #[serde(default)]
+    pub content_markdown: Option<String>,
+    #[serde(default)]
+    pub content_code: Option<String>,
+    #[serde(default)]
+    pub media_data_url: Option<String>,
+    pub can_edit: bool,
+    pub loading: bool,
+    #[serde(default)]
+    pub missing_scope: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    pub users: BTreeMap<String, String>,
+    pub user_profiles: BTreeMap<String, UserView>,
+    pub demo_mode: bool,
 }
 
 /// Snapshot pushed to an individual Channel, Thread, or DM editor tab (`web/chat.html`).
