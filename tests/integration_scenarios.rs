@@ -1872,13 +1872,30 @@ fn scenario_17_link_unfurl_thumbnails_and_live_composer_preview() {
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
             assert_eq!(body["unfurl_links"], Value::Bool(true));
             assert_eq!(body["unfurl_media"], Value::Bool(true));
+            // Masked GitHub PR hyperlink must also send native Slack `attachments` so Native Slack renders the card!
+            let atts = body["attachments"]
+                .as_array()
+                .expect("should attach hydrated GitHub PR card on chat.postMessage");
+            assert_eq!(atts.len(), 1);
+            assert_eq!(atts[0]["title"], "#9450 feat: keyed web tabs");
+            assert_eq!(
+                atts[0]["title_link"],
+                "https://github.com/l0ng-ai/openidea/pull/9450"
+            );
+            assert_eq!(atts[0]["service_name"], "GitHub");
+            assert!(
+                atts[0]["thumb_url"]
+                    .as_str()
+                    .is_some_and(|u| u.starts_with("https://avatars.githubusercontent.com/"))
+            );
             return Ok(json_ok(serde_json::json!({
                 "ok": true,
                 "ts": "1765600001.000100",
                 "message": {
                     "ts": "1765600001.000100",
                     "user": "U_ME",
-                    "text": body["text"]
+                    "text": body["text"],
+                    "attachments": body["attachments"]
                 }
             })));
         }

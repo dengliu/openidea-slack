@@ -854,6 +854,125 @@ pub fn fetch_replies(
     Ok(msgs)
 }
 
+/// Converts an already-hydrated client `LinkPreview` into a native Slack `chat.postMessage`
+/// attachment object so Slack Desktop, Web, and Mobile render the exact same preview card
+/// (including for private GitHub PRs and masked `<url|label>` hyperlinks that Slack's servers
+/// do not unfurl on their own).
+pub fn link_preview_to_slack_attachment(preview: &crate::model::LinkPreview) -> Option<Value> {
+    if preview.auth_provider.is_some() || preview.needs_permission || preview.is_file {
+        return None;
+    }
+    let title = preview
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let text = preview
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if title.is_none() && text.is_none() {
+        return None;
+    }
+
+    let mut obj = serde_json::Map::new();
+    let fallback = match (title, preview.url.as_str()) {
+        (Some(t), u) if !u.is_empty() => format!("{t} — {u}"),
+        (Some(t), _) => t.to_owned(),
+        (None, u) => u.to_owned(),
+    };
+    obj.insert("fallback".into(), Value::String(fallback));
+
+    if let Some(color) = preview
+        .color
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("color".into(), Value::String(color.to_owned()));
+    }
+    if let Some(site) = preview
+        .site_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        obj.insert("service_name".into(), Value::String(site.to_owned()));
+    }
+    if let Some(icon) = preview
+        .service_icon_url
+        .as_deref()
+        .filter(|s| s.starts_with("https://"))
+    {
+        obj.insert("service_icon".into(), Value::String(icon.to_owned()));
+    }
+    let author_parts: Vec<&str> = [
+        preview
+            .badge
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        preview
+            .author_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if !author_parts.is_empty() {
+        obj.insert(
+            "author_name".into(),
+            Value::String(author_parts.join(" · ")),
+        );
+    }
+    if let Some(t) = title {
+        obj.insert("title".into(), Value::String(t.to_owned()));
+    }
+    if preview.url.starts_with("https://") || preview.url.starts_with("http://") {
+        obj.insert("title_link".into(), Value::String(preview.url.clone()));
+    }
+    if let Some(body) = text {
+        obj.insert("text".into(), Value::String(body.to_owned()));
+        obj.insert("mrkdwn_in".into(), serde_json::json!(["text"]));
+    }
+    if let Some(thumb) = preview
+        .thumb_url
+        .as_deref()
+        .filter(|s| s.starts_with("https://"))
+    {
+        obj.insert("thumb_url".into(), Value::String(thumb.to_owned()));
+    }
+    if let Some(img) = preview
+        .image_url
+        .as_deref()
+        .filter(|s| s.starts_with("https://"))
+    {
+        obj.insert("image_url".into(), Value::String(img.to_owned()));
+    }
+    let mut footer_parts: Vec<String> = Vec::new();
+    if let Some(f) = preview
+        .footer
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        footer_parts.push(f.to_owned());
+    }
+    for field in &preview.fields {
+        let clean = field.trim();
+        if !clean.is_empty() && !footer_parts.iter().any(|existing| existing == clean) {
+            footer_parts.push(clean.to_owned());
+        }
+    }
+    if !footer_parts.is_empty() {
+        obj.insert("footer".into(), Value::String(footer_parts.join(" · ")));
+    }
+    Some(Value::Object(obj))
+}
+
 /// Posts a message to a channel, DM, or thread (`chat.postMessage`).
 #[allow(clippy::too_many_arguments)]
 pub fn post_message(
@@ -863,6 +982,7 @@ pub fn post_message(
     thread_ts: Option<&str>,
     reply_broadcast: bool,
     unfurl_links: bool,
+    slack_attachments: &[Value],
     users: &BTreeMap<String, UserProfile>,
     current_user_id: &str,
     team_url: &str,
@@ -873,6 +993,9 @@ pub fn post_message(
         "unfurl_links": unfurl_links,
         "unfurl_media": unfurl_links,
     });
+    if !slack_attachments.is_empty() {
+        body["attachments"] = Value::Array(slack_attachments.to_vec());
+    }
     if let Some(ts) = thread_ts {
         body["thread_ts"] = Value::String(ts.to_owned());
         if reply_broadcast {

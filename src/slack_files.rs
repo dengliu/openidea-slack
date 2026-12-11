@@ -686,33 +686,15 @@ pub fn resolve_slack_emoji_unicode(raw_name: &str) -> Option<&'static str> {
         "mountain" => "⛰️",
         "headphones" | "focus" => "🎧",
         "zzz" => "💤",
-        // Popular custom workspace / tool icon fallbacks for plain-text tab strips
-        "slack" => "💬",
-        "linear" => "🟣",
-        "claude" => "✴️",
-        "anthropic" => "✴️",
-        "openai" | "chatgpt" => "✨",
-        "github" => "🐙",
-        "datadog" | "dd" => "🐶",
-        "jira" => "🔷",
-        "confluence" => "📘",
-        "notion" => "📓",
-        "figma" => "🎨",
-        "pagerduty" => "📟",
-        "aws" | "azure" | "gcp" => "☁️",
-        "kubernetes" | "k8s" => "☸️",
-        "docker" => "🐳",
-        "python" => "🐍",
-        "rust" => "🦀",
-        "mai" => "🌿",
         _ => return None,
     };
     Some(emoji)
 }
 
 /// Formats a Slack file/canvas/channel title for OpenIDEA's native plain-text tab strip:
-/// decodes HTML entities (`&amp;` -> `&`) and replaces Slack `:shortcode:` tokens with
-/// Unicode emojis.
+/// decodes HTML entities (`&amp;` -> `&`), converts standard Slack `:shortcode:` tokens
+/// to exact matching Unicode emojis, and cleanly omits custom workspace PNG emoji
+/// `:shortcodes:` that plain-text tabs cannot render (avoiding mismatched placeholder icons).
 pub fn format_tab_title(raw: &str) -> String {
     let decoded = decode_html_entities(raw);
     let mut out = String::with_capacity(decoded.len());
@@ -735,24 +717,28 @@ pub fn format_tab_title(raw: &str) -> String {
                 while k < len && bytes[k].is_ascii_digit() {
                     k += 1;
                 }
-                if k < len
-                    && bytes[k] == b':'
-                    && let Some(emoji) = resolve_slack_emoji_unicode(&decoded[i + 1..j])
-                {
-                    out.push_str(emoji);
+                if k < len && bytes[k] == b':' {
+                    if let Some(emoji) = resolve_slack_emoji_unicode(&decoded[i + 1..j]) {
+                        out.push_str(emoji);
+                    }
                     i = k + 1;
                     continue;
                 }
             }
-            if j > i + 1
-                && j - (i + 1) <= 48
-                && j < len
-                && bytes[j] == b':'
-                && let Some(emoji) = resolve_slack_emoji_unicode(&decoded[i + 1..j])
-            {
-                out.push_str(emoji);
-                i = j + 1;
-                continue;
+            if j > i + 1 && j - (i + 1) <= 48 && j < len && bytes[j] == b':' {
+                let tok = &decoded[i + 1..j];
+                // Only treat tokens containing at least one letter (and bounded cleanly) as Slack emoji shortcodes.
+                let left_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+                let right_ok = j + 1 == len || !bytes[j + 1].is_ascii_alphanumeric();
+                if left_ok && right_ok && tok.chars().any(|c| c.is_ascii_alphabetic()) {
+                    if let Some(emoji) = resolve_slack_emoji_unicode(tok) {
+                        out.push_str(emoji);
+                    }
+                    // Custom workspace PNG emoji shortcodes (e.g. `:slack:`, `:linear:`, `:claude:`, `:mai:`)
+                    // are omitted in plain-text tabs rather than showing mismatched emojis or raw `:code:`.
+                    i = j + 1;
+                    continue;
+                }
             }
         }
         let ch = decoded[i..].chars().next().unwrap();
@@ -761,7 +747,7 @@ pub fn format_tab_title(raw: &str) -> String {
     }
     let normalized = out.split_whitespace().collect::<Vec<_>>().join(" ");
     if normalized.is_empty() {
-        raw.trim().to_owned()
+        decoded.trim().to_owned()
     } else {
         normalized
     }
@@ -1168,7 +1154,7 @@ fn extract_html_attr(tag_body: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-fn decode_html_entities(s: &str) -> String {
+pub fn decode_html_entities(s: &str) -> String {
     s.replace("&nbsp;", " ")
         .replace("&amp;", "&")
         .replace("&lt;", "<")
@@ -1281,15 +1267,15 @@ mod tests {
     fn formats_tab_titles_with_unicode_emojis_and_decoded_entities() {
         assert_eq!(
             format_tab_title(":slack: Slack, :linear: Linear &amp; :claude: Claude Support Hub"),
-            "💬 Slack, 🟣 Linear & ✴️ Claude Support Hub"
+            "Slack, Linear & Claude Support Hub"
         );
         assert_eq!(
             format_tab_title(":mai: MAI Onboarding guide"),
-            "🌿 MAI Onboarding guide"
+            "MAI Onboarding guide"
         );
         assert_eq!(
-            format_tab_title(":robot_face: Bot &lt;v2&gt;"),
-            "🤖 Bot <v2>"
+            format_tab_title(":robot_face: Bot &lt;v2&gt; :rocket:"),
+            "🤖 Bot <v2> 🚀"
         );
     }
 

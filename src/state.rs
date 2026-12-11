@@ -1272,6 +1272,7 @@ impl SlackState {
             .values()
             .cloned()
             .map(|mut f| {
+                f.title = crate::slack_files::decode_html_entities(&f.title);
                 f.is_starred = f.is_starred || self.persisted.starred_file_ids.contains(&f.id);
                 if !f.user_id.is_empty()
                     && let Some(u) = self.persisted.users.get(&f.user_id)
@@ -1303,7 +1304,13 @@ impl SlackState {
                 is_canvas: true,
                 ..SlackFile::default()
             });
+        file.title = crate::slack_files::decode_html_entities(&file.title);
         file.is_starred = file.is_starred || self.persisted.starred_file_ids.contains(file_id);
+        if !file.user_id.is_empty()
+            && let Some(u) = self.persisted.users.get(&file.user_id)
+        {
+            file.author_name = u.display_name.clone();
+        }
         let cached = self.file_contents.get(file_id);
         let users = self
             .persisted

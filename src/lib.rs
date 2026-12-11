@@ -1315,6 +1315,79 @@ impl SlackPlugin {
             .collect();
         let effective_unfurl = unfurl_links && (urls.is_empty() || !active_urls.is_empty());
 
+        let mut pre_enriched: Vec<crate::model::LinkPreview> = Vec::new();
+        let mut outbound_slack_attachments: Vec<serde_json::Value> = Vec::new();
+        let mut attached_bare_count = 0usize;
+        let mut total_bare_count = 0usize;
+
+        if effective_unfurl && !active_urls.is_empty() && !self.state.persisted.demo_mode {
+            for url in active_urls.iter().take(5) {
+                let is_masked = trimmed.contains(&format!("<{url}|"));
+                if !is_masked {
+                    total_bare_count += 1;
+                }
+                let preview = if let Some(cached) = self.state.find_cached_link_preview(url) {
+                    Some(cached)
+                } else {
+                    match self.fetch_provider_preview_for_url(url) {
+                        ProviderFetchResult::Preview(p) => {
+                            if !p.needs_permission {
+                                if p.auth_provider.is_none() {
+                                    self.state.cache_link_preview((*p).clone());
+                                }
+                                Some(*p)
+                            } else {
+                                None
+                            }
+                        }
+                        ProviderFetchResult::NotMatched => {
+                            if self.can_fetch_preview_host(url, true) {
+                                let (p, allowed) = link_preview::fetch_link_preview_metadata(url);
+                                self.record_preview_host_outcome(url, allowed, true);
+                                if let Some(ref pv) = p {
+                                    self.state.cache_link_preview(pv.clone());
+                                }
+                                p
+                            } else {
+                                None
+                            }
+                        }
+                    }
+                };
+
+                if let Some(p) = preview {
+                    // Attach to `chat.postMessage` when native Slack won't unfurl it on its own:
+                    // - Any masked hyperlink (`<url|label>`), which Slack never unfurls server-side
+                    // - Any GitHub preview (private repos 404 on Slack's crawler, and OAuth `xoxp-`
+                    //   `chat.postMessage` does not invoke the workspace GitHub App unfurler)
+                    // Keep bare Datadog URLs using Slack's own Datadog App unfurl if installed.
+                    let is_local_dd_chart = p
+                        .image_url
+                        .as_deref()
+                        .is_some_and(|u| u.starts_with("datadog-chart://"));
+                    let should_send_to_slack = is_masked
+                        || (p.site_name.as_deref() == Some("GitHub") && !is_local_dd_chart);
+                    if should_send_to_slack
+                        && let Some(att_json) = slack_api::link_preview_to_slack_attachment(&p)
+                    {
+                        outbound_slack_attachments.push(att_json);
+                        if !is_masked {
+                            attached_bare_count += 1;
+                        }
+                    }
+                    pre_enriched.push(p);
+                }
+            }
+        }
+
+        // If we attached cards for all bare URLs, disable server-side unfurl_links so Native Slack
+        // doesn't duplicate the card; masked-only links are ignored by Slack's unfurler anyway.
+        let post_unfurl_links = if total_bare_count > 0 && attached_bare_count == total_bare_count {
+            false
+        } else {
+            effective_unfurl
+        };
+
         let mut posted = if self.state.persisted.demo_mode {
             self.state.next_demo_seq += 1;
             let ts = format!("1765393{:03}.000100", self.state.next_demo_seq);
@@ -1364,7 +1437,8 @@ impl SlackPlugin {
                 trimmed,
                 key.thread_ts.as_deref(),
                 reply_broadcast,
-                effective_unfurl,
+                post_unfurl_links,
+                &outbound_slack_attachments,
                 &self.state.persisted.users,
                 &current_uid,
                 &team_url,
@@ -1377,7 +1451,8 @@ impl SlackPlugin {
                         trimmed,
                         key.thread_ts.as_deref(),
                         reply_broadcast,
-                        effective_unfurl,
+                        post_unfurl_links,
+                        &outbound_slack_attachments,
                         &self.state.persisted.users,
                         &current_uid,
                         &team_url,
@@ -1402,36 +1477,8 @@ impl SlackPlugin {
         if !effective_unfurl {
             posted.attachments.clear();
         } else if !active_urls.is_empty() && !self.state.persisted.demo_mode {
-            let mut enriched = Vec::new();
-            for url in active_urls.iter().take(5) {
-                if let Some(cached) = self.state.find_cached_link_preview(url) {
-                    enriched.push(cached);
-                    continue;
-                }
-                match self.fetch_provider_preview_for_url(url) {
-                    ProviderFetchResult::Preview(p) => {
-                        if !p.needs_permission {
-                            if p.auth_provider.is_none() {
-                                self.state.cache_link_preview((*p).clone());
-                            }
-                            enriched.push(*p);
-                        }
-                        continue;
-                    }
-                    ProviderFetchResult::NotMatched => {}
-                }
-                if !self.can_fetch_preview_host(url, true) {
-                    continue;
-                }
-                let (preview, allowed) = link_preview::fetch_link_preview_metadata(url);
-                self.record_preview_host_outcome(url, allowed, true);
-                if let Some(p) = preview {
-                    self.state.cache_link_preview(p.clone());
-                    enriched.push(p);
-                }
-            }
-            if !enriched.is_empty() {
-                posted.attachments = enriched;
+            if !pre_enriched.is_empty() {
+                posted.attachments = pre_enriched;
             } else if !dismissed_norm.is_empty() {
                 posted.attachments.retain(|att| {
                     let norm = att
