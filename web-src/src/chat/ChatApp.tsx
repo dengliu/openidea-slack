@@ -46,26 +46,52 @@ import { EmojiPicker } from "./EmojiPicker";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { buildMentionOptions, MentionPopover, type MentionOption } from "./MentionPopover";
 
-function extractHttpsUrls(text: string, max = 5): string[] {
-  const re = /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>|"'`)\]]*)?/gi;
+function isProviderHostUrl(url: string): boolean {
+  return /^https?:\/\/(?:(?:www\.)?github\.com\/|[a-z0-9-]+\.(?:datadoghq\.(?:com|eu)|ddog-gov\.com)\/)/i.test(
+    url,
+  );
+}
+
+function upgradeProviderScheme(url: string): string {
+  if (/^http:\/\//i.test(url) && isProviderHostUrl(url)) {
+    return `https://${url.slice(7)}`;
+  }
+  return url;
+}
+
+function extractDraftUrls(text: string, max = 5): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
-  let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
-    const clean = m[0].replace(/[.,;:!?]+$/, "").replaceAll("&amp;", "&");
-    if (clean.length <= 10) continue;
+  const pushUrl = (raw: string) => {
+    const clean = upgradeProviderScheme(raw.replace(/[.,;:!?]+$/, "").replaceAll("&amp;", "&"));
+    if (clean.length <= 10 || !clean.startsWith("https://")) return;
     const key = normalizeUrlKey(clean);
-    if (!seen.has(key)) {
+    if (!seen.has(key) && out.length < max) {
       seen.add(key);
       out.push(clean);
-      if (out.length >= max) break;
     }
+  };
+
+  // 1. Explicit https:// (and http:// for GitHub/Datadog, e.g. from TipTap/Slack autolink).
+  const schemeRe = /https?:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>|"'`)\]]*)?/gi;
+  let m: RegExpExecArray | null;
+  while ((m = schemeRe.exec(text)) !== null) {
+    pushUrl(m[0]);
+    if (out.length >= max) return out;
+  }
+
+  // 2. Bare scheme-less GitHub or Datadog URLs pasted directly from browser address bars.
+  const bareRe =
+    /(?:^|[\s(<|])((?:www\.)?github\.com\/[a-z0-9_.-]+\/[a-z0-9_.-]+(?:\/[^\s<>|"'`)\]]*)?|[a-z0-9-]+\.(?:datadoghq\.(?:com|eu)|ddog-gov\.com)\/[^\s<>|"'`)\]]+)/gi;
+  while ((m = bareRe.exec(text)) !== null) {
+    pushUrl(`https://${m[1]}`);
+    if (out.length >= max) return out;
   }
   return out;
 }
 
 function normalizeUrlKey(url: string): string {
-  return url.trim().replaceAll("&amp;", "&").replace(/\/+$/, "");
+  return upgradeProviderScheme(url.trim().replaceAll("&amp;", "&")).replace(/\/+$/, "");
 }
 
 function send(op: Record<string, unknown>) {
@@ -272,6 +298,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         link: {
           openOnClick: false,
           autolink: true,
+          defaultProtocol: "https",
           HTMLAttributes: { class: "md-link" },
         },
         code: {
@@ -635,8 +662,8 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     send({ op: "loadMentions" });
   }, [mentionTrigger, snapshot]);
 
-  // Auto-fetch live thumbnail previews for all unique `https://` URLs in the composer draft (up to 5).
-  const activeDraftUrls = useMemo(() => extractHttpsUrls(draft, 5), [draft]);
+  // Auto-fetch live previews for unique URLs in the composer draft (including bare github.com / datadog links).
+  const activeDraftUrls = useMemo(() => extractDraftUrls(draft, 5), [draft]);
   const activeDraftUrlSig = useMemo(
     () => activeDraftUrls.map(normalizeUrlKey).join("\n"),
     [activeDraftUrls],
@@ -787,7 +814,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     if (!editor) return;
     const wireText = serializeEditorToSlack(editor.getJSON(), mentionPoolRef.current);
     if (!wireText.trim()) return;
-    const urlsInMsg = extractHttpsUrls(wireText, 5);
+    const urlsInMsg = extractDraftUrls(wireText, 5);
     const dismissedUrls = urlsInMsg.filter((u) => dismissedPreviewKeys.has(normalizeUrlKey(u)));
     const unfurlLinks = urlsInMsg.length === 0 || dismissedUrls.length < urlsInMsg.length;
     send({
@@ -1400,6 +1427,9 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                       onConnectProvider={(provider, u) =>
                         send({ op: "connectProvider", provider, url: u })
                       }
+                      onSaveProviderKeys={(provider, apiKey, appKey, u) =>
+                        send({ op: "saveProviderKeys", provider, apiKey, appKey, url: u })
+                      }
                       onCancelAuth={(provider) => send({ op: "cancelProviderAuth", provider })}
                       onCopyText={(text) => send({ op: "copyText", text })}
                       onLoadThumbnail={() => {
@@ -1583,6 +1613,16 @@ function MessageRow({
                 onOpenUrl={onOpenUrl}
                 onConnectProvider={(provider, u) =>
                   send({ op: "connectProvider", provider, url: u, messageTs: msg.ts })
+                }
+                onSaveProviderKeys={(provider, apiKey, appKey, u) =>
+                  send({
+                    op: "saveProviderKeys",
+                    provider,
+                    apiKey,
+                    appKey,
+                    url: u,
+                    messageTs: msg.ts,
+                  })
                 }
                 onCancelAuth={(provider) => send({ op: "cancelProviderAuth", provider })}
                 onCopyText={(text) => send({ op: "copyText", text })}

@@ -235,7 +235,10 @@ impl SlackState {
         if needle.is_empty() {
             return None;
         }
-        if let Some(cached) = self.persisted.link_preview_cache.get(&needle) {
+        if let Some(cached) = self.persisted.link_preview_cache.get(&needle)
+            && !is_stale_github_placeholder(cached)
+            && cached.auth_provider.is_none()
+        {
             let mut out = cached.clone();
             out.url = url.to_owned();
             self.hydrate_preview_from_cache(&mut out);
@@ -249,6 +252,9 @@ impl SlackState {
         for msgs in self.persisted.messages.values() {
             for m in msgs.iter().rev() {
                 for att in &m.attachments {
+                    if is_stale_github_placeholder(att) || att.auth_provider.is_some() {
+                        continue;
+                    }
                     let exact = normalize_preview_url(&att.url) == needle;
                     let same_yt = needle_yt.is_some()
                         && crate::link_preview::extract_youtube_id(&att.url) == needle_yt;
@@ -1673,17 +1679,38 @@ impl SlackState {
     }
 }
 
+pub fn is_stale_github_placeholder(att: &crate::model::LinkPreview) -> bool {
+    att.image_url
+        .as_deref()
+        .is_some_and(|u| u.starts_with("https://opengraph.githubassets.com/"))
+        && att.author_name.is_none()
+        && att.badge.is_none()
+        && att.text.is_none()
+}
+
 fn normalize_preview_url(url: &str) -> String {
-    url.trim()
-        .replace("&amp;", "&")
-        .trim_end_matches('/')
-        .to_owned()
+    let trimmed = url.trim().replace("&amp;", "&");
+    let upgraded = if let Some(rest) = trimmed.strip_prefix("http://")
+        && (crate::provider_auth::parse_github_url(&trimmed).is_some()
+            || crate::provider_auth::parse_datadog_url(&trimmed).is_some())
+    {
+        format!("https://{rest}")
+    } else {
+        trimmed
+    };
+    upgraded.trim_end_matches('/').to_owned()
 }
 
 fn attachments_richness(list: &[crate::model::LinkPreview]) -> usize {
     list.iter()
         .map(|a| {
-            let mut score = 1usize;
+            if is_stale_github_placeholder(a) {
+                return 0usize;
+            }
+            if a.auth_provider.is_some() {
+                return 1usize;
+            }
+            let mut score = 2usize;
             if a.title
                 .as_deref()
                 .is_some_and(|t| !t.is_empty() && !t.starts_with("YouTube Video ("))
@@ -1694,7 +1721,13 @@ fn attachments_richness(list: &[crate::model::LinkPreview]) -> usize {
                 score += 2;
             }
             if a.author_name.is_some() {
-                score += 1;
+                score += 2;
+            }
+            if a.badge.is_some() {
+                score += 4;
+            }
+            if !a.fields.is_empty() {
+                score += 2;
             }
             if a.image_url.is_some() || a.thumb_url.is_some() {
                 score += 3;

@@ -263,17 +263,24 @@ fn strip_slack_links(input: &str) -> String {
     out
 }
 
-/// Extracts unique `https://` URLs from Slack `mrkdwn` (`<https://...|label>`),
-/// Markdown (`[label](https://...)`), or bare URLs in message text.
+/// Extracts unique `https://` URLs (and `http://` links for GitHub/Datadog upgraded to `https://`)
+/// from Slack `mrkdwn` (`<https://...|label>`), Markdown (`[label](https://...)`), or bare URLs.
 /// Decodes Slack's HTML-escaped `&amp;` back to `&`.
 pub fn extract_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     let bytes = text.as_bytes();
     let mut i = 0usize;
-    while i + 8 < bytes.len() {
-        if &bytes[i..i + 8] == b"https://" {
+    while i + 7 < bytes.len() {
+        let scheme_len = if i + 8 < bytes.len() && &bytes[i..i + 8] == b"https://" {
+            Some(8)
+        } else if &bytes[i..i + 7] == b"http://" {
+            Some(7)
+        } else {
+            None
+        };
+        if let Some(slen) = scheme_len {
             let start = i;
-            let mut end = i + 8;
+            let mut end = i + slen;
             while end < bytes.len() {
                 let b = bytes[end];
                 if b.is_ascii_whitespace()
@@ -283,9 +290,20 @@ pub fn extract_urls(text: &str) -> Vec<String> {
                 }
                 end += 1;
             }
-            let raw = text[start..end]
+            let mut raw = text[start..end]
                 .trim_end_matches(['.', ',', ';', ':', '!', '?'])
                 .replace("&amp;", "&");
+            if slen == 7 {
+                // Upgrade `http://` to `https://` for known HTTPS-only providers (TipTap/Slack autolink).
+                if crate::provider_auth::parse_github_url(&raw).is_some()
+                    || crate::provider_auth::parse_datadog_url(&raw).is_some()
+                {
+                    raw = format!("https://{}", &raw[7..]);
+                } else {
+                    i = end;
+                    continue;
+                }
+            }
             if raw.len() > 10 && !urls.iter().any(|u| u == &raw) {
                 urls.push(raw);
             }

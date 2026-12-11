@@ -734,4 +734,93 @@ describe("ChatApp", () => {
       "data:image/png;base64,AUTHOR_AVATAR",
     );
   });
+
+  it("extracts bare github.com/owner/repo URLs and renders non-blocking inline Datadog Connect card without bogus Load thumbnail button", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    const ddUrl = "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/2h7-85e-asn";
+
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          draft: {
+            text: `github.com/infinity-microsoft/mango/pull/57331 ${ddUrl}`,
+            fromAgent: false,
+            replyBroadcast: false,
+          },
+        })}
+      />,
+    );
+
+    // Bare github.com/... URL must normalize to https:// and trigger fetchLinkPreview.
+    await vi.waitFor(() => {
+      expect(posted).toContainEqual({
+        op: "fetchLinkPreview",
+        url: "https://github.com/infinity-microsoft/mango/pull/57331",
+      });
+      expect(posted).toContainEqual({
+        op: "fetchLinkPreview",
+        url: ddUrl,
+      });
+    });
+
+    // Datadog /s/ card without keys shows Connect Datadog + Open in Browser (never bogus Load thumbnail).
+    emit({
+      type: "linkPreview",
+      preview: {
+        url: ddUrl,
+        siteName: "Datadog",
+        title: "Share Link (msi.datadoghq.com)",
+        color: "#632ca6",
+        authProvider: "datadog",
+        authPrompt: "Connect Datadog API keys to preview Share Link (msi.datadoghq.com)",
+      },
+    });
+    expect(screen.queryByRole("button", { name: "Load thumbnail" })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Connect Datadog" }));
+    expect(posted).toContainEqual({
+      op: "connectProvider",
+      provider: "datadog",
+      url: ddUrl,
+    });
+
+    // Pending state renders inline Keychain API/App key inputs without modal timeout.
+    emit({
+      type: "providerAuth",
+      state: {
+        provider: "datadog",
+        status: "pending",
+        url: ddUrl,
+        verificationUri: "https://msi.datadoghq.com/organization-settings/application-keys",
+        message: "Opened Datadog in your browser — paste keys below.",
+      },
+    });
+    await user.type(screen.getByLabelText("Datadog API Key"), "dd-api-123");
+    await user.type(screen.getByLabelText("Datadog Application Key"), "dd-app-456");
+    await user.click(screen.getByRole("button", { name: "Save to Keychain" }));
+    expect(posted).toContainEqual({
+      op: "saveProviderKeys",
+      provider: "datadog",
+      apiKey: "dd-api-123",
+      appKey: "dd-app-456",
+      url: ddUrl,
+    });
+
+    // Text-only card after connect also never shows a bogus Load thumbnail button.
+    emit({
+      type: "providerAuth",
+      state: { provider: "datadog", status: "connected", url: ddUrl },
+    });
+    emit({
+      type: "linkPreview",
+      preview: {
+        url: ddUrl,
+        siteName: "Datadog",
+        title: "Datadog Share Link (msi.datadoghq.com)",
+        badge: "Datadog",
+        color: "#632ca6",
+      },
+    });
+    expect(screen.queryByRole("button", { name: "Load thumbnail" })).not.toBeInTheDocument();
+  });
 });

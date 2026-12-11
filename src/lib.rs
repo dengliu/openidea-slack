@@ -639,11 +639,13 @@ impl SlackPlugin {
             }
             let needs_enrichment = msg.attachments.is_empty()
                 || msg.attachments.iter().all(|a| {
-                    a.text.is_none()
-                        && a.author_name.is_none()
-                        && a.title
-                            .as_deref()
-                            .is_some_and(|t| t.starts_with("YouTube Video ("))
+                    crate::state::is_stale_github_placeholder(a)
+                        || a.auth_provider.is_some()
+                        || (a.text.is_none()
+                            && a.author_name.is_none()
+                            && a.title
+                                .as_deref()
+                                .is_some_and(|t| t.starts_with("YouTube Video (")))
                 });
             if !needs_enrichment {
                 continue;
@@ -656,10 +658,11 @@ impl SlackPlugin {
                     if let ProviderFetchResult::Preview(p) = provider_auth::fetch_provider_preview(
                         &url,
                         &self.state.settings.datadog_site,
-                    ) && p.auth_provider.is_none()
-                        && !p.needs_permission
+                    ) && !p.needs_permission
                     {
-                        self.state.cache_link_preview((*p).clone());
+                        if p.auth_provider.is_none() {
+                            self.state.cache_link_preview((*p).clone());
+                        }
                         previews.push(*p);
                     }
                     if enriched >= max_enrichments {
@@ -668,21 +671,19 @@ impl SlackPlugin {
                     continue;
                 }
                 if provider_auth::parse_datadog_url(&url).is_some() {
-                    if host::secret_is_set(SECRET_DATADOG_API_KEY)
-                        && host::secret_is_set(SECRET_DATADOG_APP_KEY)
+                    enriched += 1;
+                    if let ProviderFetchResult::Preview(p) = provider_auth::fetch_provider_preview(
+                        &url,
+                        &self.state.settings.datadog_site,
+                    ) && !p.needs_permission
                     {
-                        enriched += 1;
-                        if let ProviderFetchResult::Preview(p) =
-                            provider_auth::fetch_provider_preview(
-                                &url,
-                                &self.state.settings.datadog_site,
-                            )
-                            && p.auth_provider.is_none()
-                            && !p.needs_permission
-                        {
+                        if p.auth_provider.is_none() {
                             self.state.cache_link_preview((*p).clone());
-                            previews.push(*p);
                         }
+                        previews.push(*p);
+                    }
+                    if enriched >= max_enrichments {
+                        break;
                     }
                     continue;
                 }
@@ -1108,8 +1109,10 @@ impl SlackPlugin {
                 match provider_auth::fetch_provider_preview(url, &self.state.settings.datadog_site)
                 {
                     ProviderFetchResult::Preview(p) => {
-                        if p.auth_provider.is_none() && !p.needs_permission {
-                            self.state.cache_link_preview((*p).clone());
+                        if !p.needs_permission {
+                            if p.auth_provider.is_none() {
+                                self.state.cache_link_preview((*p).clone());
+                            }
                             enriched.push(*p);
                         }
                         continue;
@@ -1876,7 +1879,30 @@ impl SlackPlugin {
         let key_str = key.as_key_string();
         match cmd {
             TabCommand::Ready => {
-                self.state.open_tabs.insert(key_str);
+                self.state.open_tabs.insert(key_str.clone());
+                if !self.state.persisted.demo_mode
+                    && let Some(mut msgs) = self.state.persisted.messages.get(&key_str).cloned()
+                {
+                    let has_upgradeable_provider = msgs.iter().rev().take(6).any(|m| {
+                        let upgradeable = m.attachments.is_empty()
+                            || m.attachments.iter().all(|a| {
+                                crate::state::is_stale_github_placeholder(a)
+                                    || a.auth_provider.is_some()
+                            });
+                        upgradeable
+                            && link_preview::extract_urls(&m.text).iter().any(|u| {
+                                provider_auth::parse_github_url(u).is_some()
+                                    || provider_auth::parse_datadog_url(u).is_some()
+                            })
+                    });
+                    if has_upgradeable_provider {
+                        self.enrich_history_link_previews(&mut msgs, 4);
+                        self.hydrate_message_thumbnails(&msgs, 4, false);
+                        if self.state.merge_messages(key, msgs) {
+                            self.state.save();
+                        }
+                    }
+                }
                 self.push_tab_snapshot(key);
             }
             TabCommand::Refresh => {
@@ -2039,20 +2065,29 @@ impl SlackPlugin {
             } => {
                 self.start_provider_connect(key, &provider, &url, message_ts);
             }
+            TabCommand::SaveProviderKeys {
+                provider,
+                api_key,
+                app_key,
+                url,
+                message_ts,
+            } => {
+                self.save_provider_keys(key, &provider, &api_key, &app_key, &url, message_ts);
+            }
             TabCommand::CancelProviderAuth { provider } => {
                 if provider == "github" {
                     self.state.pending_github_auth = None;
                     host::cancel_schedule(TIMER_GITHUB_DEVICE_POLL);
-                    self.emit_provider_auth(
-                        key.tab_id(),
-                        &key_str,
-                        ProviderAuthState {
-                            provider: "github".into(),
-                            status: "cancelled".into(),
-                            ..ProviderAuthState::default()
-                        },
-                    );
                 }
+                self.emit_provider_auth(
+                    key.tab_id(),
+                    &key_str,
+                    ProviderAuthState {
+                        provider,
+                        status: "cancelled".into(),
+                        ..ProviderAuthState::default()
+                    },
+                );
             }
             TabCommand::DisconnectProvider { provider } => {
                 self.disconnect_provider(&provider);
@@ -2152,7 +2187,10 @@ impl SlackPlugin {
         let _task = host::begin_task("Fetching link preview…", false);
         let mut preview =
             match provider_auth::fetch_provider_preview(url, &self.state.settings.datadog_site) {
-                ProviderFetchResult::Preview(p) => *p,
+                ProviderFetchResult::Preview(mut p) => {
+                    p.url = url.to_owned();
+                    *p
+                }
                 ProviderFetchResult::NotMatched => {
                     let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(url);
                     self.record_preview_host_outcome(url, allowed, true);
@@ -2285,72 +2323,125 @@ impl SlackPlugin {
             "datadog" => {
                 let host_name =
                     link_preview::host_of(url).unwrap_or_else(|| "app.datadoghq.com".into());
-                let keys_url =
+                let api_keys_url = format!("https://{host_name}/organization-settings/api-keys");
+                let app_keys_url =
                     format!("https://{host_name}/organization-settings/application-keys");
-                let _ = host::open_url(&keys_url);
-                let Ok(Some(api_key)) = host::input(
-                    "Paste your Datadog API Key (stored securely in OS Keychain)",
-                    None,
-                ) else {
-                    self.emit_provider_auth(
-                        key.tab_id(),
-                        &key_str,
-                        ProviderAuthState {
-                            provider: "datadog".into(),
-                            status: "cancelled".into(),
-                            url: Some(url.to_owned()),
-                            ..ProviderAuthState::default()
-                        },
-                    );
-                    return;
-                };
-                let api_key = api_key.trim();
-                if api_key.is_empty() {
-                    return;
-                }
-                let Ok(Some(app_key)) = host::input(
-                    "Paste your read-only Datadog Application Key (stored securely in OS Keychain)",
-                    None,
-                ) else {
-                    return;
-                };
-                let app_key = app_key.trim();
-                if app_key.is_empty() {
-                    return;
-                }
-                if let Err(err) = host::secret_set(SECRET_DATADOG_API_KEY, api_key)
-                    .and_then(|()| host::secret_set(SECRET_DATADOG_APP_KEY, app_key))
-                {
-                    self.emit_provider_auth(
-                        key.tab_id(),
-                        &key_str,
-                        ProviderAuthState {
-                            provider: "datadog".into(),
-                            status: "error".into(),
-                            url: Some(url.to_owned()),
-                            message: Some(format!("Failed to save Datadog keys: {err:?}")),
-                            ..ProviderAuthState::default()
-                        },
-                    );
-                    return;
-                }
+                let _ = host::open_url(&api_keys_url);
                 self.emit_provider_auth(
                     key.tab_id(),
                     &key_str,
                     ProviderAuthState {
                         provider: "datadog".into(),
-                        status: "connected".into(),
+                        status: "pending".into(),
                         url: Some(url.to_owned()),
-                        ..ProviderAuthState::default()
+                        user_code: None,
+                        verification_uri: Some(app_keys_url),
+                        message: Some(
+                            "Opened Datadog in your browser — paste an API Key & read-only Application Key below (saved in OS Keychain)."
+                                .into(),
+                        ),
                     },
                 );
-                if let Some(ts) = message_ts {
-                    self.refresh_message_provider_preview(key, &ts, url);
-                } else if !url.is_empty() {
-                    self.resolve_and_emit_link_preview(key, url);
-                }
             }
             _ => {}
+        }
+    }
+
+    fn save_provider_keys(
+        &mut self,
+        key: &ConversationKey,
+        provider: &str,
+        api_key: &str,
+        app_key: &str,
+        url: &str,
+        message_ts: Option<String>,
+    ) {
+        let key_str = key.as_key_string();
+        if provider != "datadog" {
+            return;
+        }
+        let api_key = api_key.trim();
+        let app_key = app_key.trim();
+        if api_key.is_empty() || app_key.is_empty() {
+            self.emit_provider_auth(
+                key.tab_id(),
+                &key_str,
+                ProviderAuthState {
+                    provider: "datadog".into(),
+                    status: "error".into(),
+                    url: Some(url.to_owned()),
+                    message: Some("Both Datadog API Key and Application Key are required.".into()),
+                    ..ProviderAuthState::default()
+                },
+            );
+            return;
+        }
+        let _task = host::begin_task("Saving & verifying Datadog keys…", false);
+        if let Err(err) = host::secret_set(SECRET_DATADOG_API_KEY, api_key)
+            .and_then(|()| host::secret_set(SECRET_DATADOG_APP_KEY, app_key))
+        {
+            self.emit_provider_auth(
+                key.tab_id(),
+                &key_str,
+                ProviderAuthState {
+                    provider: "datadog".into(),
+                    status: "error".into(),
+                    url: Some(url.to_owned()),
+                    message: Some(format!("Failed to save Datadog keys in Keychain: {err:?}")),
+                    ..ProviderAuthState::default()
+                },
+            );
+            return;
+        }
+        let host_name = link_preview::host_of(url).unwrap_or_else(|| "app.datadoghq.com".into());
+        if let Err(err) =
+            provider_auth::validate_datadog_keys(&host_name, &self.state.settings.datadog_site)
+        {
+            let _ = host::secret_delete(SECRET_DATADOG_API_KEY);
+            let _ = host::secret_delete(SECRET_DATADOG_APP_KEY);
+            self.emit_provider_auth(
+                key.tab_id(),
+                &key_str,
+                ProviderAuthState {
+                    provider: "datadog".into(),
+                    status: "error".into(),
+                    url: Some(url.to_owned()),
+                    verification_uri: Some(format!(
+                        "https://{host_name}/organization-settings/application-keys"
+                    )),
+                    message: Some(err),
+                    ..ProviderAuthState::default()
+                },
+            );
+            return;
+        }
+        host::notify(
+            NotificationLevel::Info,
+            "Datadog Connected",
+            "Datadog API keys saved in OS Keychain for private link previews.",
+        );
+        self.emit_provider_auth(
+            key.tab_id(),
+            &key_str,
+            ProviderAuthState {
+                provider: "datadog".into(),
+                status: "connected".into(),
+                url: Some(url.to_owned()),
+                ..ProviderAuthState::default()
+            },
+        );
+        if let Some(ts) = message_ts {
+            self.refresh_message_provider_preview(key, &ts, url);
+        } else if !url.is_empty() {
+            self.resolve_and_emit_link_preview(key, url);
+        }
+        if let Some(mut msgs) = self.state.persisted.messages.get(&key_str).cloned() {
+            self.enrich_history_link_previews(&mut msgs, 6);
+            self.hydrate_message_thumbnails(&msgs, 4, false);
+            if self.state.merge_messages(key, msgs) {
+                self.state.save();
+                self.push_tab_snapshot(key);
+            }
         }
     }
 

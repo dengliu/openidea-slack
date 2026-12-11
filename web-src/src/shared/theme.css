@@ -1752,10 +1752,34 @@ textarea:focus-visible {
 }
 
 .provider-auth-body,
-.provider-device-box {
+.provider-device-box,
+.provider-keys-form {
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+.provider-keys-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.provider-key-input {
+  flex: 1 1 160px;
+  min-width: 140px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12px;
+  font-family: var(--font-mono);
+}
+
+.provider-key-input:focus {
+  outline: none;
+  border-color: var(--accent);
 }
 
 .provider-auth-prompt {

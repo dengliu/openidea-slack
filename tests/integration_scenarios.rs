@@ -2444,6 +2444,71 @@ fn scenario_21_e2e_private_github_inline_connect_device_flow_keychain_and_reuse(
         .run_command("open-conversation", &inv, Some("dm:D_SELF"))
         .unwrap();
 
+    // Seed two real-world regressions on cached messages:
+    // (a) an older message with a stale generic Octocat opengraph.githubassets.com placeholder
+    // (b) a scheme-less / `http://` TipTap-autolinked message `<http://github.com/...|github.com/...>`
+    let dm_key = ConversationKey::dm("D_SELF", false);
+    plugin.state.merge_messages(
+        &dm_key,
+        vec![
+            openidea_plugin_dengliu_slack::model::Message {
+                ts: "1765800000.000100".into(),
+                channel_id: "D_SELF".into(),
+                user_id: "U_ME".into(),
+                author_name: "Deng Liu".into(),
+                text: "<https://github.com/infinity-microsoft/mango/pull/57331>".into(),
+                attachments: vec![openidea_plugin_dengliu_slack::model::LinkPreview {
+                    url: "https://github.com/infinity-microsoft/mango/pull/57331".into(),
+                    title: Some("infinity-microsoft/mango · Pull Request #57331".into()),
+                    site_name: Some("GitHub".into()),
+                    image_url: Some(
+                        "https://opengraph.githubassets.com/1/infinity-microsoft/mango/pull/57331"
+                            .into(),
+                    ),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            openidea_plugin_dengliu_slack::model::Message {
+                ts: "1765800001.000200".into(),
+                channel_id: "D_SELF".into(),
+                user_id: "U_ME".into(),
+                author_name: "Deng Liu".into(),
+                text: "<http://github.com/infinity-microsoft/mango/pull/57331|github.com/infinity-microsoft/mango/pull/57331>".into(),
+                ..Default::default()
+            },
+        ],
+    );
+    // Stale Octocat placeholder must NOT short-circuit `find_cached_link_preview`.
+    assert!(
+        plugin
+            .state
+            .find_cached_link_preview("https://github.com/infinity-microsoft/mango/pull/57331")
+            .is_none()
+    );
+    // Opening the tab (`Ready`) must immediately attach inline Connect GitHub cards to both messages.
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message("dm:D_SELF", r#"{"op":"ready"}"#),
+            &inv,
+        )
+        .unwrap();
+    let ready_snap = plugin.state.tab_snapshot(&dm_key);
+    assert_eq!(ready_snap.messages.len(), 2);
+    assert_eq!(
+        ready_snap.messages[0].attachments[0]
+            .auth_provider
+            .as_deref(),
+        Some("github")
+    );
+    assert_eq!(
+        ready_snap.messages[1].attachments[0]
+            .auth_provider
+            .as_deref(),
+        Some("github")
+    );
+
     // Step 1: User pastes private GitHub PR URL -> receives inline Connect GitHub card (no browser opened yet!).
     plugin
         .handle(
@@ -2615,6 +2680,21 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                 }]
             })));
         }
+        if req.url == "https://api.us3.datadoghq.com/api/v1/validate" {
+            let api_key = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("dd-api-key"))
+                .map(|(_, v)| v.as_str());
+            let app_key = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("dd-application-key"))
+                .map(|(_, v)| v.as_str());
+            assert_eq!(api_key, Some("dd-api-secret"));
+            assert_eq!(app_key, Some("dd-app-secret"));
+            return Ok(json_ok(serde_json::json!({ "valid": true })));
+        }
         if req.url == "https://api.us3.datadoghq.com/api/v1/monitor/29684902" {
             let api_key = req
                 .headers
@@ -2671,7 +2751,29 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         Some("Cluster node-42 exceeded threshold")
     );
 
-    // 2. Pasting an uncached Datadog monitor URL without keys emits inline Connect Datadog card.
+    // 2. Pasting either a Datadog /s/ shortlink or /monitors/ URL without keys emits inline Connect Datadog card.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/2h7-85e-asn"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let short_prompt = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(short_prompt["preview"]["authProvider"], "datadog");
+
     plugin
         .handle(
             "channel",
@@ -2694,9 +2796,7 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
         .unwrap();
     assert_eq!(dd_prompt["preview"]["authProvider"], "datadog");
 
-    // 3. Connect Datadog opens browser keys page, saves API + App keys to Keychain, fetches live Monitor card!
-    host.answer_next_prompt(Some(&["dd-api-secret"]));
-    host.answer_next_prompt(Some(&["dd-app-secret"]));
+    // 3. Connect Datadog immediately opens browser to API keys page and emits non-blocking pending state.
     plugin
         .handle(
             "channel",
@@ -2715,8 +2815,34 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
     assert!(
         host.opened_urls()
             .iter()
-            .any(|u| u == "https://msi.datadoghq.com/organization-settings/application-keys")
+            .any(|u| u == "https://msi.datadoghq.com/organization-settings/api-keys")
     );
+    let dd_pending = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "providerAuth")
+        .unwrap();
+    assert_eq!(dd_pending["state"]["status"], "pending");
+
+    // 4. Submitting keys from the inline card saves to OS Keychain, validates via /api/v1/validate, and fetches live Monitor card!
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "saveProviderKeys",
+                    "provider": "datadog",
+                    "apiKey": "dd-api-secret",
+                    "appKey": "dd-app-secret",
+                    "url": "https://msi.datadoghq.com/monitors/29684902"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
     let dd_card = host
         .tab_messages()
         .into_iter()

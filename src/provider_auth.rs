@@ -85,7 +85,8 @@ impl GitHubTarget {
 pub enum DatadogTarget {
     Monitor { host: String, id: String },
     Dashboard { host: String, id: String },
-    ShortLink { host: String },
+    ShortLink { host: String, path: String },
+    Resource { host: String, section: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,12 +130,17 @@ pub struct PendingGitHubAuth {
     pub message_ts: Option<String>,
 }
 
-/// Parses a `https://github.com/...` URL into a structured GitHub API target.
+/// Parses a GitHub URL (`https://github.com/...`, `http://github.com/...`, or bare `github.com/...`)
+/// into a structured GitHub API target.
 pub fn parse_github_url(url: &str) -> Option<GitHubTarget> {
-    let rest = url
-        .trim()
+    let trimmed = url.trim();
+    let rest = trimmed
         .strip_prefix("https://github.com/")
-        .or_else(|| url.trim().strip_prefix("https://www.github.com/"))?;
+        .or_else(|| trimmed.strip_prefix("http://github.com/"))
+        .or_else(|| trimmed.strip_prefix("https://www.github.com/"))
+        .or_else(|| trimmed.strip_prefix("http://www.github.com/"))
+        .or_else(|| trimmed.strip_prefix("github.com/"))
+        .or_else(|| trimmed.strip_prefix("www.github.com/"))?;
     let path = rest.split(['?', '#']).next().unwrap_or("");
     let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     if segs.len() < 2 {
@@ -204,10 +210,16 @@ fn is_valid_gh_segment(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
 }
 
-/// Parses a Datadog tenant URL (`*.datadoghq.com`, `*.datadoghq.eu`, `*.ddog-gov.com`).
+/// Parses a Datadog tenant URL (`https://`, `http://`, or bare `*.datadoghq.com`, `*.datadoghq.eu`, `*.ddog-gov.com`).
 pub fn parse_datadog_url(url: &str) -> Option<DatadogTarget> {
     let trimmed = url.trim();
-    let rest = trimmed.strip_prefix("https://")?;
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    if rest.contains("://") {
+        return None;
+    }
     let (host_part, path_part) = rest.split_once('/')?;
     let host = host_part.split(':').next()?.to_ascii_lowercase();
     if !is_datadog_host(&host) {
@@ -228,7 +240,29 @@ pub fn parse_datadog_url(url: &str) -> Option<DatadogTarget> {
         });
     }
     if !segs.is_empty() && segs[0] == "s" {
-        return Some(DatadogTarget::ShortLink { host });
+        return Some(DatadogTarget::ShortLink {
+            host,
+            path: format!("/{}", path_part.trim_start_matches('/')),
+        });
+    }
+    if let Some(first) = segs.first() {
+        let section = match *first {
+            "logs" => "Logs Explorer",
+            "apm" => "APM",
+            "notebook" | "notebooks" => "Notebook",
+            "slo" => "SLO",
+            "incidents" => "Incidents",
+            "metric" | "metrics" => "Metrics",
+            "synthetics" => "Synthetics",
+            "infrastructure" | "orchestration" | "containers" => "Infrastructure",
+            "rum" => "RUM",
+            "monitors" => "Monitors",
+            _ => "Datadog",
+        };
+        return Some(DatadogTarget::Resource {
+            host,
+            section: section.to_owned(),
+        });
     }
     None
 }
@@ -573,29 +607,95 @@ fn compact_avatar_url(raw: &str) -> String {
 }
 
 fn fetch_datadog_preview(url: &str, target: &DatadogTarget, configured_site: &str) -> LinkPreview {
+    let has_keys =
+        host::secret_is_set(SECRET_DATADOG_API_KEY) && host::secret_is_set(SECRET_DATADOG_APP_KEY);
     match target {
-        DatadogTarget::ShortLink { host } => LinkPreview {
-            url: url.to_owned(),
-            site_name: Some("Datadog".into()),
-            title: Some(format!("Datadog Share Link ({host})")),
-            text: Some(
-                "Datadog /s/ shortlinks require browser SSO; paste a /monitors/ or /dashboard/ URL or post in a channel with the Datadog Slack app.".into(),
-            ),
-            color: Some("#632ca6".into()),
-            ..LinkPreview::default()
-        },
+        DatadogTarget::ShortLink { host, path } => {
+            if !has_keys {
+                return datadog_auth_card(url, host, &format!("Share Link ({host})"), false);
+            }
+            // Best-effort probe of the /s/ share link with Datadog API keys in case it redirects
+            // to a /monitors/ or /dashboard/ URL we can fetch live via API.
+            if is_datadog_host(host)
+                && let Ok(resp) = host::fetch(&HttpRequest {
+                    method: "GET".into(),
+                    url: format!("https://{host}{path}"),
+                    headers: vec![
+                        (
+                            "DD-API-KEY".into(),
+                            format!("{{{{secret:{SECRET_DATADOG_API_KEY}}}}}"),
+                        ),
+                        (
+                            "DD-APPLICATION-KEY".into(),
+                            format!("{{{{secret:{SECRET_DATADOG_APP_KEY}}}}}"),
+                        ),
+                        ("Accept".into(), "text/html,application/json".into()),
+                    ],
+                    body: None,
+                    timeout_ms: Some(5_000),
+                })
+            {
+                if let Some(loc) = resp
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+                    .map(|(_, v)| v.as_str())
+                    && let Some(resolved) = parse_datadog_url(loc)
+                    && !matches!(resolved, DatadogTarget::ShortLink { .. })
+                {
+                    let mut card = fetch_datadog_preview(loc, &resolved, configured_site);
+                    card.url = url.to_owned();
+                    return card;
+                }
+                if resp.status < 300 {
+                    let body = String::from_utf8_lossy(&resp.body);
+                    if let Some(mut og) = crate::link_preview::parse_opengraph_html(url, &body) {
+                        og.site_name.get_or_insert_with(|| "Datadog".into());
+                        og.color.get_or_insert_with(|| "#632ca6".into());
+                        return og;
+                    }
+                }
+            }
+            LinkPreview {
+                url: url.to_owned(),
+                site_name: Some("Datadog".into()),
+                title: Some(format!("Datadog Share Link ({host})")),
+                text: Some(
+                    "Datadog /s/ shortlinks require browser SSO to resolve; paste a /monitors/ or /dashboard/ URL for live API previews.".into(),
+                ),
+                badge: Some("Datadog".into()),
+                color: Some("#632ca6".into()),
+                footer: Some(host.clone()),
+                ..LinkPreview::default()
+            }
+        }
+        DatadogTarget::Resource { host, section } => {
+            if !has_keys {
+                return datadog_auth_card(url, host, &format!("{section} ({host})"), false);
+            }
+            LinkPreview {
+                url: url.to_owned(),
+                site_name: Some("Datadog".into()),
+                title: Some(format!("Datadog {section}")),
+                badge: Some(section.clone()),
+                color: Some("#632ca6".into()),
+                footer: Some(host.clone()),
+                ..LinkPreview::default()
+            }
+        }
         DatadogTarget::Monitor { host, id } => {
-            let has_keys =
-                host::secret_is_set(SECRET_DATADOG_API_KEY) && host::secret_is_set(SECRET_DATADOG_APP_KEY);
             if !has_keys {
                 return datadog_auth_card(url, host, &format!("Monitor #{id}"), false);
             }
             let site = resolve_datadog_site(host, configured_site);
             let api_url = format!("https://api.{site}/api/v1/monitor/{id}");
             match datadog_api_get(&api_url) {
-                Ok(json) => parse_datadog_monitor(url, id, &json)
-                    .unwrap_or_else(|| datadog_auth_card(url, host, &format!("Monitor #{id}"), true)),
-                Err(DatadogErr::Auth) => datadog_auth_card(url, host, &format!("Monitor #{id}"), true),
+                Ok(json) => parse_datadog_monitor(url, id, &json).unwrap_or_else(|| {
+                    datadog_auth_card(url, host, &format!("Monitor #{id}"), true)
+                }),
+                Err(DatadogErr::Auth) => {
+                    datadog_auth_card(url, host, &format!("Monitor #{id}"), true)
+                }
                 Err(DatadogErr::Denied) => LinkPreview {
                     url: url.to_owned(),
                     site_name: Some("Datadog".into()),
@@ -607,16 +707,15 @@ fn fetch_datadog_preview(url: &str, target: &DatadogTarget, configured_site: &st
             }
         }
         DatadogTarget::Dashboard { host, id } => {
-            let has_keys =
-                host::secret_is_set(SECRET_DATADOG_API_KEY) && host::secret_is_set(SECRET_DATADOG_APP_KEY);
             if !has_keys {
                 return datadog_auth_card(url, host, &format!("Dashboard {id}"), false);
             }
             let site = resolve_datadog_site(host, configured_site);
             let api_url = format!("https://api.{site}/api/v1/dashboard/{id}");
             match datadog_api_get(&api_url) {
-                Ok(json) => parse_datadog_dashboard(url, id, &json)
-                    .unwrap_or_else(|| datadog_auth_card(url, host, &format!("Dashboard {id}"), true)),
+                Ok(json) => parse_datadog_dashboard(url, id, &json).unwrap_or_else(|| {
+                    datadog_auth_card(url, host, &format!("Dashboard {id}"), true)
+                }),
                 Err(DatadogErr::Auth) => {
                     datadog_auth_card(url, host, &format!("Dashboard {id}"), true)
                 }
@@ -630,6 +729,43 @@ fn fetch_datadog_preview(url: &str, target: &DatadogTarget, configured_site: &st
                 },
             }
         }
+    }
+}
+
+/// Validates saved Datadog API keys against `https://api.<site>/api/v1/validate`.
+pub fn validate_datadog_keys(host_name: &str, configured_site: &str) -> Result<String, String> {
+    let site = resolve_datadog_site(host_name, configured_site);
+    let api_url = format!("https://api.{site}/api/v1/validate");
+    match host::fetch(&HttpRequest {
+        method: "GET".into(),
+        url: api_url,
+        headers: vec![
+            (
+                "DD-API-KEY".into(),
+                format!("{{{{secret:{SECRET_DATADOG_API_KEY}}}}}"),
+            ),
+            (
+                "DD-APPLICATION-KEY".into(),
+                format!("{{{{secret:{SECRET_DATADOG_APP_KEY}}}}}"),
+            ),
+            ("Accept".into(), "application/json".into()),
+        ],
+        body: None,
+        timeout_ms: Some(8_000),
+    }) {
+        Ok(resp) if resp.status < 300 => Ok(site),
+        Ok(resp) if matches!(resp.status, 401 | 403) => Err(format!(
+            "Datadog rejected the keys for {site} (HTTP {}). Check your API/App keys or set `datadogSite` in settings.",
+            resp.status
+        )),
+        Ok(resp) => Err(format!(
+            "Datadog validation failed (HTTP {}) for {site}.",
+            resp.status
+        )),
+        Err(openidea_plugin::Error::Denied(_)) => Err(format!(
+            "Network permission for api.{site} was declined — allow it to validate Datadog previews."
+        )),
+        Err(err) => Err(format!("Could not reach api.{site}: {err:?}")),
     }
 }
 
@@ -928,6 +1064,22 @@ mod tests {
                 repo: "openidea-slack".into(),
             })
         );
+        assert_eq!(
+            parse_github_url("http://github.com/infinity-microsoft/mango/pull/57331"),
+            Some(GitHubTarget::PullRequest {
+                owner: "infinity-microsoft".into(),
+                repo: "mango".into(),
+                number: 57331,
+            })
+        );
+        assert_eq!(
+            parse_github_url("github.com/infinity-microsoft/mango/pull/57331"),
+            Some(GitHubTarget::PullRequest {
+                owner: "infinity-microsoft".into(),
+                repo: "mango".into(),
+                number: 57331,
+            })
+        );
         assert_eq!(parse_github_url("https://github.com/login/device"), None);
     }
 
@@ -951,6 +1103,14 @@ mod tests {
             parse_datadog_url("https://msi.datadoghq.com/s/bfce9af8/2h7-85e-asn"),
             Some(DatadogTarget::ShortLink {
                 host: "msi.datadoghq.com".into(),
+                path: "/s/bfce9af8/2h7-85e-asn".into(),
+            })
+        );
+        assert_eq!(
+            parse_datadog_url("msi.datadoghq.com/logs?query=service%3Amango"),
+            Some(DatadogTarget::Resource {
+                host: "msi.datadoghq.com".into(),
+                section: "Logs Explorer".into(),
             })
         );
         assert_eq!(
