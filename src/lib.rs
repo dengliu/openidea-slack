@@ -673,20 +673,20 @@ impl SlackPlugin {
                     continue;
                 }
                 if provider_auth::parse_datadog_url(&url).is_some() {
-                    enriched += 1;
-                    if let ProviderFetchResult::Preview(p) = provider_auth::fetch_provider_preview(
-                        &url,
-                        &self.state.settings.datadog_site,
-                        self.state.persisted.datadog_oauth.as_ref(),
-                    ) && !p.needs_permission
+                    // Reuse cached previews or emit 0ms inline Connect card in history sync;
+                    // avoid running multi-call Datadog MCP chart fetches in background 5s history sync!
+                    if let Some(cached) = self.state.find_cached_link_preview(&url) {
+                        previews.push(cached);
+                    } else if !provider_auth::has_datadog_credentials()
+                        && let ProviderFetchResult::Preview(p) =
+                            provider_auth::fetch_provider_preview(
+                                &url,
+                                &self.state.settings.datadog_site,
+                                self.state.persisted.datadog_oauth.as_ref(),
+                            )
+                        && !p.needs_permission
                     {
-                        if p.auth_provider.is_none() {
-                            self.state.cache_link_preview((*p).clone());
-                        }
                         previews.push(*p);
-                    }
-                    if enriched >= max_enrichments {
-                        break;
                     }
                     continue;
                 }
@@ -1912,6 +1912,7 @@ impl SlackPlugin {
                             })
                     });
                     if has_upgradeable_provider {
+                        let _task = host::begin_task("Updating link previews…", false);
                         self.enrich_history_link_previews(&mut msgs, 4);
                         self.hydrate_message_thumbnails(&msgs, 4, false);
                         if self.state.merge_messages(key, msgs) {

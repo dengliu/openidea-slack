@@ -2723,7 +2723,15 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                 "token_type": "Bearer"
             })));
         }
-        if req.url == "https://mcp.us3.datadoghq.com/api/unstable/mcp-server/mcp" {
+        if req
+            .url
+            .starts_with("https://mcp.us3.datadoghq.com/api/unstable/mcp-server/mcp")
+        {
+            assert!(
+                req.url.contains("toolsets=core,widgets"),
+                "expected widgets toolset query param: {}",
+                req.url
+            );
             let auth = req
                 .headers
                 .iter()
@@ -2736,8 +2744,8 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
             let method = rpc["method"].as_str().unwrap_or("");
             if method == "initialize" {
                 let n = mcp_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if n >= 2 {
-                    // Simulate expired token on 3rd resource -> surfaces clean inline re-auth prompt.
+                if n >= 3 {
+                    // Simulate expired token on 4th resource -> surfaces clean inline re-auth prompt.
                     return Ok(HttpResponse {
                         status: 401,
                         headers: vec![],
@@ -2762,6 +2770,17 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                     "result": {
                         "tools": [
                             {
+                                "name": "get_widget",
+                                "inputSchema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "url": { "type": "string" },
+                                        "dashboard_id": { "type": "string" },
+                                        "widget_id": { "type": "string" }
+                                    }
+                                }
+                            },
+                            {
                                 "name": "execute_code",
                                 "inputSchema": {
                                     "type": "object",
@@ -2774,6 +2793,7 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
                                     "type": "object",
                                     "properties": {
                                         "query": { "type": "string" },
+                                        "raw_data": { "type": "boolean" },
                                         "from": { "type": "integer", "description": "Start epoch seconds" },
                                         "to": { "type": "integer", "description": "End epoch seconds" }
                                     }
@@ -2785,6 +2805,40 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
             }
             if method == "tools/call" {
                 let name = rpc["params"]["name"].as_str().unwrap_or("");
+                if name == "get_widget" {
+                    let arg_url = rpc["params"]["arguments"]["url"].as_str().unwrap_or("");
+                    if arg_url.contains("/s/") {
+                        // Datadog MCP `get_widget` resolves `/s/...` share links directly!
+                        return Ok(json_ok(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc["id"],
+                            "result": {
+                                "content": [{
+                                    "type": "text",
+                                    "text": serde_json::json!({
+                                        "title": "Running pv-cleanup Containers: Vulnerable vs Patched",
+                                        "widget_type": "timeseries",
+                                        "palette": "warm",
+                                        "series": [{
+                                            "scope": "cluster:falcon-phx-ca",
+                                            "bins": [
+                                                {"start": "2026-11-11T00:00:00Z", "avg": 1100.0},
+                                                {"start": "2026-12-07T00:00:00Z", "avg": 2150.0},
+                                                {"start": "2026-12-10T00:00:00Z", "avg": 1.0}
+                                            ]
+                                        }]
+                                    }).to_string()
+                                }]
+                            }
+                        })));
+                    }
+                    // For monitor/dashboard tests below, return empty so Tier 1 + Tier 2 paths are also exercised!
+                    return Ok(json_ok(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": rpc["id"],
+                        "result": { "content": [{ "type": "text", "text": "{}" }] }
+                    })));
+                }
                 if name == "search_datadog_monitors" {
                     // Return SSE `data:` frame (Streamable HTTP) with Monitor JSON payload including query!
                     let payload = serde_json::json!({
@@ -3044,6 +3098,38 @@ fn scenario_22_datadog_inline_connect_and_block_kit_app_unfurl() {
             .as_str()
             .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,")),
         "expected Tier 2 live Datadog SVG chart thumbnail on focused widget card: {dash_card}"
+    );
+
+    // 4b. Datadog `/s/...` share link resolves via `get_widget` (`?toolsets=core,widgets`) into a live chart!
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_OPS",
+                serde_json::json!({
+                    "op": "fetchLinkPreview",
+                    "url": "https://msi.datadoghq.com/s/bfce9af8-fe0d-11f0-b87b-2a3a916c815e/equ-q4m-2fp"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let short_card = host
+        .tab_messages()
+        .into_iter()
+        .filter_map(|(_, _, raw)| serde_json::from_str::<Value>(&raw).ok())
+        .rfind(|v| v["type"] == "linkPreview")
+        .unwrap();
+    assert_eq!(
+        short_card["preview"]["title"],
+        "Running pv-cleanup Containers: Vulnerable vs Patched"
+    );
+    assert!(
+        short_card["preview"]["imageDataUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("data:image/svg+xml;base64,")),
+        "expected live chart thumbnail from get_widget for /s/ share link: {short_card}"
     );
 
     // 5. Expired token (HTTP 401) cleanly surfaces the inline browser re-authorize card!

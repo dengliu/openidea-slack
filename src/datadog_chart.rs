@@ -442,7 +442,7 @@ pub fn build_metric_tool_args(
             );
         }
 
-        // 2. Request timeseries format when supported.
+        // 2. Request raw timeseries points (not summary-only bins) when supported by schema.
         if let Some(rf) = props.get("response_format") {
             let allowed = rf["enum"]
                 .as_array()
@@ -451,6 +451,9 @@ pub fn build_metric_tool_args(
             if allowed {
                 map.insert("response_format".into(), Value::String("timeseries".into()));
             }
+        }
+        if props.contains_key("raw_data") {
+            map.insert("raw_data".into(), Value::Bool(true));
         }
 
         // 3. Query / queries field (handles `string`, `array<string>`, and `array<object>`).
@@ -544,6 +547,286 @@ pub fn build_metric_tool_args(
     Value::Object(map)
 }
 
+/// Builds exact `get_widget` MCP tool arguments (`widgets` toolset) from its live `inputSchema`.
+/// Supports URL mode (including `/s/...` share links, `/dashboard/...`, `/monitors/...`) AND
+/// dashboard_id + widget_id lookup mode.
+pub fn build_get_widget_args(
+    tool_schema: Option<&Value>,
+    url: &str,
+    dashboard_id: Option<&str>,
+    widget_id: Option<&str>,
+    from_sec: i64,
+    to_sec: i64,
+) -> Value {
+    let mut map = serde_json::Map::new();
+    let props = tool_schema
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.as_object());
+
+    if let Some(props) = props {
+        if props.contains_key("context") {
+            map.insert(
+                "context".into(),
+                Value::String("Rendering widget preview for Slack link".into()),
+            );
+        }
+
+        // Prefer dashboard_id + widget_id when both are known and supported by schema;
+        // otherwise pass URL (works for `/s/...` share links and full dashboard/monitor URLs!).
+        let has_dash_keys = dashboard_id.is_some()
+            && widget_id.is_some()
+            && props.contains_key("dashboard_id")
+            && props.contains_key("widget_id");
+
+        let url_key = props
+            .keys()
+            .find(|k| {
+                matches!(
+                    k.as_str(),
+                    "url" | "widget_url" | "share_url" | "datadog_url" | "link"
+                )
+            })
+            .cloned();
+
+        if has_dash_keys {
+            if let Some(did) = dashboard_id {
+                map.insert("dashboard_id".into(), Value::String(did.to_owned()));
+            }
+            if let Some(wid) = widget_id {
+                let wprop = &props["widget_id"];
+                if prop_accepts_type(wprop, "integer") || prop_accepts_type(wprop, "number") {
+                    if let Ok(n) = wid.parse::<i64>() {
+                        map.insert("widget_id".into(), Value::Number(n.into()));
+                    } else {
+                        map.insert("widget_id".into(), Value::String(wid.to_owned()));
+                    }
+                } else {
+                    map.insert("widget_id".into(), Value::String(wid.to_owned()));
+                }
+            }
+            if let Some(mprop) = props.get("mode")
+                && let Some(arr) = mprop["enum"].as_array()
+                && let Some(m) = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .find(|s| s.contains("dash"))
+            {
+                map.insert("mode".into(), Value::String(m.to_owned()));
+            }
+        } else if let Some(uk) = url_key {
+            map.insert(uk, Value::String(url.to_owned()));
+            if let Some(mprop) = props.get("mode")
+                && let Some(arr) = mprop["enum"].as_array()
+                && let Some(m) = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .find(|s| s.contains("url") || s.contains("link"))
+            {
+                map.insert("mode".into(), Value::String(m.to_owned()));
+            }
+        } else {
+            map.insert("url".into(), Value::String(url.to_owned()));
+        }
+
+        if from_sec > 0 && to_sec > from_sec {
+            for (k, prop) in props {
+                let kl = k.to_ascii_lowercase();
+                let is_from = matches!(
+                    kl.as_str(),
+                    "from" | "from_ts" | "from_time" | "start" | "start_time" | "start_ts"
+                );
+                let is_to = matches!(
+                    kl.as_str(),
+                    "to" | "to_ts" | "to_time" | "end" | "end_time" | "end_ts"
+                );
+                if !is_from && !is_to {
+                    continue;
+                }
+                let ts_sec = if is_from { from_sec } else { to_sec };
+                let desc = prop["description"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if prop_accepts_type(prop, "string") {
+                    map.insert(k.clone(), Value::String(format_iso8601_utc(ts_sec)));
+                } else {
+                    let use_ms =
+                        kl.ends_with("_ms") || desc.contains("millisecond") || desc.contains(" ms");
+                    let val = if use_ms { ts_sec * 1000 } else { ts_sec };
+                    map.insert(k.clone(), Value::Number(val.into()));
+                }
+            }
+        }
+        return Value::Object(map);
+    }
+
+    map.insert("url".into(), Value::String(url.to_owned()));
+    Value::Object(map)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WidgetToolResult {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub widget_type: Option<String>,
+    pub display_type: Option<String>,
+    pub palette: Option<String>,
+    pub image_data_url: Option<String>,
+    pub image_url: Option<String>,
+    pub series: Vec<ChartSeries>,
+}
+
+/// Extracts native MCP images, snapshot URLs, widget metadata, and live timeseries/binned series
+/// from a Datadog MCP `get_widget` JSON-RPC response.
+pub fn parse_widget_tool_result(rpc: &Value) -> Option<WidgetToolResult> {
+    let result = rpc.get("result")?;
+    if result["isError"].as_bool() == Some(true) {
+        return None;
+    }
+    let mut out = WidgetToolResult::default();
+
+    // 1. Check for MCP native image content (`content[].type == "image"`).
+    if let Some(arr) = result["content"].as_array() {
+        for item in arr {
+            if item["type"].as_str() == Some("image")
+                && let Some(data) = item["data"].as_str().filter(|s| !s.is_empty())
+            {
+                let mime = item["mimeType"].as_str().unwrap_or("image/png");
+                out.image_data_url = Some(format!("data:{mime};base64,{data}"));
+            }
+        }
+    }
+
+    // 2. Inspect structuredContent, _meta, and JSON text payloads.
+    let mut json_roots: Vec<Value> = Vec::new();
+    if let Some(sc) = result.get("structuredContent")
+        && !sc.is_null()
+    {
+        json_roots.push(sc.clone());
+    }
+    if let Some(meta) = result.get("_meta")
+        && !meta.is_null()
+    {
+        json_roots.push(meta.clone());
+    }
+    if let Some(arr) = result["content"].as_array() {
+        let mut text = String::new();
+        for item in arr {
+            if let Some(t) = item["text"].as_str() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(t);
+            }
+        }
+        let trimmed = text.trim();
+        if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+            json_roots.push(v);
+        } else if let Some(start) = trimmed.find('{')
+            && let Some(end) = trimmed.rfind('}')
+            && end > start
+            && let Ok(v) = serde_json::from_str::<Value>(&trimmed[start..=end])
+        {
+            json_roots.push(v);
+        }
+    }
+
+    for root in &json_roots {
+        extract_widget_meta_recursive(root, &mut out, 0);
+        if out.series.is_empty() {
+            out.series = parse_series_from_json(root);
+        }
+    }
+    if out.series.is_empty() {
+        out.series = parse_metric_series(rpc);
+    }
+
+    if out.image_data_url.is_some()
+        || out.image_url.is_some()
+        || !out.series.is_empty()
+        || out.title.is_some()
+    {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn extract_widget_meta_recursive(v: &Value, out: &mut WidgetToolResult, depth: usize) {
+    if depth > 4 {
+        return;
+    }
+    let Some(obj) = v.as_object() else { return };
+    if out.title.is_none()
+        && let Some(t) = obj
+            .get("title")
+            .or_else(|| obj.get("widget_title"))
+            .or_else(|| obj.get("name"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        out.title = Some(t.to_owned());
+    }
+    if out.description.is_none()
+        && let Some(d) = obj
+            .get("description")
+            .or_else(|| obj.get("summary"))
+            .and_then(|x| x.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        out.description = Some(d.to_owned());
+    }
+    if out.widget_type.is_none()
+        && let Some(wt) = obj
+            .get("widget_type")
+            .or_else(|| obj.get("viz_type"))
+            .or_else(|| obj.get("type"))
+            .and_then(|x| x.as_str())
+            .filter(|s| {
+                matches!(
+                    *s,
+                    "timeseries" | "query_value" | "toplist" | "change" | "distribution" | "bars"
+                )
+            })
+    {
+        out.widget_type = Some(wt.to_owned());
+    }
+    if out.display_type.is_none()
+        && let Some(dt) = obj
+            .get("display_type")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        out.display_type = Some(dt.to_ascii_lowercase());
+    }
+    if out.palette.is_none()
+        && let Some(p) = obj
+            .get("palette")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        out.palette = Some(p.to_ascii_lowercase());
+    }
+    if out.image_url.is_none()
+        && let Some(u) = obj
+            .get("snapshot_url")
+            .or_else(|| obj.get("snapshotUrl"))
+            .or_else(|| obj.get("image_url"))
+            .or_else(|| obj.get("imageUrl"))
+            .and_then(|x| x.as_str())
+            .filter(|s| s.starts_with("https://"))
+    {
+        out.image_url = Some(u.to_owned());
+    }
+    for key in ["widget", "definition", "data", "result", "config", "style"] {
+        if let Some(child) = obj.get(key) {
+            extract_widget_meta_recursive(child, out, depth + 1);
+        }
+    }
+}
+
 /// Parses timeseries data from a Datadog MCP `get_datadog_metric` JSON-RPC result
 /// (supports Datadog v1 `series[].pointlist`, v2 `data.attributes.{times,values}`,
 /// top-level JSON arrays `[{ scope, points/pointlist/timestamps+values }]`, and embedded JSON in prose).
@@ -605,10 +888,16 @@ pub fn parse_metric_series(rpc: &Value) -> Vec<ChartSeries> {
 }
 
 pub fn parse_series_from_json(v: &Value) -> Vec<ChartSeries> {
+    parse_series_from_json_depth(v, 0)
+}
+
+fn parse_series_from_json_depth(v: &Value, depth: usize) -> Vec<ChartSeries> {
+    if depth > 5 {
+        return Vec::new();
+    }
     let mut out = Vec::new();
 
-    // Format 0: Top-level JSON array `[{ scope, metric, points/pointlist/timestamps+values }]`
-    // (Datadog MCP `get_datadog_metric` commonly returns this shape!).
+    // Format 0: Top-level JSON array `[{ scope, metric, points/pointlist/bins/timestamps+values }]`
     if let Some(arr) = v.as_array() {
         for item in arr {
             if let Some(s) = parse_single_series_obj(item) {
@@ -618,12 +907,23 @@ pub fn parse_series_from_json(v: &Value) -> Vec<ChartSeries> {
         if !out.is_empty() {
             return out;
         }
+        for item in arr.iter().take(6) {
+            let nested = parse_series_from_json_depth(item, depth + 1);
+            if !nested.is_empty() {
+                out.extend(nested);
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
     }
 
-    // Format 1: Datadog v1 / wrapped `series` / `timeseries` / `data` array of series objects.
+    // Format 1: Datadog v1 / wrapped `series` / `timeseries` / `data` / `datasets` array of series objects.
     let series_arr = v["series"]
         .as_array()
         .or_else(|| v["timeseries"].as_array())
+        .or_else(|| v["datasets"].as_array())
+        .or_else(|| v["metrics"].as_array())
         .or_else(|| v["data"]["series"].as_array())
         .or_else(|| v["result"]["series"].as_array())
         .or_else(|| v["results"].as_array())
@@ -678,6 +978,34 @@ pub fn parse_series_from_json(v: &Value) -> Vec<ChartSeries> {
     // Format 3: Single series object directly at top level.
     if let Some(s) = parse_single_series_obj(v) {
         out.push(s);
+        return out;
+    }
+
+    // Format 4: Recursively unwrap common nested envelopes (`widget`, `response`, `payload`, `query_results`, etc.).
+    if let Some(obj) = v.as_object() {
+        for key in [
+            "data",
+            "result",
+            "results",
+            "response",
+            "responses",
+            "widget",
+            "widgets",
+            "payload",
+            "chart",
+            "graph",
+            "queries",
+            "query_results",
+            "metric_results",
+        ] {
+            if let Some(child) = obj.get(key) {
+                let nested = parse_series_from_json_depth(child, depth + 1);
+                if !nested.is_empty() {
+                    out.extend(nested);
+                    return out;
+                }
+            }
+        }
     }
 
     out
@@ -703,12 +1031,18 @@ fn parse_single_series_obj(s: &Value) -> Option<ChartSeries> {
         }
     }
 
-    // Nested points array: `pointlist` / `points` / `data_points` / `datapoints` / `data` / `values`
+    // Nested points or binned buckets array:
+    // `pointlist` / `points` / `data_points` / `datapoints` / `bins` / `buckets` / `windows` / `intervals` / `data` / `values`
     let pts_raw = s["pointlist"]
         .as_array()
         .or_else(|| s["points"].as_array())
         .or_else(|| s["data_points"].as_array())
         .or_else(|| s["datapoints"].as_array())
+        .or_else(|| s["bins"].as_array())
+        .or_else(|| s["binned_data"].as_array())
+        .or_else(|| s["buckets"].as_array())
+        .or_else(|| s["windows"].as_array())
+        .or_else(|| s["intervals"].as_array())
         .or_else(|| s["timeseries"].as_array())
         .or_else(|| s["data"].as_array())
         .or_else(|| s["values"].as_array())?;
@@ -727,6 +1061,10 @@ fn parse_single_series_obj(s: &Value) -> Option<ChartSeries> {
                 .or_else(|| obj.get("val"))
                 .or_else(|| obj.get("y"))
                 .or_else(|| obj.get("avg"))
+                .or_else(|| obj.get("mean"))
+                .or_else(|| obj.get("max"))
+                .or_else(|| obj.get("sum"))
+                .or_else(|| obj.get("last"))
                 .and_then(|x| x.as_f64())
             && val.is_finite()
         {
@@ -734,6 +1072,9 @@ fn parse_single_series_obj(s: &Value) -> Option<ChartSeries> {
                 .get("timestamp")
                 .or_else(|| obj.get("ts"))
                 .or_else(|| obj.get("time"))
+                .or_else(|| obj.get("start"))
+                .or_else(|| obj.get("start_time"))
+                .or_else(|| obj.get("from"))
                 .or_else(|| obj.get("x"))
                 .and_then(parse_timestamp_value)
                 .unwrap_or(idx as f64);
