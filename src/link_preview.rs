@@ -468,7 +468,7 @@ fn resolve_https_image(page_url: &str, raw: &str) -> Option<String> {
     None
 }
 
-fn extract_youtube_id(url: &str) -> Option<String> {
+pub(crate) fn extract_youtube_id(url: &str) -> Option<String> {
     let host = url_host(url)?.to_ascii_lowercase();
     if host == "youtu.be" {
         let rest = url.split("youtu.be/").nth(1)?;

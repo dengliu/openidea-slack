@@ -1145,7 +1145,7 @@ pub fn parse_one_message(
     let diff_blocks = extract_diff_blocks(&text);
     let mut attachments = crate::link_preview::parse_slack_attachments(m);
     if attachments.is_empty() {
-        for url in crate::link_preview::extract_urls(&text).into_iter().take(2) {
+        for url in crate::link_preview::extract_urls(&text).into_iter().take(5) {
             if let Some(synth) = crate::link_preview::synthesize_link_preview(&url) {
                 attachments.push(synth);
             }

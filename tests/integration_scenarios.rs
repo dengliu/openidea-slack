@@ -2129,20 +2129,36 @@ fn scenario_20_composer_preview_reuses_cached_history_and_dismiss_suppresses_sen
         if req.url.contains("/conversations.history") {
             return Ok(json_ok(serde_json::json!({
                 "ok": true,
-                "messages": [{
-                    "ts": "1765800000.000100",
-                    "user": "U_ME",
-                    "text": "<https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/>",
-                    "attachments": [{
-                        "service_name": "Microsoft AI",
-                        "title": "RL infrastructure at Microsoft AI | Microsoft AI",
-                        "title_link": "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/",
-                        "image_url": "https://slack-imgs.com/?url=msai-hero"
-                    }]
-                }]
+                "messages": [
+                    {
+                        "ts": "1765800000.000100",
+                        "user": "U_ME",
+                        "text": "<https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/>",
+                        "attachments": [{
+                            "service_name": "Microsoft AI",
+                            "title": "RL infrastructure at Microsoft AI | Microsoft AI",
+                            "title_link": "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/",
+                            "image_url": "https://slack-imgs.com/?url=msai-hero"
+                        }]
+                    },
+                    {
+                        "ts": "1765800000.000200",
+                        "user": "U_ME",
+                        "text": "<https://www.youtube.com/watch?v=Rnwi4jhwDlM&amp;list=PLHFvt47dEyHo>",
+                        "attachments": [{
+                            "service_name": "YouTube",
+                            "author_name": "CNCF",
+                            "title": "Welcome to Cloud Native University",
+                            "title_link": "https://www.youtube.com/watch?v=Rnwi4jhwDlM&",
+                            "thumb_url": "https://slack-imgs.com/?url=yt-thumb"
+                        }]
+                    }
+                ]
             })));
         }
-        if req.url == "https://slack-imgs.com/?url=msai-hero" {
+        if req.url == "https://slack-imgs.com/?url=msai-hero"
+            || req.url == "https://slack-imgs.com/?url=yt-thumb"
+        {
             return Ok(HttpResponse {
                 status: 200,
                 headers: vec![("Content-Type".into(), "image/jpeg".into())],
@@ -2151,12 +2167,15 @@ fn scenario_20_composer_preview_reuses_cached_history_and_dismiss_suppresses_sen
         }
         if req.url.contains("/chat.postMessage") {
             let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
-            assert_eq!(body["unfurl_links"], Value::Bool(false));
-            assert_eq!(body["unfurl_media"], Value::Bool(false));
+            let ts = if body["unfurl_links"] == Value::Bool(false) {
+                "1765800001.000100"
+            } else {
+                "1765800002.000100"
+            };
             return Ok(json_ok(serde_json::json!({
                 "ok": true,
-                "ts": "1765800001.000100",
-                "message": {"ts": "1765800001.000100", "user": "U_ME", "text": body["text"]}
+                "ts": ts,
+                "message": {"ts": ts, "user": "U_ME", "text": body["text"]}
             })));
         }
         if req.url.contains("/conversations.mark") {
@@ -2236,4 +2255,37 @@ fn scenario_20_composer_preview_reuses_cached_history_and_dismiss_suppresses_sen
         .find(|m| m.ts == "1765800001.000100")
         .unwrap();
     assert!(sent.attachments.is_empty());
+
+    // Multi-URL message where URL 1 is dismissed and URL 2 (YouTube with `&list=`) stays enabled:
+    // matches cached YouTube preview by video ID and keeps ONLY URL 2's attachment!
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message(
+                "dm:D_SELF",
+                serde_json::json!({
+                    "op": "sendMessage",
+                    "text": "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/\nhttps://www.youtube.com/watch?v=Rnwi4jhwDlM&list=PLHFvt47dEyHo",
+                    "replyBroadcast": false,
+                    "unfurlLinks": true,
+                    "dismissedUrls": ["https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/"]
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    let snap2 = plugin
+        .state
+        .tab_snapshot(&ConversationKey::dm("D_SELF", false));
+    let multi = snap2
+        .messages
+        .iter()
+        .find(|m| m.ts == "1765800002.000100")
+        .unwrap();
+    assert_eq!(multi.attachments.len(), 1);
+    assert_eq!(
+        multi.attachments[0].title.as_deref(),
+        Some("Welcome to Cloud Native University")
+    );
 }

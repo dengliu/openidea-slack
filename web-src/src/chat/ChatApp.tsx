@@ -46,11 +46,22 @@ import { EmojiPicker } from "./EmojiPicker";
 import { LinkPreviewCard } from "./LinkPreviewCard";
 import { buildMentionOptions, MentionPopover, type MentionOption } from "./MentionPopover";
 
-function extractFirstHttpsUrl(text: string): string | null {
-  const m = /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>|"'`)\]]*)?/i.exec(text);
-  if (!m) return null;
-  const clean = m[0].replace(/[.,;:!?]+$/, "").replaceAll("&amp;", "&");
-  return clean.length > 10 ? clean : null;
+function extractHttpsUrls(text: string, max = 5): string[] {
+  const re = /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>|"'`)\]]*)?/gi;
+  const out: string[] = [];
+  const seen = new Set<string>();
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    const clean = m[0].replace(/[.,;:!?]+$/, "").replaceAll("&amp;", "&");
+    if (clean.length <= 10) continue;
+    const key = normalizeUrlKey(clean);
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(clean);
+      if (out.length >= max) break;
+    }
+  }
+  return out;
 }
 
 function normalizeUrlKey(url: string): string {
@@ -159,9 +170,10 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [linkText, setLinkText] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
   const [reactionPickerTs, setReactionPickerTs] = useState<string | null>(null);
-  const [composerPreview, setComposerPreview] = useState<LinkPreview | null>(null);
-  const [composerPreviewLoading, setComposerPreviewLoading] = useState(false);
-  const [dismissedPreviewUrls, setDismissedPreviewUrls] = useState<Set<string>>(() => new Set());
+  const [composerPreviews, setComposerPreviews] = useState<Record<string, LinkPreview>>({});
+  const [loadingPreviewKeys, setLoadingPreviewKeys] = useState<Set<string>>(() => new Set());
+  const [unavailablePreviewKeys, setUnavailablePreviewKeys] = useState<Set<string>>(() => new Set());
+  const [dismissedPreviewKeys, setDismissedPreviewKeys] = useState<Set<string>>(() => new Set());
 
   // Inline `@` mention and `:emoji` autocomplete triggers
   const [mentionTrigger, setMentionTrigger] = useState<EditorInlineTrigger | null>(null);
@@ -170,7 +182,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [emojiActiveIdx, setEmojiActiveIdx] = useState(0);
 
   const requestedMentionsForRef = useRef<string | null>(null);
-  const requestedPreviewUrlRef = useRef<string | null>(null);
+  const requestedPreviewKeysRef = useRef<Set<string>>(new Set());
   const streamEndRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const lastSyncedDraftRef = useRef<string>(initialSnapshot?.draft.text ?? "");
@@ -414,6 +426,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
           snapshot?: TabSnapshot;
           snippet?: string;
           preview?: LinkPreview;
+          url?: string;
           message?: string;
         };
         if (msg.type === "state" && msg.snapshot) {
@@ -450,8 +463,35 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
             ed.commands.focus("end");
           }
         } else if (msg.type === "linkPreview" && msg.preview) {
-          setComposerPreview(msg.preview);
-          setComposerPreviewLoading(false);
+          const preview = msg.preview;
+          const k = normalizeUrlKey(preview.url);
+          setComposerPreviews((prev) => ({ ...prev, [k]: preview }));
+          setLoadingPreviewKeys((prev) => {
+            if (!prev.has(k)) return prev;
+            const next = new Set(prev);
+            next.delete(k);
+            return next;
+          });
+          setUnavailablePreviewKeys((prev) => {
+            if (!prev.has(k)) return prev;
+            const next = new Set(prev);
+            next.delete(k);
+            return next;
+          });
+        } else if (msg.type === "linkPreviewUnavailable" && typeof msg.url === "string") {
+          const k = normalizeUrlKey(msg.url);
+          setLoadingPreviewKeys((prev) => {
+            if (!prev.has(k)) return prev;
+            const next = new Set(prev);
+            next.delete(k);
+            return next;
+          });
+          setUnavailablePreviewKeys((prev) => {
+            if (prev.has(k)) return prev;
+            const next = new Set(prev);
+            next.add(k);
+            return next;
+          });
         } else if (msg.type === "error" && typeof msg.message === "string") {
           setErrorBanner(msg.message);
         }
@@ -590,24 +630,50 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     send({ op: "loadMentions" });
   }, [mentionTrigger, snapshot]);
 
-  // Auto-fetch live thumbnail preview when the composer draft contains an `https://` URL.
-  const activeDraftUrl = useMemo(() => extractFirstHttpsUrl(draft), [draft]);
-  const activeDraftKey = activeDraftUrl ? normalizeUrlKey(activeDraftUrl) : null;
+  // Auto-fetch live thumbnail previews for all unique `https://` URLs in the composer draft (up to 5).
+  const activeDraftUrls = useMemo(() => extractHttpsUrls(draft, 5), [draft]);
+  const activeDraftUrlSig = useMemo(
+    () => activeDraftUrls.map(normalizeUrlKey).join("\n"),
+    [activeDraftUrls],
+  );
   useEffect(() => {
-    if (!activeDraftUrl || !activeDraftKey || dismissedPreviewUrls.has(activeDraftKey)) {
-      setComposerPreview(null);
-      setComposerPreviewLoading(false);
-      requestedPreviewUrlRef.current = null;
+    const activeKeys = new Set(activeDraftUrls.map(normalizeUrlKey));
+    for (const prevKey of [...requestedPreviewKeysRef.current]) {
+      if (!activeKeys.has(prevKey)) {
+        requestedPreviewKeysRef.current.delete(prevKey);
+      }
+    }
+    if (activeDraftUrls.length === 0) {
+      setLoadingPreviewKeys(new Set());
       return;
     }
-    if (requestedPreviewUrlRef.current === activeDraftKey) return;
+    const toFetch = activeDraftUrls.filter((u) => {
+      const k = normalizeUrlKey(u);
+      return (
+        !dismissedPreviewKeys.has(k) &&
+        !unavailablePreviewKeys.has(k) &&
+        !requestedPreviewKeysRef.current.has(k) &&
+        !composerPreviews[k]
+      );
+    });
+    if (toFetch.length === 0) return;
+
     const timer = window.setTimeout(() => {
-      requestedPreviewUrlRef.current = activeDraftKey;
-      setComposerPreviewLoading(true);
-      send({ op: "fetchLinkPreview", url: activeDraftUrl });
+      const newLoading = new Set<string>();
+      for (const u of toFetch) {
+        const k = normalizeUrlKey(u);
+        requestedPreviewKeysRef.current.add(k);
+        newLoading.add(k);
+        send({ op: "fetchLinkPreview", url: u });
+      }
+      setLoadingPreviewKeys((prev) => {
+        const next = new Set(prev);
+        for (const k of newLoading) next.add(k);
+        return next;
+      });
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [activeDraftUrl, activeDraftKey, dismissedPreviewUrls]);
+  }, [activeDraftUrlSig, dismissedPreviewKeys, unavailablePreviewKeys, composerPreviews]);
 
   const filteredMessages = useMemo(() => {
     const msgs = snapshot?.messages ?? [];
@@ -716,21 +782,24 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     if (!editor) return;
     const wireText = serializeEditorToSlack(editor.getJSON(), mentionPoolRef.current);
     if (!wireText.trim()) return;
-    const urlInMsg = extractFirstHttpsUrl(wireText);
-    const unfurlLinks = !urlInMsg || !dismissedPreviewUrls.has(normalizeUrlKey(urlInMsg));
+    const urlsInMsg = extractHttpsUrls(wireText, 5);
+    const dismissedUrls = urlsInMsg.filter((u) => dismissedPreviewKeys.has(normalizeUrlKey(u)));
+    const unfurlLinks = urlsInMsg.length === 0 || dismissedUrls.length < urlsInMsg.length;
     send({
       op: "sendMessage",
       text: wireText,
       replyBroadcast: replyBroadcastRef.current,
       unfurlLinks,
+      dismissedUrls,
     });
     editor.commands.clearContent(false);
     setDraft("");
     lastSyncedDraftRef.current = "";
-    setComposerPreview(null);
-    setComposerPreviewLoading(false);
-    requestedPreviewUrlRef.current = null;
-    setDismissedPreviewUrls(new Set());
+    setComposerPreviews({});
+    setLoadingPreviewKeys(new Set());
+    setUnavailablePreviewKeys(new Set());
+    requestedPreviewKeysRef.current.clear();
+    setDismissedPreviewKeys(new Set());
     setMentionTrigger(null);
     setEmojiTrigger(null);
     setReplyBroadcast(false);
@@ -747,6 +816,40 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     onSelectInlineEmoji: handleSelectInlineEmoji,
     onSend: handleSend,
     onOpenLink: handleOpenLinkPopover,
+  };
+
+  const visibleComposerCards = useMemo(() => {
+    const cards: { url: string; key: string; preview: LinkPreview | null; loading: boolean }[] = [];
+    for (const url of activeDraftUrls) {
+      const k = normalizeUrlKey(url);
+      if (dismissedPreviewKeys.has(k) || unavailablePreviewKeys.has(k)) continue;
+      const preview = composerPreviews[k] ?? null;
+      const loading = loadingPreviewKeys.has(k);
+      if (preview || loading) {
+        cards.push({ url, key: k, preview, loading });
+      }
+    }
+    return cards;
+  }, [
+    activeDraftUrls,
+    dismissedPreviewKeys,
+    unavailablePreviewKeys,
+    composerPreviews,
+    loadingPreviewKeys,
+  ]);
+
+  const dismissComposerPreview = (urlKey: string) => {
+    setDismissedPreviewKeys((prev) => {
+      const next = new Set(prev);
+      next.add(urlKey);
+      return next;
+    });
+    setLoadingPreviewKeys((prev) => {
+      if (!prev.has(urlKey)) return prev;
+      const next = new Set(prev);
+      next.delete(urlKey);
+      return next;
+    });
   };
 
   if (!snapshot) {
@@ -1275,53 +1378,45 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               <EditorContent editor={editor} />
             </div>
 
-            {activeDraftUrl &&
-              activeDraftKey &&
-              !dismissedPreviewUrls.has(activeDraftKey) &&
-              (composerPreview && normalizeUrlKey(composerPreview.url) === activeDraftKey ? (
-                <div className="composer-preview-wrap">
-                  <LinkPreviewCard
-                    preview={composerPreview}
-                    compact
-                    onOpenUrl={(url) => send({ op: "openInSlack", url })}
-                    onLoadThumbnail={() => {
-                      setComposerPreviewLoading(true);
-                      send({ op: "fetchLinkPreview", url: activeDraftUrl });
-                    }}
-                    onDismiss={() => {
-                      setDismissedPreviewUrls((prev) => {
-                        const next = new Set(prev);
-                        next.add(activeDraftKey);
-                        return next;
-                      });
-                      setComposerPreview(null);
-                      setComposerPreviewLoading(false);
-                    }}
-                  />
-                </div>
-              ) : composerPreviewLoading ? (
-                <div className="composer-preview-wrap">
-                  <div className="composer-unfurl-card loading" role="status">
-                    <button
-                      type="button"
-                      className="composer-unfurl-dismiss"
-                      aria-label="Remove link preview"
-                      title="Remove link preview (send without preview)"
-                      onClick={() => {
-                        setDismissedPreviewUrls((prev) => {
+            {visibleComposerCards.length > 0 && (
+              <div
+                className={`composer-preview-wrap ${visibleComposerCards.length === 1 ? "single" : "multi"}`}
+                aria-label="Link previews"
+              >
+                {visibleComposerCards.map(({ url, key, preview }) =>
+                  preview ? (
+                    <LinkPreviewCard
+                      key={key}
+                      preview={preview}
+                      compact
+                      onOpenUrl={(u) => send({ op: "openInSlack", url: u })}
+                      onLoadThumbnail={() => {
+                        setLoadingPreviewKeys((prev) => {
                           const next = new Set(prev);
-                          next.add(activeDraftKey);
+                          next.add(key);
                           return next;
                         });
-                        setComposerPreviewLoading(false);
+                        send({ op: "fetchLinkPreview", url });
                       }}
-                    >
-                      <CloseIcon size={10} />
-                    </button>
-                    <span className="composer-unfurl-loading-text">Loading link preview…</span>
-                  </div>
-                </div>
-              ) : null)}
+                      onDismiss={() => dismissComposerPreview(key)}
+                    />
+                  ) : (
+                    <div key={key} className="composer-unfurl-card loading" role="status">
+                      <button
+                        type="button"
+                        className="composer-unfurl-dismiss"
+                        aria-label="Remove link preview"
+                        title="Remove link preview (send without preview)"
+                        onClick={() => dismissComposerPreview(key)}
+                      >
+                        <CloseIcon size={10} />
+                      </button>
+                      <span className="composer-unfurl-loading-text">Loading link preview…</span>
+                    </div>
+                  ),
+                )}
+              </div>
+            )}
 
             {isThread && (
               <div className="composer-broadcast-row">

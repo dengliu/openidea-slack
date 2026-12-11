@@ -1586,20 +1586,33 @@ textarea:focus-visible {
 }
 
 .composer-preview-wrap {
-  padding: 6px 10px 6px;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 12px;
+  overflow-x: auto;
+  padding: 10px 12px 6px;
 }
 
 /* Native Slack Desktop pre-send link preview box inside the composer */
 .composer-unfurl-card {
   position: relative;
-  display: inline-flex;
+  display: flex;
   flex-direction: column;
-  max-width: min(420px, 100%);
-  min-width: 220px;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 280px;
+  max-width: calc(100% - 8px);
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg);
+}
+
+.composer-preview-wrap.single .composer-unfurl-card {
+  width: auto;
+  min-width: 220px;
+  max-width: min(420px, 100%);
 }
 
 .composer-unfurl-card.loading {

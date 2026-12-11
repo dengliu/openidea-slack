@@ -90,6 +90,8 @@ pub enum TabCommand {
         reply_broadcast: bool,
         #[serde(default = "default_true")]
         unfurl_links: bool,
+        #[serde(default)]
+        dismissed_urls: Vec<String>,
     },
     SaveDraft {
         text: String,
@@ -164,6 +166,7 @@ pub enum TabOutbound {
     State { snapshot: Box<TabSnapshot> },
     SelectionAttached { snippet: String },
     LinkPreview { preview: Box<LinkPreview> },
+    LinkPreviewUnavailable { url: String },
     Error { message: String },
 }
 

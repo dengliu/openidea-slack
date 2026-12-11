@@ -169,6 +169,7 @@ describe("ChatApp", () => {
       text: "Proposed fix ready in PR #42.\n`OrderService.java:142`",
       replyBroadcast: true,
       unfurlLinks: true,
+      dismissedUrls: [],
     });
     expect(composer.textContent?.trim()).toBe("");
   });
@@ -345,6 +346,7 @@ describe("ChatApp", () => {
       text: "<@U_FARAZ>",
       replyBroadcast: false,
       unfurlLinks: true,
+      dismissedUrls: [],
     });
   });
 
@@ -534,6 +536,77 @@ describe("ChatApp", () => {
       text: "See <https://github.com/l0ng-ai/openidea/pull/9450|PR #9450>",
       replyBroadcast: false,
       unfurlLinks: false,
+      dismissedUrls: ["https://github.com/l0ng-ai/openidea/pull/9450"],
+    });
+  });
+
+  it("renders horizontal preview cards for multiple URLs with per-card dismiss and unavailable cleanup", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          draft: {
+            text: [
+              "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/",
+              "https://msi.datadoghq.com/s/private-dash",
+              "https://www.youtube.com/watch?v=Rnwi4jhwDlM&list=PLHFvt47dEyHo",
+            ].join("\n"),
+            fromAgent: false,
+            replyBroadcast: false,
+          },
+        })}
+      />,
+    );
+
+    // Emit previews for URL 1 and URL 3, and unavailable for private SSO URL 2.
+    emit({
+      type: "linkPreview",
+      preview: {
+        url: "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/",
+        title: "RL infrastructure at Microsoft AI",
+        siteName: "Microsoft AI",
+        imageDataUrl: "data:image/jpeg;base64,MSAI",
+      },
+    });
+    emit({
+      type: "linkPreviewUnavailable",
+      url: "https://msi.datadoghq.com/s/private-dash",
+    });
+    emit({
+      type: "linkPreview",
+      preview: {
+        url: "https://www.youtube.com/watch?v=Rnwi4jhwDlM&list=PLHFvt47dEyHo",
+        title: "Welcome to Cloud Native University",
+        siteName: "YouTube",
+        authorName: "CNCF",
+        thumbDataUrl: "data:image/jpeg;base64,YT",
+      },
+    });
+
+    // Both valid cards appear side-by-side in the multi-card strip; SSO URL does not spin forever.
+    expect(screen.getByAltText("RL infrastructure at Microsoft AI")).toBeInTheDocument();
+    expect(screen.getByAltText("Welcome to Cloud Native University")).toBeInTheDocument();
+    expect(screen.queryByText("Loading link preview…")).not.toBeInTheDocument();
+
+    // Dismiss ONLY the first card -> second card stays, and Send sends unfurlLinks: true + dismissedUrls: [URL1].
+    const dismissButtons = screen.getAllByRole("button", { name: "Remove link preview" });
+    expect(dismissButtons).toHaveLength(2);
+    await user.click(dismissButtons[0]!);
+    expect(screen.queryByAltText("RL infrastructure at Microsoft AI")).not.toBeInTheDocument();
+    expect(screen.getByAltText("Welcome to Cloud Native University")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    expect(posted).toContainEqual({
+      op: "sendMessage",
+      text: [
+        "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/",
+        "https://msi.datadoghq.com/s/private-dash",
+        "https://www.youtube.com/watch?v=Rnwi4jhwDlM&list=PLHFvt47dEyHo",
+      ].join("\n"),
+      replyBroadcast: false,
+      unfurlLinks: true,
+      dismissedUrls: ["https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/"],
     });
   });
 

@@ -236,13 +236,18 @@ impl SlackState {
             self.hydrate_preview_from_cache(&mut out);
             return Some(out);
         }
-        // Also reuse Slack server-side unfurls already present on any cached message.
+        // Also reuse Slack server-side unfurls already present on any cached message
+        // (matching either normalized URL or shared YouTube video ID when Slack strips `&list=...`).
+        let needle_yt = crate::link_preview::extract_youtube_id(url);
         let mut best: Option<crate::model::LinkPreview> = None;
         let mut best_score = 0usize;
         for msgs in self.persisted.messages.values() {
             for m in msgs.iter().rev() {
                 for att in &m.attachments {
-                    if normalize_preview_url(&att.url) == needle {
+                    let exact = normalize_preview_url(&att.url) == needle;
+                    let same_yt = needle_yt.is_some()
+                        && crate::link_preview::extract_youtube_id(&att.url) == needle_yt;
+                    if exact || same_yt {
                         let score = attachments_richness(std::slice::from_ref(att));
                         if score > best_score {
                             best_score = score;

@@ -946,6 +946,7 @@ impl SlackPlugin {
         text: &str,
         reply_broadcast: bool,
         unfurl_links: bool,
+        dismissed_urls: &[String],
     ) -> Result<(), Error> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -966,7 +967,29 @@ impl SlackPlugin {
             .as_ref()
             .map(|w| w.team_url.clone())
             .unwrap_or_default();
+        let dismissed_norm: std::collections::BTreeSet<String> = dismissed_urls
+            .iter()
+            .map(|u| {
+                u.trim()
+                    .replace("&amp;", "&")
+                    .trim_end_matches('/')
+                    .to_owned()
+            })
+            .collect();
         let urls = link_preview::extract_urls(trimmed);
+        let active_urls: Vec<String> = urls
+            .iter()
+            .filter(|u| {
+                let norm = u
+                    .trim()
+                    .replace("&amp;", "&")
+                    .trim_end_matches('/')
+                    .to_owned();
+                !dismissed_norm.contains(&norm)
+            })
+            .cloned()
+            .collect();
+        let effective_unfurl = unfurl_links && (urls.is_empty() || !active_urls.is_empty());
 
         let mut posted = if self.state.persisted.demo_mode {
             self.state.next_demo_seq += 1;
@@ -978,10 +1001,11 @@ impl SlackPlugin {
                 .get(&current_uid)
                 .map(|u| u.display_name.clone())
                 .unwrap_or_else(|| "You".into());
-            let attachments = if unfurl_links {
-                urls.iter()
+            let attachments = if effective_unfurl {
+                active_urls
+                    .iter()
                     .filter_map(|u| link_preview::synthesize_link_preview(u))
-                    .take(3)
+                    .take(5)
                     .collect()
             } else {
                 Vec::new()
@@ -1014,7 +1038,7 @@ impl SlackPlugin {
                 trimmed,
                 key.thread_ts.as_deref(),
                 reply_broadcast,
-                unfurl_links,
+                effective_unfurl,
                 &self.state.persisted.users,
                 &current_uid,
                 &team_url,
@@ -1026,13 +1050,13 @@ impl SlackPlugin {
             })?
         };
 
-        // If the user dismissed the link preview in the composer, suppress all attachments.
-        if !unfurl_links {
+        // If the user dismissed all link previews in the composer, suppress all attachments;
+        // otherwise keep/enrich only the non-dismissed URLs (up to 5).
+        if !effective_unfurl {
             posted.attachments.clear();
-        } else if !urls.is_empty() && !self.state.persisted.demo_mode {
-            // Reuse cached composer/history previews immediately, or fetch metadata + thumbnails.
+        } else if !active_urls.is_empty() && !self.state.persisted.demo_mode {
             let mut enriched = Vec::new();
-            for url in urls.iter().take(2) {
+            for url in active_urls.iter().take(5) {
                 if let Some(cached) = self.state.find_cached_link_preview(url) {
                     enriched.push(cached);
                     continue;
@@ -1049,8 +1073,18 @@ impl SlackPlugin {
             }
             if !enriched.is_empty() {
                 posted.attachments = enriched;
+            } else if !dismissed_norm.is_empty() {
+                posted.attachments.retain(|att| {
+                    let norm = att
+                        .url
+                        .trim()
+                        .replace("&amp;", "&")
+                        .trim_end_matches('/')
+                        .to_owned();
+                    !dismissed_norm.contains(&norm)
+                });
             }
-            self.hydrate_message_thumbnails(std::slice::from_ref(&posted), 4, true);
+            self.hydrate_message_thumbnails(std::slice::from_ref(&posted), 8, true);
             // Slack's server unfurls arbitrary external URLs asynchronously (~1-3s after post);
             // schedule a quick follow-up sync to pull in Slack's full unfurled card & thumbnail.
             self.state.pending_unfurl_key = Some(key_str.clone());
@@ -1801,8 +1835,11 @@ impl SlackPlugin {
                 text,
                 reply_broadcast,
                 unfurl_links,
+                dismissed_urls,
             } => {
-                if let Err(err) = self.send_message(key, &text, reply_broadcast, unfurl_links) {
+                if let Err(err) =
+                    self.send_message(key, &text, reply_broadcast, unfurl_links, &dismissed_urls)
+                {
                     let _ = host::post_tab_message(
                         key.tab_id(),
                         &key_str,
@@ -1942,7 +1979,14 @@ impl SlackPlugin {
                             ..crate::model::LinkPreview::default()
                         }
                     }
-                    None => return Ok(()),
+                    None => {
+                        if let Ok(json) =
+                            serde_json::to_string(&TabOutbound::LinkPreviewUnavailable { url })
+                        {
+                            let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                        }
+                        return Ok(());
+                    }
                 };
 
                 for media_url in [
