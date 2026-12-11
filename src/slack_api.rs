@@ -828,26 +828,33 @@ pub fn fetch_history(
     Ok(msgs)
 }
 
-/// Fetches a thread's parent message and replies (`conversations.replies`).
+/// Fetches a thread's parent message and replies (`conversations.replies`), optionally
+/// returning only replies newer than `oldest` (`ts > oldest`) alongside the parent message.
+#[allow(clippy::too_many_arguments)]
 pub fn fetch_replies(
     workspace_host: Option<&str>,
     channel_id: &str,
     thread_ts: &str,
     limit: u32,
+    oldest: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
     current_user_id: &str,
     team_url: &str,
 ) -> Result<Vec<Message>, SlackApiError> {
     let limit_str = limit.clamp(1, 200).to_string();
+    let mut params = vec![
+        ("channel", channel_id),
+        ("ts", thread_ts),
+        ("limit", limit_str.as_str()),
+    ];
+    if let Some(o) = oldest {
+        params.push(("oldest", o));
+    }
     let v = get_query(
         workspace_host,
         "conversations.replies",
         SECRET_USER_TOKEN,
-        &[
-            ("channel", channel_id),
-            ("ts", thread_ts),
-            ("limit", limit_str.as_str()),
-        ],
+        &params,
     )?;
     let mut msgs = parse_messages(channel_id, &v["messages"], users, current_user_id, team_url);
     msgs.sort_by(|a, b| a.ts.cmp(&b.ts));

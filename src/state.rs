@@ -129,6 +129,10 @@ pub struct SlackState {
     pub consecutive_rate_limits: u32,
     pub last_presence_sync_sec: i64,
     pub last_sections_sync_sec: i64,
+    /// Per-conversation last history/delta sync epoch seconds (for tab-switch cooldowns).
+    pub last_conversation_sync_sec: BTreeMap<String, i64>,
+    /// Conversations whose cached provider previews were already checked this session.
+    pub preview_enriched_tabs: BTreeSet<String>,
     pub active_poll_cursor: usize,
     pub socket_manually_disconnected: bool,
     pub socket_reconnect_attempts: u32,
@@ -808,6 +812,15 @@ impl SlackState {
             self.persisted.conversations.insert(conv.id.clone(), conv);
         }
         self.apply_repo_channel_flags();
+    }
+
+    /// Returns the newest cached message timestamp (`ts`) for a conversation, if any.
+    pub fn latest_cached_message_ts(&self, key: &ConversationKey) -> Option<String> {
+        self.persisted
+            .messages
+            .get(&key.as_key_string())
+            .and_then(|list| list.iter().map(|m| m.ts.as_str()).max())
+            .map(str::to_owned)
     }
 
     pub fn merge_messages(&mut self, key: &ConversationKey, incoming: Vec<Message>) -> bool {

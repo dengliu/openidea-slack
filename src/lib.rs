@@ -72,14 +72,12 @@ impl SlackPlugin {
     ) -> Result<(), Error> {
         self.state.ensure_loaded();
         let key_str = key.as_key_string();
-
-        // Sync fresh messages on demand when opening a real Slack conversation.
-        if !self.state.persisted.demo_mode
-            && self.state.is_authenticated()
-            && !self.state.persisted.messages.contains_key(&key_str)
-        {
-            let _ = self.sync_conversation(key, 50);
-        }
+        let has_cache = self
+            .state
+            .persisted
+            .messages
+            .get(&key_str)
+            .is_some_and(|m| !m.is_empty());
 
         let snap = self.state.tab_snapshot(key);
         let tab_title = slack_files::format_tab_title(&snap.title);
@@ -109,7 +107,35 @@ impl SlackPlugin {
             self.state.visible_tabs.insert(key_str.clone());
             self.mark_conversation_read(key);
         }
-        self.push_tab_snapshot(key);
+
+        // Cache-first: render locally persisted messages immediately so switching/reopening
+        // tabs never stalls on "Loading conversation…".
+        if has_cache {
+            self.push_tab_snapshot(key);
+        }
+
+        // Then fetch either initial history (first open) or only the incremental `oldest` delta
+        // since the last cached message (if not already synced in the last 10 seconds).
+        if !self.state.persisted.demo_mode && self.state.is_authenticated() {
+            let now = Self::now_epoch_sec();
+            let last_sync = self
+                .state
+                .last_conversation_sync_sec
+                .get(&key_str)
+                .copied()
+                .unwrap_or(0);
+            if !has_cache {
+                let _ = self.sync_conversation_mode(key, 50, false);
+                self.push_tab_snapshot(key);
+            } else if now.saturating_sub(last_sync) >= 10
+                && let Ok(true) = self.sync_conversation_mode(key, 50, true)
+            {
+                self.push_tab_snapshot(key);
+            }
+        } else if !has_cache {
+            self.push_tab_snapshot(key);
+        }
+
         self.push_sidebar_snapshot();
         self.refresh_chrome();
         self.schedule_polls();
@@ -609,10 +635,28 @@ impl SlackPlugin {
         key: &ConversationKey,
         limit: u32,
     ) -> Result<bool, SlackApiError> {
+        self.sync_conversation_mode(key, limit, false)
+    }
+
+    /// Syncs a conversation either incrementally (`oldest = latest_cached_ts`, fetching only
+    /// newly arrived messages like native Slack Desktop) or as a full recent window (`oldest = None`,
+    /// used on initial open, explicit Refresh, and delayed unfurl reconciliation).
+    pub fn sync_conversation_mode(
+        &mut self,
+        key: &ConversationKey,
+        limit: u32,
+        incremental: bool,
+    ) -> Result<bool, SlackApiError> {
         if self.state.persisted.demo_mode || !host::secret_is_set(SECRET_USER_TOKEN) {
             return Ok(false);
         }
         self.maybe_proactively_refresh_slack_oauth();
+        let key_str = key.as_key_string();
+        let oldest = if incremental {
+            self.state.latest_cached_message_ts(key)
+        } else {
+            None
+        };
         let current_uid = self
             .state
             .persisted
@@ -639,6 +683,7 @@ impl SlackPlugin {
                     &key.channel_id,
                     ts,
                     limit,
+                    oldest.as_deref(),
                     users,
                     &current_uid,
                     &team_url,
@@ -647,7 +692,7 @@ impl SlackPlugin {
                     effective_host.as_deref(),
                     &key.channel_id,
                     limit,
-                    None,
+                    oldest.as_deref(),
                     users,
                     &current_uid,
                     &team_url,
@@ -660,6 +705,24 @@ impl SlackPlugin {
             }
             Err(err) => return Err(err),
         };
+        let now_sec = Self::now_epoch_sec();
+        self.state
+            .last_conversation_sync_sec
+            .insert(key_str.clone(), now_sec);
+        self.state.auth_expired = false;
+        self.state.last_error = None;
+        self.state.rate_limited_hint = None;
+        self.state.rate_limited_until_sec = 0;
+        self.state.consecutive_rate_limits = 0;
+
+        // Fast path for incremental delta checks: when no new messages arrived since `oldest`,
+        // skip author/preview/thumbnail/disk work completely (zero loading spinner, zero I/O).
+        if let Some(ref oldest_ts) = oldest {
+            msgs.retain(|m| m.ts.as_str() > oldest_ts.as_str());
+            if msgs.is_empty() {
+                return Ok(false);
+            }
+        }
         // Lazily resolve unknown message authors & repliers via `users.info`, and cache avatars.
         let task = host::begin_task("Loading conversation…", false);
         let mut lookups = 0usize;
@@ -2470,34 +2533,74 @@ impl SlackPlugin {
         match cmd {
             TabCommand::Ready => {
                 self.state.open_tabs.insert(key_str.clone());
-                if !self.state.persisted.demo_mode
-                    && let Some(mut msgs) = self.state.persisted.messages.get(&key_str).cloned()
-                {
-                    let has_upgradeable_provider = msgs.iter().rev().take(6).any(|m| {
-                        let upgradeable = m.attachments.is_empty()
-                            || m.attachments.iter().all(|a| {
-                                crate::state::is_stale_provider_placeholder(a)
-                                    || a.auth_provider.is_some()
-                            });
-                        upgradeable
-                            && link_preview::extract_urls(&m.text).iter().any(|u| {
-                                provider_auth::parse_github_url(u).is_some()
-                                    || provider_auth::parse_datadog_url(u).is_some()
-                            })
-                    });
-                    if has_upgradeable_provider {
-                        let _task = host::begin_task("Updating link previews…", false);
-                        self.enrich_history_link_previews(&mut msgs, 4);
-                        self.hydrate_message_thumbnails(&msgs, 4, false);
-                        if self.state.merge_messages(key, msgs) {
-                            self.state.save();
+                // Cache-first: ALWAYS push the cached snapshot IMMEDIATELY so the tab renders
+                // locally cached messages in <10ms instead of blocking on "Loading conversation…".
+                self.push_tab_snapshot(key);
+
+                if !self.state.persisted.demo_mode && self.state.is_authenticated() {
+                    let mut updated = false;
+                    let has_cache = self
+                        .state
+                        .persisted
+                        .messages
+                        .get(&key_str)
+                        .is_some_and(|m| !m.is_empty());
+                    let now = Self::now_epoch_sec();
+                    let last_sync = self
+                        .state
+                        .last_conversation_sync_sec
+                        .get(&key_str)
+                        .copied()
+                        .unwrap_or(0);
+
+                    // Catch up incrementally (`oldest = latest_cached_ts`) on first open / restored tab
+                    // or when stale (> 10s), fetching only messages newer than our local cache.
+                    if !has_cache {
+                        if self.sync_conversation_mode(key, 50, false).unwrap_or(false) {
+                            updated = true;
+                        }
+                    } else if now.saturating_sub(last_sync) >= 10
+                        && self.sync_conversation_mode(key, 50, true).unwrap_or(false)
+                    {
+                        updated = true;
+                    }
+
+                    // Upgrade missing provider link previews at most once per conversation per session,
+                    // AFTER cached messages are already displayed.
+                    if self.state.preview_enriched_tabs.insert(key_str.clone())
+                        && let Some(mut msgs) = self.state.persisted.messages.get(&key_str).cloned()
+                    {
+                        let has_upgradeable_provider = msgs.iter().rev().take(6).any(|m| {
+                            let upgradeable = m.attachments.is_empty()
+                                || m.attachments.iter().all(|a| {
+                                    crate::state::is_stale_provider_placeholder(a)
+                                        || a.auth_provider.is_some()
+                                });
+                            upgradeable
+                                && link_preview::extract_urls(&m.text).iter().any(|u| {
+                                    provider_auth::parse_github_url(u).is_some()
+                                        || provider_auth::parse_datadog_url(u).is_some()
+                                })
+                        });
+                        if has_upgradeable_provider {
+                            let _task = host::begin_task("Updating link previews…", false);
+                            self.enrich_history_link_previews(&mut msgs, 4);
+                            self.hydrate_message_thumbnails(&msgs, 4, false);
+                            if self.state.merge_messages(key, msgs) {
+                                self.state.save();
+                                updated = true;
+                            }
                         }
                     }
+
+                    if updated {
+                        self.push_tab_snapshot(key);
+                    }
                 }
-                self.push_tab_snapshot(key);
             }
             TabCommand::Refresh => {
-                if let Err(err) = self.sync_conversation(key, 60) {
+                self.state.preview_enriched_tabs.remove(&key_str);
+                if let Err(err) = self.sync_conversation_mode(key, 60, false) {
                     self.handle_api_error(err);
                 } else {
                     self.schedule_polls();
@@ -3453,7 +3556,7 @@ impl SlackPlugin {
                 let idx = self.state.active_poll_cursor % visible.len();
                 self.state.active_poll_cursor = idx.wrapping_add(1);
                 if let Some(key) = ConversationKey::parse(&visible[idx]) {
-                    match self.sync_conversation(&key, 15) {
+                    match self.sync_conversation_mode(&key, 15, true) {
                         Ok(true) => self.push_tab_snapshot(&key),
                         Ok(false) => {}
                         Err(err) => {

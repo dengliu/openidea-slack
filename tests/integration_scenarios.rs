@@ -4173,3 +4173,129 @@ fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
         Some(28)
     );
 }
+
+#[test]
+fn scenario_26_cache_first_instant_open_and_incremental_oldest_delta_sync() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-delta-token");
+
+    let history_urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let urls_clone = history_urls.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_CACHE", "name": "storage-internal", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            urls_clone.lock().unwrap().push(req.url.clone());
+            if req.url.contains("oldest=1766000001.000100") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "messages": [
+                        {"ts": "1766000002.000200", "user": "U_ME", "text": "Delta message 2"}
+                    ]
+                })));
+            }
+            if req.url.contains("oldest=1766000002.000200") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "messages": []
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {"ts": "1766000001.000100", "user": "U_ME", "text": "Initial cached message 1"}
+                ]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // 1. First open fetches initial history (no `oldest` param) and caches message 1 locally.
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_CACHE"))
+        .unwrap();
+    {
+        let urls = history_urls.lock().unwrap();
+        assert_eq!(urls.len(), 1);
+        assert!(!urls[0].contains("oldest="));
+    }
+
+    // 2. Immediate TabCommand::Ready (within 10s cooldown) renders cache instantly with ZERO extra network calls!
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message("ch:C_CACHE", r#"{"op":"ready"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(history_urls.lock().unwrap().len(), 1);
+
+    // 3. Active timer poll uses incremental `oldest=1766000001.000100` and merges ONLY delta message 2!
+    plugin.handle_events(&[Event::Timer("slack-poll-active".into())], &inv);
+    {
+        let urls = history_urls.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[1].contains("oldest=1766000001.000100"), "{}", urls[1]);
+    }
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_CACHE", false));
+    assert_eq!(snap.messages.len(), 2);
+    assert_eq!(snap.messages[0].text, "Initial cached message 1");
+    assert_eq!(snap.messages[1].text, "Delta message 2");
+
+    // 4. Subsequent active poll passes `oldest=1766000002.000200`, receives empty delta, skips disk/rework cleanly!
+    plugin.handle_events(&[Event::Timer("slack-poll-active".into())], &inv);
+    {
+        let urls = history_urls.lock().unwrap();
+        assert_eq!(urls.len(), 3);
+        assert!(urls[2].contains("oldest=1766000002.000200"), "{}", urls[2]);
+    }
+
+    // 5. Explicit manual Refresh (`op: "refresh"`) omits `oldest=` to reconcile edits/reactions.
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message("ch:C_CACHE", r#"{"op":"refresh"}"#),
+            &inv,
+        )
+        .unwrap();
+    {
+        let urls = history_urls.lock().unwrap();
+        assert_eq!(urls.len(), 4);
+        assert!(!urls[3].contains("oldest="), "{}", urls[3]);
+    }
+}
