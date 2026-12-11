@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Avatar } from "../shared/Avatar";
 import {
   detectEmojiTrigger,
@@ -76,6 +76,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
 
   const selectedMentionsRef = useRef<Map<string, string>>(new Map());
   const requestedMentionsForRef = useRef<string | null>(null);
+  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
@@ -246,18 +247,23 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     }
   };
 
+  useLayoutEffect(() => {
+    const sel = pendingSelectionRef.current;
+    if (!sel) return;
+    pendingSelectionRef.current = null;
+    const el = composerRef.current;
+    if (el) {
+      el.focus();
+      el.setSelectionRange(sel.start, sel.end);
+    }
+  }, [draft]);
+
   const applyEdit = (edit: TextEditResult) => {
+    pendingSelectionRef.current = { start: edit.selectionStart, end: edit.selectionEnd };
     setDraft(edit.value);
     lastSyncedDraftRef.current = edit.value;
     send({ op: "saveDraft", text: edit.value, replyBroadcast });
     syncInlineTriggers(edit.value, edit.selectionEnd);
-    requestAnimationFrame(() => {
-      const el = composerRef.current;
-      if (el) {
-        el.focus();
-        el.setSelectionRange(edit.selectionStart, edit.selectionEnd);
-      }
-    });
   };
 
   const getSelection = (): [number, number] => {
