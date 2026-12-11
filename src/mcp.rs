@@ -210,13 +210,7 @@ fn read_messages(plugin: &mut SlackPlugin, arguments: &str) -> Result<String, Er
         let _ = plugin.sync_conversation(&key, limit);
     }
     let key_str = key.as_key_string();
-    let msgs = plugin
-        .state
-        .persisted
-        .messages
-        .get(&key_str)
-        .cloned()
-        .unwrap_or_default();
+    let msgs = plugin.state.tab_snapshot(&key).messages;
     let start = msgs.len().saturating_sub(limit as usize);
     serde_json::to_string_pretty(&serde_json::json!({
         "tabKey": key_str,

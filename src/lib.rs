@@ -581,7 +581,8 @@ impl SlackPlugin {
         }
         task.report(75, Some(100), Some("Caching profile photos & thumbnails"));
         self.hydrate_avatars(&uids_to_hydrate, 16);
-        self.hydrate_message_thumbnails(&msgs, 12);
+        self.enrich_history_link_previews(&mut msgs, 4);
+        self.hydrate_message_thumbnails(&msgs, 12, false);
         let changed = self.state.merge_messages(key, msgs);
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
@@ -589,9 +590,85 @@ impl SlackPlugin {
         Ok(changed)
     }
 
+    fn can_fetch_preview_host(&self, url: &str, allow_prompt: bool) -> bool {
+        let Some(host) = link_preview::host_of(url) else {
+            return false;
+        };
+        if self.state.declined_preview_hosts.contains(&host) {
+            return false;
+        }
+        allow_prompt
+            || link_preview::is_predeclared_preview_host(url)
+            || self.state.persisted.approved_preview_hosts.contains(&host)
+    }
+
+    fn record_preview_host_outcome(&mut self, url: &str, allowed: Option<bool>) {
+        let Some(host) = link_preview::host_of(url) else {
+            return;
+        };
+        match allowed {
+            Some(true) => {
+                self.state.declined_preview_hosts.remove(&host);
+                if !link_preview::is_predeclared_preview_host(url) {
+                    self.state.persisted.approved_preview_hosts.insert(host);
+                }
+            }
+            Some(false) if !link_preview::is_predeclared_preview_host(url) => {
+                self.state.declined_preview_hosts.insert(host);
+            }
+            Some(false) | None => {}
+        }
+    }
+
+    /// Silently enriches recent channel messages containing pre-declared or previously approved
+    /// links (including masked `<url|label>` hyperlinks that Slack does not unfurl server-side).
+    fn enrich_history_link_previews(&mut self, msgs: &mut [Message], max_enrichments: usize) {
+        let mut enriched = 0usize;
+        for msg in msgs.iter_mut().rev() {
+            if enriched >= max_enrichments {
+                break;
+            }
+            let needs_enrichment = msg.attachments.is_empty()
+                || msg.attachments.iter().all(|a| {
+                    a.text.is_none()
+                        && a.author_name.is_none()
+                        && a.title
+                            .as_deref()
+                            .is_some_and(|t| t.starts_with("YouTube Video ("))
+                });
+            if !needs_enrichment {
+                continue;
+            }
+            let urls = link_preview::extract_urls(&msg.text);
+            let mut previews = Vec::new();
+            for url in urls.into_iter().take(2) {
+                if !self.can_fetch_preview_host(&url, false) {
+                    continue;
+                }
+                enriched += 1;
+                let (preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
+                self.record_preview_host_outcome(&url, allowed);
+                if let Some(p) = preview {
+                    previews.push(p);
+                }
+                if enriched >= max_enrichments {
+                    break;
+                }
+            }
+            if !previews.is_empty() {
+                msg.attachments = previews;
+            }
+        }
+    }
+
     /// Downloads missing link-preview thumbnails & icons into `plugin_dir/thumbs.json`
     /// so sandboxed webviews render rich link cards without violating CSP.
-    pub fn hydrate_message_thumbnails(&mut self, msgs: &[Message], max_fetches: usize) {
+    pub fn hydrate_message_thumbnails(
+        &mut self,
+        msgs: &[Message],
+        max_fetches: usize,
+        allow_prompt: bool,
+    ) {
         let mut urls: Vec<String> = Vec::new();
         for msg in msgs.iter().rev() {
             for att in &msg.attachments {
@@ -599,15 +676,25 @@ impl SlackPlugin {
                     .into_iter()
                     .flatten()
                 {
-                    if !self.state.thumb_cache.contains_key(u) && !urls.iter().any(|e| e == u) {
+                    if !self.state.thumb_cache.contains_key(u)
+                        && !urls.iter().any(|e| e == u)
+                        && self.can_fetch_preview_host(u, allow_prompt)
+                    {
                         urls.push(u.clone());
                     }
                 }
             }
         }
         for url in urls.into_iter().take(max_fetches) {
-            if let Ok(data_url) = link_preview::fetch_thumbnail_data_url(&url) {
-                self.state.insert_thumb_data_url(url, data_url);
+            match link_preview::fetch_thumbnail_data_url(&url) {
+                Ok(data_url) => {
+                    self.record_preview_host_outcome(&url, Some(true));
+                    self.state.insert_thumb_data_url(url, data_url);
+                }
+                Err(err) if err.contains("Denied") => {
+                    self.record_preview_host_outcome(&url, Some(false));
+                }
+                Err(_) => {}
             }
         }
         self.state.save_thumb_cache();
@@ -800,7 +887,7 @@ impl SlackPlugin {
                 } else {
                     ConversationKey::channel(channel_id, channel_id.starts_with('G'))
                 };
-                self.hydrate_message_thumbnails(std::slice::from_ref(&msg), 4);
+                self.hydrate_message_thumbnails(std::slice::from_ref(&msg), 4, false);
                 if is_update {
                     self.state.merge_messages(&key, vec![msg]);
                 } else {
@@ -939,20 +1026,28 @@ impl SlackPlugin {
             })?
         };
 
-        // Enrich posted message with OpenGraph metadata & cached thumbnail immediately when permitted.
+        // Always enrich posted links (raw URLs AND masked `<url|label>` hyperlinks) with
+        // YouTube oEmbed / OpenGraph metadata & thumbnails immediately on send.
         if unfurl_links && !urls.is_empty() && !self.state.persisted.demo_mode {
-            if posted.attachments.is_empty() {
-                for url in urls.iter().take(2) {
-                    if let Some(preview) = link_preview::fetch_link_preview_metadata(url) {
-                        posted.attachments.push(preview);
-                    }
+            let mut enriched = Vec::new();
+            for url in urls.iter().take(2) {
+                if !self.can_fetch_preview_host(url, true) {
+                    continue;
+                }
+                let (preview, allowed) = link_preview::fetch_link_preview_metadata(url);
+                self.record_preview_host_outcome(url, allowed);
+                if let Some(p) = preview {
+                    enriched.push(p);
                 }
             }
-            self.hydrate_message_thumbnails(std::slice::from_ref(&posted), 4);
+            if !enriched.is_empty() {
+                posted.attachments = enriched;
+            }
+            self.hydrate_message_thumbnails(std::slice::from_ref(&posted), 4, true);
             // Slack's server unfurls arbitrary external URLs asynchronously (~1-3s after post);
             // schedule a quick follow-up sync to pull in Slack's full unfurled card & thumbnail.
             self.state.pending_unfurl_key = Some(key_str.clone());
-            let _ = host::schedule(TIMER_UNFURL_REFRESH, 2_500);
+            let _ = host::schedule(TIMER_UNFURL_REFRESH, 3_000);
         }
 
         self.state.merge_messages(key, vec![posted.clone()]);
@@ -1806,28 +1901,60 @@ impl SlackPlugin {
                 self.push_tab_snapshot(key);
             }
             TabCommand::FetchLinkPreview { url } => {
-                if let Some(mut preview) = link_preview::fetch_link_preview_metadata(&url) {
-                    for media_url in [
-                        preview.image_url.clone(),
-                        preview.thumb_url.clone(),
-                        preview.service_icon_url.clone(),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    {
-                        if !self.state.thumb_cache.contains_key(&media_url)
-                            && let Ok(data_url) = link_preview::fetch_thumbnail_data_url(&media_url)
+                if self.can_fetch_preview_host(&url, true) {
+                    let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
+                    self.record_preview_host_outcome(&url, allowed);
+                    if let Some(mut preview) = maybe_preview {
+                        for media_url in [
+                            preview.image_url.clone(),
+                            preview.thumb_url.clone(),
+                            preview.service_icon_url.clone(),
+                        ]
+                        .into_iter()
+                        .flatten()
                         {
-                            self.state.insert_thumb_data_url(media_url, data_url);
+                            if !self.state.thumb_cache.contains_key(&media_url)
+                                && self.can_fetch_preview_host(&media_url, true)
+                            {
+                                match link_preview::fetch_thumbnail_data_url(&media_url) {
+                                    Ok(data_url) => {
+                                        self.record_preview_host_outcome(&media_url, Some(true));
+                                        self.state.insert_thumb_data_url(media_url, data_url);
+                                    }
+                                    Err(err) if err.contains("Denied") => {
+                                        self.record_preview_host_outcome(&media_url, Some(false));
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                        self.state.save_thumb_cache();
+                        self.state.save();
+                        self.state.hydrate_preview_from_cache(&mut preview);
+                        if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
+                            preview: Box::new(preview),
+                        }) {
+                            let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
                         }
                     }
-                    self.state.save_thumb_cache();
-                    self.state.hydrate_preview_from_cache(&mut preview);
-                    if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreview {
-                        preview: Box::new(preview),
-                    }) {
-                        let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                }
+            }
+            TabCommand::LoadMessagePreview { ts, url } => {
+                let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(&url);
+                self.record_preview_host_outcome(&url, allowed);
+                if let Some(preview) = maybe_preview
+                    && let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)
+                    && let Some(msg) = msgs.iter_mut().find(|m| m.ts == ts)
+                {
+                    if let Some(existing) = msg.attachments.iter_mut().find(|a| a.url == url) {
+                        *existing = preview;
+                    } else {
+                        msg.attachments.push(preview);
                     }
+                    let cloned = msg.clone();
+                    self.hydrate_message_thumbnails(std::slice::from_ref(&cloned), 4, true);
+                    self.state.save();
+                    self.push_tab_snapshot(key);
                 }
             }
             TabCommand::TogglePin => {
@@ -1879,6 +2006,40 @@ impl SlackPlugin {
             if let Some(k) = ConversationKey::parse(raw) {
                 self.update_open_tab_badge(&k);
             }
+        }
+    }
+
+    fn handle_timer_event(&mut self, id: &str) {
+        if id == TIMER_ACTIVE_POLL {
+            let visible: Vec<String> = self.state.visible_tabs.iter().cloned().collect();
+            for key_str in visible {
+                if let Some(key) = ConversationKey::parse(&key_str) {
+                    match self.sync_conversation(&key, 40) {
+                        Ok(true) => self.push_tab_snapshot(&key),
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.handle_api_error(err);
+                            self.push_sidebar_snapshot();
+                            return;
+                        }
+                    }
+                }
+            }
+            self.schedule_polls();
+        } else if id == TIMER_UNFURL_REFRESH {
+            if let Some(key_str) = self.state.pending_unfurl_key.take()
+                && let Some(key) = ConversationKey::parse(&key_str)
+                && self.sync_conversation(&key, 20).is_ok()
+            {
+                self.push_tab_snapshot(&key);
+            }
+        } else if id == TIMER_BG_POLL {
+            if let Err(err) = self.sync_workspace() {
+                self.handle_api_error(err);
+            }
+            self.push_sidebar_snapshot();
+            self.refresh_chrome();
+            self.schedule_polls();
         }
     }
 }
@@ -2011,43 +2172,18 @@ impl Plugin for SlackPlugin {
                     self.refresh_chrome();
                     self.schedule_polls();
                 }
+                Event::WebSocketReady(_) => {
+                    self.drain_socket_events();
+                }
                 Event::Other { kind, .. } if kind == "websocket-ready" => {
                     self.drain_socket_events();
                 }
+                Event::Timer(id) => {
+                    self.handle_timer_event(id);
+                }
                 Event::Other { kind, data } if kind == "timer" => {
                     let id = serde_json::from_str::<String>(data).unwrap_or_else(|_| data.clone());
-                    if id == TIMER_ACTIVE_POLL {
-                        let visible: Vec<String> =
-                            self.state.visible_tabs.iter().cloned().collect();
-                        for key_str in visible {
-                            if let Some(key) = ConversationKey::parse(&key_str) {
-                                match self.sync_conversation(&key, 40) {
-                                    Ok(true) => self.push_tab_snapshot(&key),
-                                    Ok(false) => {}
-                                    Err(err) => {
-                                        self.handle_api_error(err);
-                                        self.push_sidebar_snapshot();
-                                        return;
-                                    }
-                                }
-                            }
-                        }
-                        self.schedule_polls();
-                    } else if id == TIMER_UNFURL_REFRESH {
-                        if let Some(key_str) = self.state.pending_unfurl_key.take()
-                            && let Some(key) = ConversationKey::parse(&key_str)
-                            && self.sync_conversation(&key, 20).is_ok()
-                        {
-                            self.push_tab_snapshot(&key);
-                        }
-                    } else if id == TIMER_BG_POLL {
-                        if let Err(err) = self.sync_workspace() {
-                            self.handle_api_error(err);
-                        }
-                        self.push_sidebar_snapshot();
-                        self.refresh_chrome();
-                        self.schedule_polls();
-                    }
+                    self.handle_timer_event(&id);
                 }
                 _ => {}
             }

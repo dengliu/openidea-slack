@@ -47,9 +47,9 @@ import { LinkPreviewCard } from "./LinkPreviewCard";
 import { buildMentionOptions, MentionPopover, type MentionOption } from "./MentionPopover";
 
 function extractFirstHttpsUrl(text: string): string | null {
-  const m = /https:\/\/[^\s<>|"'`)\]]+/.exec(text);
+  const m = /https:\/\/[a-z0-9-]+(?:\.[a-z0-9-]+)+(?:\/[^\s<>|"'`)\]]*)?/i.exec(text);
   if (!m) return null;
-  const clean = m[0].replace(/[.,;:!?]+$/, "");
+  const clean = m[0].replace(/[.,;:!?]+$/, "").replaceAll("&amp;", "&");
   return clean.length > 10 ? clean : null;
 }
 
@@ -511,7 +511,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     const timer = window.setTimeout(() => {
       requestedPreviewUrlRef.current = activeDraftUrl;
       send({ op: "fetchLinkPreview", url: activeDraftUrl });
-    }, 220);
+    }, 350);
     return () => window.clearTimeout(timer);
   }, [activeDraftUrl, dismissedPreviewUrls]);
 
@@ -1329,6 +1329,11 @@ function MessageRow({
                 key={`${att.url || att.title || "att"}:${idx}`}
                 preview={att}
                 onOpenUrl={onOpenUrl}
+                onLoadThumbnail={
+                  att.url
+                    ? () => send({ op: "loadMessagePreview", ts: msg.ts, url: att.url })
+                    : undefined
+                }
               />
             ))}
           </div>

@@ -126,6 +126,10 @@ pub enum TabCommand {
     FetchLinkPreview {
         url: String,
     },
+    LoadMessagePreview {
+        ts: String,
+        url: String,
+    },
     TogglePin,
     ToggleMute,
     MarkRead,

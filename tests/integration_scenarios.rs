@@ -18,11 +18,18 @@ fn slack_host() -> MockHost {
         "net:files.slack.com",
         "net:slack-imgs.com",
         "net:*.slack-imgs.com",
+        "net:microsoft.ai",
+        "net:*.microsoft.ai",
+        "net:*.microsoft.com",
         "net:github.com",
         "net:opengraph.githubassets.com",
         "net:avatars.githubusercontent.com",
         "net:github.githubassets.com",
+        "net:www.youtube.com",
+        "net:youtube.com",
+        "net:youtu.be",
         "net:i.ytimg.com",
+        "net:yt3.googleusercontent.com",
         "fs.read:/mock/slack/IndexedDB",
         "fs.read:~/Library/Application Support/Slack/IndexedDB",
         "net:wss-primary.slack.com",
@@ -1909,5 +1916,141 @@ fn scenario_17_link_unfurl_thumbnails_and_live_composer_preview() {
             .image_data_url
             .as_deref()
             .is_some_and(|s| s.starts_with("data:image/png;base64,"))
+    );
+}
+
+#[test]
+fn scenario_18_masked_hyperlink_og_thumbnail_survives_history_sync_and_timer_event() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-msai-token");
+    let jpg_bytes: Vec<u8> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    let jpg_clone = jpg_bytes.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "D_SELF", "is_im": true, "user": "U_ME"}]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "presence": "active"})));
+        }
+        if req.url.contains("/conversations.history") {
+            // Slack omits `attachments` for masked `<url|label>` links and repeated URLs.
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {
+                        "ts": "1765700001.000100",
+                        "user": "U_ME",
+                        "text": "<https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/|RL Infra>"
+                    }
+                ]
+            })));
+        }
+        if req.url == "https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/" {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html".into())],
+                body: br#"<html><head>
+                    <meta property="og:title" content="RL infrastructure at Microsoft AI | Microsoft AI"/>
+                    <meta property="og:site_name" content="Microsoft AI"/>
+                    <meta property="og:image" content="https://microsoft.ai/wp-content/uploads/social.jpg"/>
+                </head></html>"#
+                    .to_vec(),
+            });
+        }
+        if req.url == "https://microsoft.ai/wp-content/uploads/social.jpg" {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/jpeg".into())],
+                body: jpg_clone.clone(),
+            });
+        }
+        if req.url.contains("/chat.postMessage") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(&[])).unwrap();
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "ts": "1765700001.000100",
+                "message": {"ts": "1765700001.000100", "user": "U_ME", "text": body["text"]}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("dm:D_SELF"))
+        .unwrap();
+
+    // Send a masked hyperlink `<url|RL Infra>` — OpenGraph title & JPEG thumbnail render immediately.
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message(
+                "dm:D_SELF",
+                serde_json::json!({
+                    "op": "sendMessage",
+                    "text": "<https://microsoft.ai/news/rl-infrastructure-at-microsoft-ai/|RL Infra>",
+                    "replyBroadcast": false,
+                    "unfurlLinks": true
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+
+    // Fire native SDK `Event::Timer("slack-unfurl-refresh")` — Slack returns `attachments: []`
+    // for masked hyperlinks, and merge_messages MUST preserve our OpenGraph preview & thumbnail!
+    plugin.handle_events(&[Event::Timer("slack-unfurl-refresh".into())], &inv);
+
+    let snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::dm("D_SELF", false));
+    let msg = snap
+        .messages
+        .iter()
+        .find(|m| m.ts == "1765700001.000100")
+        .unwrap();
+    assert_eq!(msg.attachments.len(), 1);
+    assert_eq!(
+        msg.attachments[0].title.as_deref(),
+        Some("RL infrastructure at Microsoft AI | Microsoft AI")
+    );
+    assert_eq!(
+        msg.attachments[0].site_name.as_deref(),
+        Some("Microsoft AI")
+    );
+    assert!(
+        msg.attachments[0]
+            .image_data_url
+            .as_deref()
+            .is_some_and(|s| s.starts_with("data:image/jpeg;base64,"))
     );
 }

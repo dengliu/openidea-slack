@@ -21,7 +21,7 @@ const STORAGE_STATE_KEY: &str = "slack.state.v1";
 const AVATAR_CACHE_FILENAME: &str = "avatars.json";
 const THUMB_CACHE_FILENAME: &str = "thumbs.json";
 const MAX_CACHED_AVATARS: usize = 300;
-const MAX_CACHED_THUMBS: usize = 80;
+const MAX_CACHED_THUMBS: usize = 50;
 const MAX_CACHED_MESSAGES_PER_KEY: usize = 120;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -43,6 +43,9 @@ pub struct PersistedState {
     pub sections: Vec<SidebarSection>,
     #[serde(default)]
     pub sections_source: Option<String>,
+    /// Third-party hosts the user previously allowed for link preview / thumbnail fetches.
+    #[serde(default)]
+    pub approved_preview_hosts: BTreeSet<String>,
     /// Cached messages keyed by `ConversationKey::as_key_string()` (`ch:...`, `th:...`, `dm:...`).
     pub messages: BTreeMap<String, Vec<Message>>,
 }
@@ -56,6 +59,8 @@ pub struct SlackState {
     /// Link/file thumbnail `data:image/...;base64,...` cache persisted to `plugin_dir/thumbs.json`.
     pub thumb_cache: BTreeMap<String, String>,
     pub thumb_cache_dirty: bool,
+    /// Hosts declined during this session so we never re-prompt via `net:ask`.
+    pub declined_preview_hosts: BTreeSet<String>,
     /// Cached channel member user IDs (`channel_id -> [user_id, ...]`) for `@` mention autocomplete.
     pub channel_members: BTreeMap<String, Vec<String>>,
     /// Tab key waiting for a delayed unfurl refresh after sending a message with a link.
@@ -617,8 +622,17 @@ impl SlackState {
         let key_str = key.as_key_string();
         let list = self.persisted.messages.entry(key_str.clone()).or_default();
         let mut changed = false;
-        for msg in incoming {
+        for mut msg in incoming {
             if let Some(slot) = list.iter_mut().find(|m| m.ts == msg.ts) {
+                // Preserve locally enriched OpenGraph/oEmbed previews when Slack history omits
+                // attachments (e.g., masked `<url|label>` hyperlinks or 1-hour duplicate unfurl skips).
+                if !slot.attachments.is_empty()
+                    && (msg.attachments.is_empty()
+                        || attachments_richness(&slot.attachments)
+                            > attachments_richness(&msg.attachments))
+                {
+                    msg.attachments = slot.attachments.clone();
+                }
                 if *slot != msg {
                     *slot = msg;
                     changed = true;
@@ -1574,6 +1588,30 @@ impl SlackState {
 
         self.save();
     }
+}
+
+fn attachments_richness(list: &[crate::model::LinkPreview]) -> usize {
+    list.iter()
+        .map(|a| {
+            let mut score = 1usize;
+            if a.title
+                .as_deref()
+                .is_some_and(|t| !t.is_empty() && !t.starts_with("YouTube Video ("))
+            {
+                score += 3;
+            }
+            if a.text.is_some() {
+                score += 2;
+            }
+            if a.author_name.is_some() {
+                score += 1;
+            }
+            if a.image_url.is_some() || a.thumb_url.is_some() {
+                score += 3;
+            }
+            score
+        })
+        .sum()
 }
 
 pub fn first_line(text: &str, max_chars: usize) -> String {

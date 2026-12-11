@@ -7,8 +7,40 @@ use crate::slack_api::{
 use openidea_plugin::{HttpRequest, host};
 use serde_json::Value;
 
-const MAX_THUMB_BYTES: usize = 512 * 1024;
-const MAX_OG_HTML_BYTES: usize = 256 * 1024;
+const MAX_THUMB_BYTES: usize = 1_500_000;
+const MAX_OG_HTML_BYTES: usize = 1_500_000;
+
+/// Hosts pre-declared in `plugin.toml` that can be fetched silently without triggering a `net:ask` dialog.
+pub fn is_predeclared_preview_host(url: &str) -> bool {
+    let Some(host) = url_host(url) else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    matches!(
+        h.as_str(),
+        "files.slack.com"
+            | "slack-imgs.com"
+            | "secure.gravatar.com"
+            | "microsoft.ai"
+            | "github.com"
+            | "opengraph.githubassets.com"
+            | "avatars.githubusercontent.com"
+            | "github.githubassets.com"
+            | "www.youtube.com"
+            | "youtube.com"
+            | "youtu.be"
+            | "i.ytimg.com"
+            | "yt3.googleusercontent.com"
+    ) || h.ends_with(".slack-edge.com")
+        || h.ends_with(".slack-imgs.com")
+        || h.ends_with(".microsoft.ai")
+        || h.ends_with(".microsoft.com")
+}
+
+/// Returns the lowercase hostname of an `https://` URL.
+pub fn host_of(url: &str) -> Option<String> {
+    url_host(url).map(|h| h.to_ascii_lowercase())
+}
 
 /// Extracts Slack's native unfurled link `attachments` and image `files` from a message payload.
 pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
@@ -100,6 +132,7 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
 
 /// Extracts unique `https://` URLs from Slack `mrkdwn` (`<https://...|label>`),
 /// Markdown (`[label](https://...)`), or bare URLs in message text.
+/// Decodes Slack's HTML-escaped `&amp;` back to `&`.
 pub fn extract_urls(text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     let bytes = text.as_bytes();
@@ -117,9 +150,11 @@ pub fn extract_urls(text: &str) -> Vec<String> {
                 }
                 end += 1;
             }
-            let raw = text[start..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-            if raw.len() > 10 && !urls.iter().any(|u| u == raw) {
-                urls.push(raw.to_owned());
+            let raw = text[start..end]
+                .trim_end_matches(['.', ',', ';', ':', '!', '?'])
+                .replace("&amp;", "&");
+            if raw.len() > 10 && !urls.iter().any(|u| u == &raw) {
+                urls.push(raw);
             }
             i = end;
         } else {
@@ -211,46 +246,88 @@ pub fn synthesize_link_preview(url: &str) -> Option<LinkPreview> {
     None
 }
 
-/// Enriches a link preview by fetching OpenGraph `<meta property="og:...">` tags from the URL
-/// when its host is granted, falling back cleanly to synthesized metadata.
-pub fn fetch_link_preview_metadata(url: &str) -> Option<LinkPreview> {
+/// Enriches a link preview by fetching YouTube oEmbed or OpenGraph `<meta property="og:...">`
+/// tags from the URL when its host is granted, falling back cleanly to synthesized metadata.
+/// Returns `(Option<LinkPreview>, host_allowed)` so the caller can remember approved/denied hosts.
+pub fn fetch_link_preview_metadata(url: &str) -> (Option<LinkPreview>, Option<bool>) {
     let mut preview = synthesize_link_preview(url);
 
-    // Best-effort OpenGraph HTML fetch (only succeeds when the URL's host is granted).
-    if let Ok(resp) = host::fetch(&HttpRequest {
-        method: "GET".into(),
-        url: url.to_owned(),
-        headers: vec![("Accept".into(), "text/html,application/xhtml+xml".into())],
-        body: None,
-        timeout_ms: Some(5_000),
-    }) && resp.status < 400
-        && !resp.body.is_empty()
-    {
-        let slice = &resp.body[..resp.body.len().min(MAX_OG_HTML_BYTES)];
-        let html = String::from_utf8_lossy(slice);
-        if let Some(og) = parse_opengraph_html(url, &html) {
-            preview = Some(match preview {
-                Some(mut base) => {
-                    if og.title.is_some() {
-                        base.title = og.title;
-                    }
-                    if og.text.is_some() {
-                        base.text = og.text;
-                    }
-                    if og.site_name.is_some() {
-                        base.site_name = og.site_name;
-                    }
-                    if og.image_url.is_some() {
-                        base.image_url = og.image_url;
-                    }
-                    base
-                }
-                None => og,
+    // Fast path for YouTube video links: lightweight ~400-byte oEmbed JSON instead of 1.2 MiB HTML.
+    if extract_youtube_id(url).is_some() {
+        let oembed_url = format!(
+            "https://www.youtube.com/oembed?url={}&format=json",
+            crate::slack_api::url_encode(url)
+        );
+        if let Ok(resp) = host::fetch(&HttpRequest {
+            method: "GET".into(),
+            url: oembed_url,
+            headers: vec![("Accept".into(), "application/json".into())],
+            body: None,
+            timeout_ms: Some(5_000),
+        }) && resp.status < 400
+            && let Ok(v) = serde_json::from_slice::<Value>(&resp.body)
+        {
+            let mut base = preview.unwrap_or_else(|| LinkPreview {
+                url: url.to_owned(),
+                site_name: Some("YouTube".into()),
+                color: Some("#ff0000".into()),
+                ..LinkPreview::default()
             });
+            if let Some(t) = clean_opt(v["title"].as_str()) {
+                base.title = Some(t);
+            }
+            if let Some(a) = clean_opt(v["author_name"].as_str()) {
+                base.author_name = Some(a);
+            }
+            if let Some(th) = https_opt(v["thumbnail_url"].as_str()) {
+                base.thumb_url = Some(th);
+            }
+            return (Some(base), Some(true));
         }
     }
 
-    preview
+    // Best-effort OpenGraph HTML fetch (succeeds for granted hosts or via `net:ask` when user-invoked).
+    match host::fetch(&HttpRequest {
+        method: "GET".into(),
+        url: url.to_owned(),
+        headers: vec![
+            ("Accept".into(), "text/html,application/xhtml+xml".into()),
+            (
+                "User-Agent".into(),
+                "Mozilla/5.0 (compatible; OpenIDEASlack/0.1)".into(),
+            ),
+        ],
+        body: None,
+        timeout_ms: Some(6_000),
+    }) {
+        Ok(resp) if resp.status < 400 && !resp.body.is_empty() => {
+            let slice = &resp.body[..resp.body.len().min(MAX_OG_HTML_BYTES)];
+            let html = String::from_utf8_lossy(slice);
+            if let Some(og) = parse_opengraph_html(url, &html) {
+                preview = Some(match preview {
+                    Some(mut base) => {
+                        if og.title.is_some() {
+                            base.title = og.title;
+                        }
+                        if og.text.is_some() {
+                            base.text = og.text;
+                        }
+                        if og.site_name.is_some() {
+                            base.site_name = og.site_name;
+                        }
+                        if og.image_url.is_some() {
+                            base.image_url = og.image_url;
+                        }
+                        base
+                    }
+                    None => og,
+                });
+            }
+            (preview, Some(true))
+        }
+        Err(openidea_plugin::Error::Denied(_)) => (preview, Some(false)),
+        _ => (preview, None),
+    }
 }
 
 /// Parses OpenGraph (`og:title`, `og:description`, `og:image`, `og:site_name`) and `<title>`
@@ -285,8 +362,8 @@ pub fn parse_opengraph_html(url: &str, html: &str) -> Option<LinkPreview> {
                     description = Some(val);
                 }
                 "og:image" | "twitter:image" if image.is_none() => {
-                    if val.starts_with("https://") {
-                        image = Some(val);
+                    if let Some(resolved) = resolve_https_image(url, &val) {
+                        image = Some(resolved);
                     }
                 }
                 "og:site_name" if site_name.is_none() => site_name = Some(val),
@@ -386,6 +463,22 @@ fn url_host(url: &str) -> Option<&str> {
     (!host.is_empty()).then_some(host)
 }
 
+fn resolve_https_image(page_url: &str, raw: &str) -> Option<String> {
+    let val = raw.trim();
+    if val.starts_with("https://") {
+        return Some(val.to_owned());
+    }
+    if val.starts_with("//") {
+        return Some(format!("https:{val}"));
+    }
+    if val.starts_with('/')
+        && let Some(host) = url_host(page_url)
+    {
+        return Some(format!("https://{host}{val}"));
+    }
+    None
+}
+
 fn extract_youtube_id(url: &str) -> Option<String> {
     let host = url_host(url)?.to_ascii_lowercase();
     if host == "youtu.be" {
@@ -475,12 +568,12 @@ mod tests {
 
     #[test]
     fn extracts_urls_from_slack_markdown_and_bare_text() {
-        let text = "Check <https://github.com/l0ng-ai/openidea/pull/9450|PR #9450> and [video](https://youtu.be/dQw4w9WgXcQ) plus https://example.com/page.";
+        let text = "Check <https://github.com/l0ng-ai/openidea/pull/9450|PR #9450> and [video](https://www.youtube.com/watch?v=dQw4w9WgXcQ&amp;list=PL123) plus https://example.com/page.";
         assert_eq!(
             extract_urls(text),
             vec![
                 "https://github.com/l0ng-ai/openidea/pull/9450",
-                "https://youtu.be/dQw4w9WgXcQ",
+                "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PL123",
                 "https://example.com/page",
             ]
         );

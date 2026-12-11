@@ -6,6 +6,7 @@ export interface LinkPreviewCardProps {
   compact?: boolean;
   onOpenUrl?: (url: string) => void;
   onDismiss?: () => void;
+  onLoadThumbnail?: () => void;
 }
 
 export function LinkPreviewCard({
@@ -13,11 +14,17 @@ export function LinkPreviewCard({
   compact = false,
   onOpenUrl,
   onDismiss,
+  onLoadThumbnail,
 }: LinkPreviewCardProps) {
   const accentColor = preview.color || undefined;
   const open = () => {
     if (preview.url) onOpenUrl?.(preview.url);
   };
+  const missingThumbnail =
+    Boolean(onLoadThumbnail) &&
+    !preview.thumbDataUrl &&
+    !preview.imageDataUrl &&
+    Boolean(preview.thumbUrl || preview.imageUrl || preview.url);
 
   return (
     <div
@@ -89,6 +96,18 @@ export function LinkPreviewCard({
           {preview.text && <p className="unfurl-desc">{preview.text}</p>}
 
           {preview.footer && <div className="unfurl-footer">{preview.footer}</div>}
+
+          {missingThumbnail && (
+            <div className="unfurl-footer">
+              <button
+                type="button"
+                className="btn"
+                onClick={onLoadThumbnail}
+              >
+                Load thumbnail
+              </button>
+            </div>
+          )}
         </div>
 
         {preview.thumbDataUrl && !preview.imageDataUrl && (
