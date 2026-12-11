@@ -1,17 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { EditorContent, useEditor, type Editor } from "@tiptap/react";
+import StarterKit from "@tiptap/starter-kit";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Avatar } from "../shared/Avatar";
-import {
-  detectEmojiTrigger,
-  detectMentionTrigger,
-  insertCodeBlock,
-  insertDivider,
-  insertFormattedLink,
-  serializeMentionsForSlack,
-  toggleInlineWrap,
-  toggleLinePrefix,
-  toggleUnderline,
-  type TextEditResult,
-} from "../shared/composerFormat";
 import { formatReactionEmoji, resolveSlackEmoji, searchEmojis, type EmojiEntry } from "../shared/emoji";
 import { formatSlackTimestamp } from "../shared/format";
 import {
@@ -42,12 +32,88 @@ import {
   UserIcon,
 } from "../shared/icons";
 import { SlackMarkdown } from "../shared/markdown";
+import {
+  detectEditorTriggers,
+  serializeEditorToSlack,
+  SlackInputRulesExtension,
+  SlackItalicMark,
+  SlackMentionNode,
+  slackTextToEditorDoc,
+  type EditorInlineTrigger,
+} from "../shared/slackRichCodec";
 import type { Message, TabSnapshot, UserView } from "../shared/types";
 import { EmojiPicker } from "./EmojiPicker";
 import { buildMentionOptions, MentionPopover, type MentionOption } from "./MentionPopover";
 
 function send(op: Record<string, unknown>) {
   window.openidea?.postMessage(JSON.stringify(op));
+}
+
+interface ActiveFormats {
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  strike: boolean;
+  code: boolean;
+  codeBlock: boolean;
+  blockquote: boolean;
+  bulletList: boolean;
+  orderedList: boolean;
+  link: boolean;
+  headingLevel: 0 | 1 | 2 | 3;
+}
+
+const DEFAULT_ACTIVE_FORMATS: ActiveFormats = {
+  bold: false,
+  italic: false,
+  underline: false,
+  strike: false,
+  code: false,
+  codeBlock: false,
+  blockquote: false,
+  bulletList: false,
+  orderedList: false,
+  link: false,
+  headingLevel: 0,
+};
+
+function readActiveFormats(editor: Editor): ActiveFormats {
+  const headingLevel: 0 | 1 | 2 | 3 = editor.isActive("heading", { level: 1 })
+    ? 1
+    : editor.isActive("heading", { level: 2 })
+      ? 2
+      : editor.isActive("heading", { level: 3 })
+        ? 3
+        : 0;
+  return {
+    bold: editor.isActive("bold"),
+    italic: editor.isActive("italic"),
+    underline: editor.isActive("underline"),
+    strike: editor.isActive("strike"),
+    code: editor.isActive("code"),
+    codeBlock: editor.isActive("codeBlock"),
+    blockquote: editor.isActive("blockquote"),
+    bulletList: editor.isActive("bulletList"),
+    orderedList: editor.isActive("orderedList"),
+    link: editor.isActive("link"),
+    headingLevel,
+  };
+}
+
+function sameFormats(a: ActiveFormats, b: ActiveFormats): boolean {
+  return (
+    a.bold === b.bold &&
+    a.italic === b.italic &&
+    a.underline === b.underline &&
+    a.strike === b.strike &&
+    a.code === b.code &&
+    a.codeBlock === b.codeBlock &&
+    a.blockquote === b.blockquote &&
+    a.bulletList === b.bulletList &&
+    a.orderedList === b.orderedList &&
+    a.link === b.link &&
+    a.headingLevel === b.headingLevel
+  );
 }
 
 export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnapshot | null }) {
@@ -58,8 +124,9 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
 
-  // Slack composer UI state
+  // Slack WYSIWYG composer UI state
   const [formattingOpen, setFormattingOpen] = useState(true);
+  const [activeFormats, setActiveFormats] = useState<ActiveFormats>(DEFAULT_ACTIVE_FORMATS);
   const [headingMenuOpen, setHeadingMenuOpen] = useState(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
@@ -69,18 +136,246 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [reactionPickerTs, setReactionPickerTs] = useState<string | null>(null);
 
   // Inline `@` mention and `:emoji` autocomplete triggers
-  const [mentionTrigger, setMentionTrigger] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [mentionTrigger, setMentionTrigger] = useState<EditorInlineTrigger | null>(null);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
-  const [emojiTrigger, setEmojiTrigger] = useState<{ start: number; end: number; query: string } | null>(null);
+  const [emojiTrigger, setEmojiTrigger] = useState<EditorInlineTrigger | null>(null);
   const [emojiActiveIdx, setEmojiActiveIdx] = useState(0);
 
-  const selectedMentionsRef = useRef<Map<string, string>>(new Map());
   const requestedMentionsForRef = useRef<string | null>(null);
-  const pendingSelectionRef = useRef<{ start: number; end: number } | null>(null);
   const streamEndRef = useRef<HTMLDivElement>(null);
-  const composerRef = useRef<HTMLTextAreaElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const lastSyncedDraftRef = useRef<string>(initialSnapshot?.draft.text ?? "");
+  const replyBroadcastRef = useRef(replyBroadcast);
+  replyBroadcastRef.current = replyBroadcast;
+
+  // Build fallback mention candidate pool from mentionCandidates or userProfiles + users map.
+  const mentionPool = useMemo<UserView[]>(() => {
+    if (!snapshot) return [];
+    if (snapshot.mentionCandidates && snapshot.mentionCandidates.length > 0) {
+      return snapshot.mentionCandidates;
+    }
+    const out: UserView[] = [];
+    const seen = new Set<string>();
+    for (const profile of Object.values(snapshot.userProfiles ?? {})) {
+      seen.add(profile.id);
+      out.push(profile);
+    }
+    for (const [id, displayName] of Object.entries(snapshot.users)) {
+      if (!seen.has(id)) {
+        out.push({
+          id,
+          username: displayName.toLowerCase().replace(/\s+/g, ""),
+          displayName,
+          online: false,
+          dndSnoozed: false,
+          isBot: false,
+        });
+      }
+    }
+    return out;
+  }, [snapshot]);
+
+  const mentionPoolRef = useRef(mentionPool);
+  mentionPoolRef.current = mentionPool;
+
+  const usersMapRef = useRef<Record<string, string>>(initialSnapshot?.users ?? {});
+  usersMapRef.current = snapshot?.users ?? {};
+
+  const mentionOptions = useMemo<MentionOption[]>(() => {
+    if (!mentionTrigger || !snapshot) return [];
+    const includeBroadcasts = snapshot.kind !== "dm";
+    return buildMentionOptions(
+      mentionPool,
+      snapshot.currentUserId,
+      mentionTrigger.query,
+      includeBroadcasts,
+    );
+  }, [mentionTrigger, mentionPool, snapshot]);
+
+  const inlineEmojiOptions = useMemo<EmojiEntry[]>(() => {
+    if (!emojiTrigger) return [];
+    return searchEmojis(emojiTrigger.query, 8);
+  }, [emojiTrigger]);
+
+  // Refs consumed by ProseMirror's `handleKeyDown` so it always sees current React state.
+  const keyStateRef = useRef<{
+    mentionTrigger: EditorInlineTrigger | null;
+    mentionOptions: MentionOption[];
+    mentionActiveIdx: number;
+    emojiTrigger: EditorInlineTrigger | null;
+    inlineEmojiOptions: EmojiEntry[];
+    emojiActiveIdx: number;
+    onSelectMention: (opt: MentionOption) => void;
+    onSelectInlineEmoji: (entry: EmojiEntry) => void;
+    onSend: () => void;
+    onOpenLink: () => void;
+  }>({
+    mentionTrigger: null,
+    mentionOptions: [],
+    mentionActiveIdx: 0,
+    emojiTrigger: null,
+    inlineEmojiOptions: [],
+    emojiActiveIdx: 0,
+    onSelectMention: () => {},
+    onSelectInlineEmoji: () => {},
+    onSend: () => {},
+    onOpenLink: () => {},
+  });
+
+  const editor = useEditor({
+    extensions: [
+      StarterKit.configure({
+        italic: false,
+        heading: { levels: [1, 2, 3] },
+        link: {
+          openOnClick: false,
+          autolink: true,
+          HTMLAttributes: { class: "md-link" },
+        },
+        code: {
+          HTMLAttributes: { class: "md-inline-code" },
+        },
+        blockquote: {
+          HTMLAttributes: { class: "md-quote" },
+        },
+        horizontalRule: {
+          HTMLAttributes: { class: "md-hr" },
+        },
+      }),
+      SlackItalicMark,
+      SlackMentionNode,
+      SlackInputRulesExtension,
+    ],
+    content: slackTextToEditorDoc(
+      initialSnapshot?.draft.text ?? "",
+      initialSnapshot?.users ?? {},
+    ),
+    editorProps: {
+      attributes: {
+        role: "textbox",
+        "aria-multiline": "true",
+        "aria-label": "Message composer",
+        class: "rich-composer-prosemirror",
+      },
+      handleKeyDown(view, event) {
+        const ks = keyStateRef.current;
+
+        // 1. Mention autocomplete popover navigation
+        if (ks.mentionTrigger && ks.mentionOptions.length > 0) {
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setMentionActiveIdx((i) => (i + 1) % ks.mentionOptions.length);
+            return true;
+          }
+          if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setMentionActiveIdx((i) => (i - 1 + ks.mentionOptions.length) % ks.mentionOptions.length);
+            return true;
+          }
+          if (event.key === "Enter" || event.key === "Tab") {
+            event.preventDefault();
+            const chosen = ks.mentionOptions[ks.mentionActiveIdx] ?? ks.mentionOptions[0];
+            if (chosen) ks.onSelectMention(chosen);
+            return true;
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            setMentionTrigger(null);
+            return true;
+          }
+        }
+
+        // 2. Inline `:emoji` autocomplete navigation
+        if (ks.emojiTrigger && ks.inlineEmojiOptions.length > 0) {
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setEmojiActiveIdx((i) => (i + 1) % ks.inlineEmojiOptions.length);
+            return true;
+          }
+          if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setEmojiActiveIdx((i) => (i - 1 + ks.inlineEmojiOptions.length) % ks.inlineEmojiOptions.length);
+            return true;
+          }
+          if (event.key === "Enter" || event.key === "Tab") {
+            event.preventDefault();
+            const chosen = ks.inlineEmojiOptions[ks.emojiActiveIdx] ?? ks.inlineEmojiOptions[0];
+            if (chosen) ks.onSelectInlineEmoji(chosen);
+            return true;
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            setEmojiTrigger(null);
+            return true;
+          }
+        }
+
+        // 3. Slack formatting shortcuts
+        if (event.metaKey || event.ctrlKey) {
+          const k = event.key.toLowerCase();
+          if (k === "u" && event.shiftKey) {
+            event.preventDefault();
+            ks.onOpenLink();
+            return true;
+          }
+          if (k === "enter") {
+            event.preventDefault();
+            ks.onSend();
+            return true;
+          }
+        }
+
+        // 4. Enter sends message (except inside codeBlock or listItem, matching Slack Desktop)
+        if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+          const { $from } = view.state.selection;
+          let inCodeOrList = false;
+          for (let d = $from.depth; d > 0; d--) {
+            const name = $from.node(d).type.name;
+            if (name === "codeBlock" || name === "listItem") {
+              inCodeOrList = true;
+              break;
+            }
+          }
+          if (!inCodeOrList) {
+            event.preventDefault();
+            ks.onSend();
+            return true;
+          }
+        }
+
+        return false;
+      },
+    },
+    onUpdate({ editor: ed }) {
+      const serialized = serializeEditorToSlack(ed.getJSON(), mentionPoolRef.current);
+      setDraft(serialized);
+      lastSyncedDraftRef.current = serialized;
+      send({ op: "saveDraft", text: serialized, replyBroadcast: replyBroadcastRef.current });
+
+      const triggers = detectEditorTriggers(ed);
+      setMentionTrigger(triggers.mention);
+      if (triggers.mention) setMentionActiveIdx(0);
+      setEmojiTrigger(triggers.emoji);
+      if (triggers.emoji) setEmojiActiveIdx(0);
+
+      const nextFmt = readActiveFormats(ed);
+      setActiveFormats((prev) => (sameFormats(prev, nextFmt) ? prev : nextFmt));
+    },
+    onSelectionUpdate({ editor: ed }) {
+      const triggers = detectEditorTriggers(ed);
+      setMentionTrigger(triggers.mention);
+      setEmojiTrigger(triggers.emoji);
+      const nextFmt = readActiveFormats(ed);
+      setActiveFormats((prev) => (sameFormats(prev, nextFmt) ? prev : nextFmt));
+    },
+    onTransaction({ editor: ed }) {
+      const nextFmt = readActiveFormats(ed);
+      setActiveFormats((prev) => (sameFormats(prev, nextFmt) ? prev : nextFmt));
+    },
+  });
+
+  const editorRef = useRef<Editor | null>(editor);
+  editorRef.current = editor;
 
   useEffect(() => {
     window.openidea?.onMessage((raw) => {
@@ -93,21 +388,34 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
         };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
-          // Hydrate composer when a new remote/agent draft arrives or when the composer matches last synced draft.
+          // Hydrate WYSIWYG composer when a new remote/agent draft arrives or differs from last synced draft.
           if (msg.snapshot.draft.text !== lastSyncedDraftRef.current) {
             lastSyncedDraftRef.current = msg.snapshot.draft.text;
             setDraft(msg.snapshot.draft.text);
             setReplyBroadcast(msg.snapshot.draft.replyBroadcast);
+            const ed = editorRef.current;
+            if (ed) {
+              ed.commands.setContent(
+                slackTextToEditorDoc(msg.snapshot.draft.text, msg.snapshot.users),
+                { emitUpdate: false },
+              );
+            }
           }
           setErrorBanner(msg.snapshot.lastError ?? null);
         } else if (msg.type === "selectionAttached" && typeof msg.snippet === "string") {
-          setDraft((prev) => {
-            const next = prev.trim() ? `${prev}\n\n${msg.snippet}` : msg.snippet!;
-            lastSyncedDraftRef.current = next;
-            send({ op: "saveDraft", text: next, replyBroadcast });
-            return next;
-          });
-          composerRef.current?.focus();
+          const ed = editorRef.current;
+          if (ed) {
+            const snippetDoc = slackTextToEditorDoc(msg.snippet, usersMapRef.current);
+            if (ed.isEmpty) {
+              ed.commands.setContent(snippetDoc, { emitUpdate: true });
+            } else {
+              ed.chain()
+                .focus("end")
+                .insertContent(snippetDoc.content ?? [])
+                .run();
+            }
+            ed.commands.focus("end");
+          }
         } else if (msg.type === "error" && typeof msg.message === "string") {
           setErrorBanner(msg.message);
         }
@@ -169,49 +477,6 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     streamEndRef.current?.scrollIntoView?.({ block: "end" });
   }, [snapshot?.messages.length]);
 
-  // Build fallback mention candidate pool from mentionCandidates or userProfiles + users map.
-  const mentionPool = useMemo<UserView[]>(() => {
-    if (!snapshot) return [];
-    if (snapshot.mentionCandidates && snapshot.mentionCandidates.length > 0) {
-      return snapshot.mentionCandidates;
-    }
-    const out: UserView[] = [];
-    const seen = new Set<string>();
-    for (const profile of Object.values(snapshot.userProfiles ?? {})) {
-      seen.add(profile.id);
-      out.push(profile);
-    }
-    for (const [id, displayName] of Object.entries(snapshot.users)) {
-      if (!seen.has(id)) {
-        out.push({
-          id,
-          username: displayName.toLowerCase().replace(/\s+/g, ""),
-          displayName,
-          online: false,
-          dndSnoozed: false,
-          isBot: false,
-        });
-      }
-    }
-    return out;
-  }, [snapshot]);
-
-  const mentionOptions = useMemo<MentionOption[]>(() => {
-    if (!mentionTrigger || !snapshot) return [];
-    const includeBroadcasts = snapshot.kind !== "dm";
-    return buildMentionOptions(
-      mentionPool,
-      snapshot.currentUserId,
-      mentionTrigger.query,
-      includeBroadcasts,
-    );
-  }, [mentionTrigger, mentionPool, snapshot]);
-
-  const inlineEmojiOptions = useMemo<EmojiEntry[]>(() => {
-    if (!emojiTrigger) return [];
-    return searchEmojis(emojiTrigger.query, 8);
-  }, [emojiTrigger]);
-
   // Lazily hydrate channel members when the user triggers `@` mentions.
   useEffect(() => {
     if (!mentionTrigger || !snapshot || snapshot.demoMode) return;
@@ -229,220 +494,124 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     );
   }, [snapshot?.messages, findQuery]);
 
-  const syncInlineTriggers = (value: string, caret: number) => {
-    const mt = detectMentionTrigger(value, caret);
-    if (mt) {
-      setMentionTrigger(mt);
-      setMentionActiveIdx(0);
-      setEmojiTrigger(null);
-      return;
-    }
-    setMentionTrigger(null);
-    const et = detectEmojiTrigger(value, caret);
-    if (et) {
-      setEmojiTrigger(et);
-      setEmojiActiveIdx(0);
-    } else {
-      setEmojiTrigger(null);
-    }
-  };
-
-  useLayoutEffect(() => {
-    const sel = pendingSelectionRef.current;
-    if (!sel) return;
-    pendingSelectionRef.current = null;
-    const el = composerRef.current;
-    if (el) {
-      el.focus();
-      el.setSelectionRange(sel.start, sel.end);
-    }
-  }, [draft]);
-
-  const applyEdit = (edit: TextEditResult) => {
-    pendingSelectionRef.current = { start: edit.selectionStart, end: edit.selectionEnd };
-    setDraft(edit.value);
-    lastSyncedDraftRef.current = edit.value;
-    send({ op: "saveDraft", text: edit.value, replyBroadcast });
-    syncInlineTriggers(edit.value, edit.selectionEnd);
-  };
-
-  const getSelection = (): [number, number] => {
-    const el = composerRef.current;
-    if (!el) return [draft.length, draft.length];
-    return [el.selectionStart ?? draft.length, el.selectionEnd ?? draft.length];
-  };
-
-  const handleDraftChange = (next: string, caret: number) => {
-    setDraft(next);
-    lastSyncedDraftRef.current = next;
-    send({ op: "saveDraft", text: next, replyBroadcast });
-    syncInlineTriggers(next, caret);
-  };
-
   const handleSelectMention = (opt: MentionOption) => {
-    if (!mentionTrigger) return;
-    const cleanLabel = opt.isBroadcast ? opt.label : (opt.user?.displayName ?? opt.label.replace(/\s+\(you\)$/, ""));
-    selectedMentionsRef.current.set(cleanLabel, opt.slackToken);
-    const insertion = `@${cleanLabel} `;
-    const next = draft.slice(0, mentionTrigger.start) + insertion + draft.slice(mentionTrigger.end);
-    const cursor = mentionTrigger.start + insertion.length;
+    if (!mentionTrigger || !editor) return;
+    const cleanLabel = opt.isBroadcast
+      ? opt.label
+      : (opt.user?.displayName ?? opt.label.replace(/\s+\(you\)$/, ""));
+    editor
+      .chain()
+      .focus()
+      .insertContentAt(
+        { from: mentionTrigger.from, to: mentionTrigger.to },
+        [
+          {
+            type: "slackMention",
+            attrs: {
+              id: opt.id,
+              label: cleanLabel,
+              slackToken: opt.slackToken,
+              isBroadcast: Boolean(opt.isBroadcast),
+            },
+          },
+          { type: "text", text: " " },
+        ],
+      )
+      .run();
     setMentionTrigger(null);
-    applyEdit({ value: next, selectionStart: cursor, selectionEnd: cursor });
   };
 
   const handleSelectInlineEmoji = (entry: EmojiEntry) => {
-    if (!emojiTrigger) return;
-    const insertion = `${entry.emoji} `;
-    const next = draft.slice(0, emojiTrigger.start) + insertion + draft.slice(emojiTrigger.end);
-    const cursor = emojiTrigger.start + insertion.length;
+    if (!emojiTrigger || !editor) return;
+    editor
+      .chain()
+      .focus()
+      .insertContentAt({ from: emojiTrigger.from, to: emojiTrigger.to }, `${entry.emoji} `)
+      .run();
     setEmojiTrigger(null);
-    applyEdit({ value: next, selectionStart: cursor, selectionEnd: cursor });
   };
 
   const handleInsertEmojiAtCursor = (entry: EmojiEntry) => {
-    const [start, end] = getSelection();
-    const insertion = entry.emoji;
-    const next = draft.slice(0, start) + insertion + draft.slice(end);
-    const cursor = start + insertion.length;
+    if (!editor) return;
     setEmojiPickerOpen(false);
-    applyEdit({ value: next, selectionStart: cursor, selectionEnd: cursor });
+    editor.chain().focus().insertContent(entry.emoji).run();
   };
 
   const handleTriggerMentionButton = () => {
-    const [start, end] = getSelection();
-    const before = draft.slice(0, start);
+    if (!editor) return;
+    const { $from } = editor.state.selection;
+    const before = $from.nodeBefore?.isText ? ($from.nodeBefore.text ?? "") : "";
     const needsSpace = before.length > 0 && !/[\s([{-]$/.test(before);
-    const insertion = needsSpace ? " @" : "@";
-    const next = draft.slice(0, start) + insertion + draft.slice(end);
-    const cursor = start + insertion.length;
     setEmojiPickerOpen(false);
     setAttachMenuOpen(false);
     setLinkPopoverOpen(false);
-    applyEdit({ value: next, selectionStart: cursor, selectionEnd: cursor });
+    editor.chain().focus().insertContent(needsSpace ? " @" : "@").run();
   };
 
   const handleOpenLinkPopover = () => {
-    const [start, end] = getSelection();
-    const sel = draft.slice(start, end);
+    if (!editor) return;
+    const { from, to } = editor.state.selection;
+    const sel = from < to ? editor.state.doc.textBetween(from, to, " ") : "";
+    const existingHref = String(editor.getAttributes("link").href ?? "");
     setLinkText(sel);
-    setLinkUrl("");
+    setLinkUrl(existingHref);
     setLinkPopoverOpen((o) => !o);
     setHeadingMenuOpen(false);
   };
 
   const handleSubmitLink = () => {
-    if (!linkUrl.trim()) return;
-    const [start, end] = getSelection();
-    const edit = insertFormattedLink(draft, start, end, linkUrl, linkText);
+    if (!editor || !linkUrl.trim()) return;
+    const href = linkUrl.trim();
+    const label = linkText.trim() || href;
+    const { from, to } = editor.state.selection;
+    const sel = from < to ? editor.state.doc.textBetween(from, to, " ") : "";
     setLinkPopoverOpen(false);
     setLinkText("");
     setLinkUrl("");
-    applyEdit(edit);
+
+    if (from < to && sel === label) {
+      editor.chain().focus().extendMarkRange("link").setLink({ href }).unsetMark("link").run();
+    } else {
+      editor
+        .chain()
+        .focus()
+        .insertContent([
+          {
+            type: "text",
+            text: label,
+            marks: [{ type: "link", attrs: { href } }],
+          },
+          { type: "text", text: " " },
+        ])
+        .unsetMark("link")
+        .run();
+    }
   };
 
   const handleSend = () => {
-    const trimmed = draft.trim();
-    if (!trimmed) return;
-    const wireText = serializeMentionsForSlack(trimmed, selectedMentionsRef.current, mentionPool);
-    send({ op: "sendMessage", text: wireText, replyBroadcast });
+    if (!editor) return;
+    const wireText = serializeEditorToSlack(editor.getJSON(), mentionPoolRef.current);
+    if (!wireText.trim()) return;
+    send({ op: "sendMessage", text: wireText, replyBroadcast: replyBroadcastRef.current });
+    editor.commands.clearContent(false);
     setDraft("");
     lastSyncedDraftRef.current = "";
-    selectedMentionsRef.current.clear();
     setMentionTrigger(null);
     setEmojiTrigger(null);
     setReplyBroadcast(false);
   };
 
-  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    // 1. Mention autocomplete navigation
-    if (mentionTrigger && mentionOptions.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setMentionActiveIdx((i) => (i + 1) % mentionOptions.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setMentionActiveIdx((i) => (i - 1 + mentionOptions.length) % mentionOptions.length);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        const chosen = mentionOptions[mentionActiveIdx] ?? mentionOptions[0];
-        if (chosen) handleSelectMention(chosen);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setMentionTrigger(null);
-        return;
-      }
-    }
-
-    // 2. Inline `:emoji` autocomplete navigation
-    if (emojiTrigger && inlineEmojiOptions.length > 0) {
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setEmojiActiveIdx((i) => (i + 1) % inlineEmojiOptions.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setEmojiActiveIdx((i) => (i - 1 + inlineEmojiOptions.length) % inlineEmojiOptions.length);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        const chosen = inlineEmojiOptions[emojiActiveIdx] ?? inlineEmojiOptions[0];
-        if (chosen) handleSelectInlineEmoji(chosen);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setEmojiTrigger(null);
-        return;
-      }
-    }
-
-    // 3. Rich formatting shortcuts (matching Slack Desktop)
-    if (e.metaKey || e.ctrlKey) {
-      const k = e.key.toLowerCase();
-      if (k === "b" && !e.shiftKey) {
-        e.preventDefault();
-        const [s, en] = getSelection();
-        applyEdit(toggleInlineWrap(draft, s, en, "*"));
-        return;
-      }
-      if (k === "i" && !e.shiftKey) {
-        e.preventDefault();
-        const [s, en] = getSelection();
-        applyEdit(toggleInlineWrap(draft, s, en, "_"));
-        return;
-      }
-      if (k === "x" && e.shiftKey) {
-        e.preventDefault();
-        const [s, en] = getSelection();
-        applyEdit(toggleInlineWrap(draft, s, en, "~"));
-        return;
-      }
-      if (k === "c" && e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        const [s, en] = getSelection();
-        applyEdit(toggleInlineWrap(draft, s, en, "`", "code"));
-        return;
-      }
-      if (k === "u" && e.shiftKey) {
-        e.preventDefault();
-        handleOpenLinkPopover();
-        return;
-      }
-    }
-
-    // 4. Enter to send (Shift+Enter inserts newline)
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      handleSend();
-    }
+  keyStateRef.current = {
+    mentionTrigger,
+    mentionOptions,
+    mentionActiveIdx,
+    emojiTrigger,
+    inlineEmojiOptions,
+    emojiActiveIdx,
+    onSelectMention: handleSelectMention,
+    onSelectInlineEmoji: handleSelectInlineEmoji,
+    onSend: handleSend,
+    onOpenLink: handleOpenLinkPopover,
   };
 
   if (!snapshot) {
@@ -476,6 +645,9 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
     ) : (
       <HashIcon />
     );
+
+  const composerPlaceholder = isThread ? "Reply…" : `Message ${snapshot.title}…`;
+  const isComposerEmpty = draft.trim().length === 0 && (editor?.isEmpty ?? true);
 
   return (
     <div className="chat-root">
@@ -631,7 +803,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
       </div>
 
       <div className="composer-wrap">
-        {snapshot.draft.fromAgent && draft.trim().length > 0 && (
+        {snapshot.draft.fromAgent && !isComposerEmpty && (
           <div className="agent-draft-banner" role="status">
             <span>Drafted by AI Agent — review carefully before sending to Slack.</span>
             <button
@@ -739,8 +911,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                 role="menuitem"
                 onClick={() => {
                   setAttachMenuOpen(false);
-                  const [s, en] = getSelection();
-                  applyEdit(insertCodeBlock(draft, s, en));
+                  editor?.chain().focus().toggleCodeBlock().run();
                 }}
               >
                 <span>Insert code block</span>
@@ -751,10 +922,15 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                 role="menuitem"
                 onClick={() => {
                   setAttachMenuOpen(false);
-                  const [s, en] = getSelection();
-                  const tbl = "| Column 1 | Column 2 |\n| --- | --- |\n| Value 1 | Value 2 |\n";
-                  const next = draft.slice(0, s) + tbl + draft.slice(en);
-                  applyEdit({ value: next, selectionStart: s + 2, selectionEnd: s + 10 });
+                  editor
+                    ?.chain()
+                    .focus()
+                    .insertContent([
+                      { type: "paragraph", content: [{ type: "text", text: "| Column 1 | Column 2 |" }] },
+                      { type: "paragraph", content: [{ type: "text", text: "| --- | --- |" }] },
+                      { type: "paragraph", content: [{ type: "text", text: "| Value 1 | Value 2 |" }] },
+                    ])
+                    .run();
                 }}
               >
                 <span>Insert Markdown table</span>
@@ -767,49 +943,45 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               <div className="composer-format-bar" role="toolbar" aria-label="Text formatting">
                 <button
                   type="button"
-                  className="toolbar-btn format-glyph"
+                  className={`toolbar-btn format-glyph ${activeFormats.bold ? "active" : ""}`}
                   aria-label="Bold"
+                  aria-pressed={activeFormats.bold}
                   title="Bold (Cmd/Ctrl+B)"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(toggleInlineWrap(draft, s, en, "*"));
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleBold().run()}
                 >
                   <strong>B</strong>
                 </button>
                 <button
                   type="button"
-                  className="toolbar-btn format-glyph"
+                  className={`toolbar-btn format-glyph ${activeFormats.italic ? "active" : ""}`}
                   aria-label="Italic"
+                  aria-pressed={activeFormats.italic}
                   title="Italic (Cmd/Ctrl+I)"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(toggleInlineWrap(draft, s, en, "_"));
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleItalic().run()}
                 >
                   <em>I</em>
                 </button>
                 <button
                   type="button"
-                  className="toolbar-btn format-glyph"
+                  className={`toolbar-btn format-glyph ${activeFormats.underline ? "active" : ""}`}
                   aria-label="Underline"
-                  title="Underline"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(toggleUnderline(draft, s, en));
-                  }}
+                  aria-pressed={activeFormats.underline}
+                  title="Underline (Cmd/Ctrl+U)"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleUnderline().run()}
                 >
                   <span style={{ textDecoration: "underline" }}>U</span>
                 </button>
                 <button
                   type="button"
-                  className="toolbar-btn format-glyph"
+                  className={`toolbar-btn format-glyph ${activeFormats.strike ? "active" : ""}`}
                   aria-label="Strikethrough"
+                  aria-pressed={activeFormats.strike}
                   title="Strikethrough (Cmd/Ctrl+Shift+X)"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(toggleInlineWrap(draft, s, en, "~"));
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleStrike().run()}
                 >
                   <span style={{ textDecoration: "line-through" }}>S</span>
                 </button>
@@ -817,10 +989,13 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                 <div className="toolbar-dropdown-wrap">
                   <button
                     type="button"
-                    className={`toolbar-btn toolbar-para-btn ${headingMenuOpen ? "active" : ""}`}
+                    className={`toolbar-btn toolbar-para-btn ${
+                      headingMenuOpen || activeFormats.headingLevel > 0 ? "active" : ""
+                    }`}
                     aria-label="Text style"
                     aria-expanded={headingMenuOpen}
                     title="Text style (Normal / Headings)"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => setHeadingMenuOpen((o) => !o)}
                   >
                     <ParagraphIcon size={13} />
@@ -828,26 +1003,31 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                   </button>
                   {headingMenuOpen && (
                     <div className="heading-menu" role="menu" aria-label="Paragraph style">
-                      {(
-                        [
-                          ["normal", "Normal text"],
-                          ["h1", "Heading 1"],
-                          ["h2", "Heading 2"],
-                          ["h3", "Heading 3"],
-                        ] as const
-                      ).map(([mode, label]) => (
+                      <button
+                        type="button"
+                        className="menu-item"
+                        role="menuitem"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          editor?.chain().focus().setParagraph().run();
+                          setHeadingMenuOpen(false);
+                        }}
+                      >
+                        <span>Normal text</span>
+                      </button>
+                      {([1, 2, 3] as const).map((lvl) => (
                         <button
-                          key={mode}
+                          key={lvl}
                           type="button"
                           className="menu-item"
                           role="menuitem"
+                          onMouseDown={(e) => e.preventDefault()}
                           onClick={() => {
-                            const [s, en] = getSelection();
-                            applyEdit(toggleLinePrefix(draft, s, en, mode));
+                            editor?.chain().focus().toggleHeading({ level: lvl }).run();
                             setHeadingMenuOpen(false);
                           }}
                         >
-                          <span>{label}</span>
+                          <span>Heading {lvl}</span>
                         </button>
                       ))}
                     </div>
@@ -858,70 +1038,66 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
 
                 <button
                   type="button"
-                  className={`toolbar-btn ${linkPopoverOpen ? "active" : ""}`}
+                  className={`toolbar-btn ${linkPopoverOpen || activeFormats.link ? "active" : ""}`}
                   aria-label="Link"
                   title="Insert link (Cmd/Ctrl+Shift+U)"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={handleOpenLinkPopover}
                 >
                   <LinkIcon size={13} />
                 </button>
                 <button
                   type="button"
-                  className="toolbar-btn"
+                  className={`toolbar-btn ${activeFormats.orderedList ? "active" : ""}`}
                   aria-label="Ordered list"
+                  aria-pressed={activeFormats.orderedList}
                   title="Ordered list"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(toggleLinePrefix(draft, s, en, "ordered"));
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleOrderedList().run()}
                 >
                   <OrderedListIcon size={14} />
                 </button>
                 <button
                   type="button"
-                  className="toolbar-btn"
+                  className={`toolbar-btn ${activeFormats.bulletList ? "active" : ""}`}
                   aria-label="Bulleted list"
+                  aria-pressed={activeFormats.bulletList}
                   title="Bulleted list"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(toggleLinePrefix(draft, s, en, "bullet"));
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleBulletList().run()}
                 >
                   <BulletListIcon size={14} />
                 </button>
                 <button
                   type="button"
-                  className="toolbar-btn"
+                  className={`toolbar-btn ${activeFormats.blockquote ? "active" : ""}`}
                   aria-label="Blockquote"
+                  aria-pressed={activeFormats.blockquote}
                   title="Blockquote"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(toggleLinePrefix(draft, s, en, "quote"));
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleBlockquote().run()}
                 >
                   <QuoteIcon size={13} />
                 </button>
                 <button
                   type="button"
-                  className="toolbar-btn"
+                  className={`toolbar-btn ${activeFormats.code ? "active" : ""}`}
                   aria-label="Inline code"
-                  title="Inline code (Cmd/Ctrl+Shift+C)"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(toggleInlineWrap(draft, s, en, "`", "code"));
-                  }}
+                  aria-pressed={activeFormats.code}
+                  title="Inline code (Cmd/Ctrl+E)"
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleCode().run()}
                 >
                   <CodeIcon size={14} />
                 </button>
                 <button
                   type="button"
-                  className="toolbar-btn"
+                  className={`toolbar-btn ${activeFormats.codeBlock ? "active" : ""}`}
                   aria-label="Code block"
+                  aria-pressed={activeFormats.codeBlock}
                   title="Code block"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(insertCodeBlock(draft, s, en));
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().toggleCodeBlock().run()}
                 >
                   <CodeBlockIcon size={14} />
                 </button>
@@ -930,33 +1106,22 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                   className="toolbar-btn"
                   aria-label="Divider"
                   title="Insert horizontal divider"
-                  onClick={() => {
-                    const [s, en] = getSelection();
-                    applyEdit(insertDivider(draft, s, en));
-                  }}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => editor?.chain().focus().setHorizontalRule().run()}
                 >
                   <DividerIcon size={14} />
                 </button>
               </div>
             )}
 
-            <textarea
-              ref={composerRef}
-              className="composer-input"
-              value={draft}
-              placeholder={
-                isThread
-                  ? "Reply…"
-                  : `Message ${snapshot.title}…`
-              }
-              aria-label="Message composer"
-              onChange={(e) => handleDraftChange(e.target.value, e.target.selectionStart ?? e.target.value.length)}
-              onClick={(e) => {
-                const target = e.currentTarget;
-                syncInlineTriggers(target.value, target.selectionStart ?? target.value.length);
-              }}
-              onKeyDown={handleComposerKeyDown}
-            />
+            <div className="rich-composer-wrap" onClick={() => editor?.commands.focus()}>
+              {isComposerEmpty && (
+                <div className="rich-composer-placeholder" aria-hidden="true">
+                  {composerPlaceholder}
+                </div>
+              )}
+              <EditorContent editor={editor} />
+            </div>
 
             {isThread && (
               <div className="composer-broadcast-row">
@@ -982,6 +1147,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                   className={`composer-plus-btn composer-action-btn ${attachMenuOpen ? "active" : ""}`}
                   aria-label="Attach or insert"
                   title="Attach @file:line, code block, or table"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
                     setAttachMenuOpen((o) => !o);
                     setEmojiPickerOpen(false);
@@ -996,6 +1162,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                   aria-label="Toggle formatting toolbar"
                   aria-pressed={formattingOpen}
                   title={formattingOpen ? "Hide formatting" : "Show formatting"}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => setFormattingOpen((o) => !o)}
                 >
                   <span>Aa</span>
@@ -1005,6 +1172,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                   className={`composer-action-btn ${emojiPickerOpen ? "active" : ""}`}
                   aria-label="Emoji"
                   title="Insert emoji"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
                     setEmojiPickerOpen((o) => !o);
                     setAttachMenuOpen(false);
@@ -1018,6 +1186,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                   className={`composer-action-btn ${mentionTrigger ? "active" : ""}`}
                   aria-label="Mention someone"
                   title="Mention someone (@)"
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={handleTriggerMentionButton}
                 >
                   <AtIcon size={15} />
@@ -1026,7 +1195,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
               <button
                 type="button"
                 className="btn primary"
-                disabled={draft.trim().length === 0}
+                disabled={isComposerEmpty}
                 onClick={handleSend}
               >
                 <SendIcon size={13} />

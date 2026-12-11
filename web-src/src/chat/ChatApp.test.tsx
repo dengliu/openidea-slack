@@ -151,24 +151,25 @@ describe("ChatApp", () => {
     await user.click(screen.getByRole("button", { name: "Acknowledge" }));
     expect(posted).toContainEqual({ op: "clearAgentDraftFlag" });
 
-    // Attach active selection via `+` attach menu
+    // Attach active selection via `+` attach menu — renders formatted inline code pill right inside composer!
     await user.click(screen.getByRole("button", { name: "Attach or insert" }));
     await user.click(screen.getByRole("menuitem", { name: "Attach @file:line" }));
     expect(posted).toContainEqual({ op: "attachActiveSelection" });
     emit({ type: "selectionAttached", snippet: "`OrderService.java:142`" });
 
     const composer = screen.getByLabelText("Message composer");
-    expect(composer).toHaveValue("Proposed fix ready in PR #42.\n\n`OrderService.java:142`");
+    expect(composer.querySelector("code.md-inline-code")).toHaveTextContent("OrderService.java:142");
+    expect(composer.textContent).toContain("Proposed fix ready in PR #42.");
 
-    // Check "Also send to #backend-alerts"
+    // Check "Also send to #backend-alerts" and send via Enter
     await user.click(screen.getByLabelText("Also send to #backend-alerts"));
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(posted).toContainEqual({
       op: "sendMessage",
-      text: "Proposed fix ready in PR #42.\n\n`OrderService.java:142`",
+      text: "Proposed fix ready in PR #42.\n`OrderService.java:142`",
       replyBroadcast: true,
     });
-    expect(composer).toHaveValue("");
+    expect(composer.textContent?.trim()).toBe("");
   });
 
   it("supports 1:1 DM presence dot, in-tab Cmd/Ctrl+F find filter, and visibility re-sync", async () => {
@@ -330,25 +331,37 @@ describe("ChatApp", () => {
     expect(screen.getByText("Deng Liu (you)")).toBeInTheDocument();
     expect(screen.getByText("Enter")).toBeInTheDocument();
 
-    // Press Enter to pick highlighted Faraz Shaikh, then send message.
+    // Press Enter to pick highlighted Faraz Shaikh -> inserts atomic blue mention pill in send box!
     fireEvent.keyDown(composer, { key: "Enter" });
-    expect(composer).toHaveValue("@Faraz Shaikh ");
+    const chip = composer.querySelector("span.md-mention");
+    expect(chip).toHaveTextContent("@Faraz Shaikh");
+    expect(chip).toHaveAttribute("data-slack-mention", "<@U_FARAZ>");
 
-    await user.type(composer, "PTAL");
-    fireEvent.keyDown(composer, { key: "Enter" });
+    // Click Send button -> serializes mention pill back to Slack `<@U_FARAZ>` wire format.
+    await user.click(screen.getByRole("button", { name: "Send" }));
     expect(posted).toContainEqual({
       op: "sendMessage",
-      text: "<@U_FARAZ> PTAL",
+      text: "<@U_FARAZ>",
       replyBroadcast: false,
     });
   });
 
-  it("supports full Slack formatting toolbar (B/I/U/S/headings/link/lists/quote/code/divider), Aa toggle, emoji picker, and message reactions", async () => {
+  it("renders live WYSIWYG rich formatting inside the send box (Bold, Lists, Links, Emojis) and serializes to Slack mrkdwn", async () => {
     const user = userEvent.setup();
     const { posted } = installBridge();
-    render(<ChatApp initialSnapshot={channelSnapshot()} />);
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          draft: { text: "Check *critical* `PR418`", fromAgent: false, replyBroadcast: false },
+        })}
+      />,
+    );
 
-    const composer = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
+    const composer = screen.getByLabelText("Message composer");
+
+    // Initial draft hydrates as real WYSIWYG <strong> and <code class="md-inline-code"> inside the editor box!
+    expect(composer.querySelector("strong")).toHaveTextContent("critical");
+    expect(composer.querySelector("code.md-inline-code")).toHaveTextContent("PR418");
 
     // Formatting toolbar visible by default and toggled via Aa
     expect(screen.getByRole("toolbar", { name: "Text formatting" })).toBeInTheDocument();
@@ -357,29 +370,36 @@ describe("ChatApp", () => {
     await user.click(screen.getByRole("button", { name: "Toggle formatting toolbar" }));
     expect(screen.getByRole("toolbar", { name: "Text formatting" })).toBeInTheDocument();
 
-    // Bold wraps selected text
-    await user.type(composer, "hello");
-    composer.setSelectionRange(0, 5);
-    await user.click(screen.getByRole("button", { name: "Bold" }));
-    expect(composer).toHaveValue("*hello*");
-
-    // Bulleted list prefixes line
+    // Bulleted list button converts current paragraph into live <ul><li> inside the editor box!
     await user.click(screen.getByRole("button", { name: "Bulleted list" }));
-    expect(composer).toHaveValue("• *hello*");
+    expect(composer.querySelector("ul li")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Bulleted list" })).toHaveAttribute("aria-pressed", "true");
 
-    // Link popover inserts <url|text>
-    await user.clear(composer);
+    // Link popover inserts a real styled <a class="md-link"> right inside the editor box!
     await user.click(screen.getByRole("button", { name: "Link" }));
     await user.type(screen.getByLabelText("Link text"), "PR 418");
     await user.type(screen.getByLabelText("Link URL"), "https://github.com/org/repo/pull/418");
     await user.click(screen.getByRole("button", { name: "Save link" }));
-    expect(composer).toHaveValue("<https://github.com/org/repo/pull/418|PR 418>");
+    const linkEl = composer.querySelector("a.md-link");
+    expect(linkEl).toHaveTextContent("PR 418");
+    expect(linkEl).toHaveAttribute("href", "https://github.com/org/repo/pull/418");
 
-    // Emoji picker inserts emoji into composer
+    // Emoji picker inserts live emoji directly into the rich composer
     await user.click(screen.getByRole("button", { name: "Emoji" }));
     await user.type(screen.getByLabelText("Search emoji"), "rocket");
     await user.click(screen.getByRole("option", { name: ":rocket:" }));
-    expect(composer.value).toContain("🚀");
+    expect(composer.textContent).toContain("🚀");
+
+    // Sending serializes rich WYSIWYG nodes cleanly to Slack mrkdwn
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    const sent = posted.find((p) => (p as { op?: string }).op === "sendMessage") as
+      | { text: string }
+      | undefined;
+    expect(sent?.text).toContain("• ");
+    expect(sent?.text).toContain("*critical*");
+    expect(sent?.text).toContain("`PR418`");
+    expect(sent?.text).toContain("<https://github.com/org/repo/pull/418|PR 418>");
+    expect(sent?.text).toContain("🚀");
 
     // Message add-reaction button opens EmojiPicker and sends toggleReaction
     await user.click(screen.getByRole("button", { name: "Add reaction" }));

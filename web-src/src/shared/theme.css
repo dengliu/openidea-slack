@@ -996,15 +996,98 @@ textarea:focus-visible {
   gap: 1px;
 }
 
-.composer-input {
-  width: 100%;
+.rich-composer-wrap {
+  position: relative;
   min-height: 44px;
-  max-height: 180px;
-  resize: none;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 8px 10px;
+  cursor: text;
+}
+
+.rich-composer-placeholder {
+  position: absolute;
+  top: 8px;
+  left: 10px;
+  color: var(--fg-muted);
+  pointer-events: none;
+  user-select: none;
+}
+
+.rich-composer-prosemirror {
+  outline: none;
+  min-height: 24px;
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+.rich-composer-prosemirror > :first-child {
+  margin-top: 0;
+}
+
+.rich-composer-prosemirror > :last-child {
+  margin-bottom: 0;
+}
+
+.rich-composer-prosemirror p {
+  margin: 0 0 4px;
+}
+
+.rich-composer-prosemirror h1 {
+  margin: 2px 0 4px;
+  font-size: 16px;
+  font-weight: 700;
+  color: var(--fg-strong);
+}
+
+.rich-composer-prosemirror h2 {
+  margin: 2px 0 4px;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--fg-strong);
+}
+
+.rich-composer-prosemirror h3 {
+  margin: 2px 0 4px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--fg-strong);
+}
+
+.rich-composer-prosemirror ul,
+.rich-composer-prosemirror ol {
+  margin: 2px 0 4px;
+  padding-left: 20px;
+}
+
+.rich-composer-prosemirror li p {
+  margin: 0;
+}
+
+.rich-composer-prosemirror pre {
+  margin: 4px 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-x: auto;
+}
+
+.rich-composer-prosemirror pre code {
   border: none;
   background: transparent;
-  padding: 8px 10px;
-  outline: none;
+  color: var(--fg);
+  padding: 0;
+  font-size: inherit;
+}
+
+.rich-composer-prosemirror .ProseMirror-selectednode {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-radius: 4px;
 }
 
 .composer-broadcast-row {
