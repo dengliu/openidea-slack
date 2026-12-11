@@ -4172,6 +4172,27 @@ fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
         plugin.state.file_tab_snapshot("F_RFC_99").canvas_font_size,
         Some(28)
     );
+
+    // 6. Fresh plugin instance (simulating restart / Wasm hot-reload) loads cached Canvas content
+    // and custom emojis directly from `plugin_dir/files_cache.json` with ZERO extra network calls!
+    let requests_before = host.requests().len();
+    let mut restored = SlackPlugin::default();
+    restored.state.ensure_loaded();
+    restored
+        .handle(
+            "file",
+            ViewEvent::from_tab_message("file:F_RFC_99", r#"{"op":"ready"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(host.requests().len(), requests_before);
+    let restored_snap = restored.state.file_tab_snapshot("F_RFC_99");
+    assert!(!restored_snap.loading);
+    assert_eq!(
+        restored_snap.content_markdown.as_deref(),
+        Some("# [RFC] Tachyon\n\nApproved!")
+    );
+    assert!(restored.state.custom_emoji_data_urls.contains_key("mai"));
 }
 
 #[test]

@@ -2008,6 +2008,11 @@ impl SlackPlugin {
         self.state.avatar_cache.clear();
         self.state.avatar_cache_dirty = true;
         self.state.save_avatar_cache();
+        self.state.file_contents.clear();
+        self.state.custom_emoji_urls.clear();
+        self.state.custom_emoji_data_urls.clear();
+        self.state.custom_emojis_fetched = false;
+        self.state.save_file_cache();
         self.state.sync_mode = SyncMode::Disconnected;
         self.state.last_error = None;
         self.state.save();
@@ -3676,22 +3681,31 @@ impl SlackPlugin {
         }
         let title_emojis = slack_files::extract_custom_emoji_names(&title_blob);
         if !title_emojis.is_empty() {
-            if !self.state.custom_emojis_fetched {
-                self.state.custom_emojis_fetched = true;
-                if let Ok(map) = slack_api::list_custom_emojis(ws_host.as_deref()) {
-                    self.state.custom_emoji_urls = map;
-                }
-            }
-            let mut fetched = 0usize;
-            for name in title_emojis {
-                if self.state.custom_emoji_data_urls.contains_key(&name) || fetched >= 16 {
-                    continue;
-                }
-                if let Some(url) = self.state.custom_emoji_urls.get(&name).cloned() {
-                    fetched += 1;
-                    if let Some(data_url) = slack_api::fetch_slack_asset_data_url(&url) {
-                        self.state.custom_emoji_data_urls.insert(name, data_url);
+            let missing: Vec<String> = title_emojis
+                .into_iter()
+                .filter(|n| !self.state.custom_emoji_data_urls.contains_key(n))
+                .collect();
+            if !missing.is_empty() {
+                if !self.state.custom_emojis_fetched {
+                    self.state.custom_emojis_fetched = true;
+                    if let Ok(map) = slack_api::list_custom_emojis(ws_host.as_deref()) {
+                        self.state.custom_emoji_urls = map;
                     }
+                }
+                let mut fetched = 0usize;
+                for name in missing {
+                    if fetched >= 16 {
+                        break;
+                    }
+                    if let Some(url) = self.state.custom_emoji_urls.get(&name).cloned() {
+                        fetched += 1;
+                        if let Some(data_url) = slack_api::fetch_slack_asset_data_url(&url) {
+                            self.state.custom_emoji_data_urls.insert(name, data_url);
+                        }
+                    }
+                }
+                if fetched > 0 {
+                    self.state.save_file_cache();
                 }
             }
         }
@@ -3901,21 +3915,29 @@ impl SlackPlugin {
         host::open_web_tab(&tab)?;
         self.state.open_file_tabs.insert(fid.to_owned());
 
-        self.load_file_content(fid, false);
-        if let Some(updated_raw) = self.state.persisted.files.get(fid).map(|f| f.title.clone()) {
-            let updated_title = slack_files::format_tab_title(&updated_raw);
-            if updated_title != initial_title {
-                let _ = host::update_web_tab(
-                    FILE_TAB_ID,
-                    &tab_key,
-                    &WebTabPatch {
-                        title: Some(updated_title),
-                        ..WebTabPatch::default()
-                    },
-                );
-            }
-        }
+        // Cache-first: immediately push whatever is already cached in memory / `files_cache.json`
+        // so reopening a previously viewed Canvas renders in <10ms with zero loading screen.
+        let already_cached = self.state.file_contents.get(fid).is_some_and(|c| c.loaded);
         self.push_file_tab_snapshot(fid);
+
+        if !already_cached {
+            self.load_file_content(fid, false);
+            if let Some(updated_raw) = self.state.persisted.files.get(fid).map(|f| f.title.clone())
+            {
+                let updated_title = slack_files::format_tab_title(&updated_raw);
+                if updated_title != initial_title {
+                    let _ = host::update_web_tab(
+                        FILE_TAB_ID,
+                        &tab_key,
+                        &WebTabPatch {
+                            title: Some(updated_title),
+                            ..WebTabPatch::default()
+                        },
+                    );
+                }
+            }
+            self.push_file_tab_snapshot(fid);
+        }
         self.push_sidebar_snapshot();
         Ok(())
     }
@@ -4014,40 +4036,57 @@ impl SlackPlugin {
                             content.last_error = None;
                         }
 
-                        // Resolve referenced Slack Canvases/Files (`F09DZULDCDV`, etc.) so they render
-                        // as clickable chips with real titles instead of raw file IDs.
+                        // Pre-populate already-cached linked file titles & custom emojis with ZERO network calls.
                         let linked_ids = slack_files::extract_canvas_file_ids(&clean_html, file_id);
-                        let mut fetched_linked = 0usize;
+                        let mut missing_linked_ids = Vec::new();
                         for rid in linked_ids.into_iter().take(24) {
-                            let existing = self.state.persisted.files.get(&rid).cloned();
-                            let resolved = if let Some(f) = existing {
-                                Some(f)
-                            } else if fetched_linked < 15 {
-                                fetched_linked += 1;
-                                match slack_api::fetch_file_info(
-                                    ws_host.as_deref(),
-                                    &rid,
-                                    &self.state.persisted.users,
-                                ) {
-                                    Ok(f) => {
-                                        self.state.upsert_files(vec![f.clone()]);
-                                        Some(f)
-                                    }
-                                    Err(_) => None,
-                                }
-                            } else {
-                                None
-                            };
-                            if let Some(f) = resolved {
+                            if let Some(f) = self.state.persisted.files.get(&rid) {
                                 content.linked_files.insert(
                                     rid,
                                     crate::model::LinkedFileRef {
-                                        id: f.id,
-                                        title: f.title,
+                                        id: f.id.clone(),
+                                        title: f.title.clone(),
                                         is_canvas: f.is_canvas,
-                                        permalink: f.permalink,
+                                        permalink: f.permalink.clone(),
                                     },
                                 );
+                            } else {
+                                missing_linked_ids.push(rid);
+                            }
+                        }
+                        for (name, data_url) in &self.state.custom_emoji_data_urls {
+                            content.custom_emojis.insert(name.clone(), data_url.clone());
+                        }
+
+                        // Phase 1 fast render: push the sanitized Canvas immediately so even large
+                        // 24-min Canvases appear on screen right away instead of blocking on hydration!
+                        self.state
+                            .file_contents
+                            .insert(file_id.to_owned(), content.clone());
+                        self.push_file_tab_snapshot(file_id);
+
+                        // Phase 2 bounded progressive hydration (stops immediately on HTTP 429 / auth expiry).
+                        for rid in missing_linked_ids.into_iter().take(8) {
+                            match slack_api::fetch_file_info(
+                                ws_host.as_deref(),
+                                &rid,
+                                &self.state.persisted.users,
+                            ) {
+                                Ok(f) => {
+                                    self.state.upsert_files(vec![f.clone()]);
+                                    content.linked_files.insert(
+                                        rid,
+                                        crate::model::LinkedFileRef {
+                                            id: f.id,
+                                            title: f.title,
+                                            is_canvas: f.is_canvas,
+                                            permalink: f.permalink,
+                                        },
+                                    );
+                                }
+                                Err(SlackApiError::RateLimited { .. }) => break,
+                                Err(err) if err.is_auth_expired() => break,
+                                Err(_) => {}
                             }
                         }
 
@@ -4058,7 +4097,7 @@ impl SlackPlugin {
                             content.cover_image_data_url = Some(data_url);
                         }
 
-                        // Resolve Canvas author + `@U...` mentions via `users.info` so owners render as real names.
+                        // Resolve Canvas author + `@U...` mentions via `users.info` (capped at 8 calls).
                         let mut mention_uids = slack_files::extract_canvas_user_ids(&clean_html);
                         if !file.user_id.is_empty()
                             && !mention_uids.iter().any(|u| u == &file.user_id)
@@ -4067,15 +4106,17 @@ impl SlackPlugin {
                         }
                         let mut fetched_users = 0usize;
                         for uid in mention_uids {
-                            if self.state.persisted.users.contains_key(&uid) || fetched_users >= 15
-                            {
+                            if self.state.persisted.users.contains_key(&uid) || fetched_users >= 8 {
                                 continue;
                             }
                             fetched_users += 1;
-                            if let Ok(profile) =
-                                slack_api::fetch_user_info(ws_host.as_deref(), &uid)
-                            {
-                                self.state.persisted.users.insert(uid, profile);
+                            match slack_api::fetch_user_info(ws_host.as_deref(), &uid) {
+                                Ok(profile) => {
+                                    self.state.persisted.users.insert(uid, profile);
+                                }
+                                Err(SlackApiError::RateLimited { .. }) => break,
+                                Err(err) if err.is_auth_expired() => break,
+                                Err(_) => {}
                             }
                         }
                         if !file.user_id.is_empty()
@@ -4085,10 +4126,10 @@ impl SlackPlugin {
                             stored.author_name = author.display_name.clone();
                         }
 
-                        // Hydrate inline `<img>` assets from Slack hosts into CSP-safe `data:` URLs.
+                        // Hydrate inline `<img>` assets from Slack hosts into CSP-safe `data:` URLs (max 6).
                         for img_url in slack_files::extract_canvas_image_urls(&clean_html)
                             .into_iter()
-                            .take(12)
+                            .take(6)
                         {
                             if let Some(data_url) = slack_api::fetch_slack_asset_data_url(&img_url)
                             {
@@ -4096,7 +4137,7 @@ impl SlackPlugin {
                             }
                         }
 
-                        // Hydrate custom workspace emojis (e.g. `:mai:`) referenced in title, body, or linked titles.
+                        // Hydrate uncached custom workspace emojis referenced in title/body/linked titles.
                         let mut emoji_scan =
                             String::with_capacity(file.title.len() + clean_html.len() + 256);
                         emoji_scan.push_str(&file.title);
@@ -4107,7 +4148,11 @@ impl SlackPlugin {
                         }
                         emoji_scan.push_str(&clean_html);
                         let emoji_names = slack_files::extract_custom_emoji_names(&emoji_scan);
-                        if !emoji_names.is_empty() {
+                        let missing_emojis: Vec<String> = emoji_names
+                            .into_iter()
+                            .filter(|n| !self.state.custom_emoji_data_urls.contains_key(n))
+                            .collect();
+                        if !missing_emojis.is_empty() {
                             if !self.state.custom_emojis_fetched {
                                 self.state.custom_emojis_fetched = true;
                                 if let Ok(map) = slack_api::list_custom_emojis(ws_host.as_deref()) {
@@ -4115,12 +4160,11 @@ impl SlackPlugin {
                                 }
                             }
                             let mut fetched_emojis = 0usize;
-                            for name in emoji_names {
-                                if let Some(cached) = self.state.custom_emoji_data_urls.get(&name) {
-                                    content.custom_emojis.insert(name, cached.clone());
-                                } else if fetched_emojis < 16
-                                    && let Some(url) =
-                                        self.state.custom_emoji_urls.get(&name).cloned()
+                            for name in missing_emojis {
+                                if fetched_emojis >= 10 {
+                                    break;
+                                }
+                                if let Some(url) = self.state.custom_emoji_urls.get(&name).cloned()
                                 {
                                     fetched_emojis += 1;
                                     if let Some(data_url) =
@@ -4184,6 +4228,7 @@ impl SlackPlugin {
         }
 
         self.state.file_contents.insert(file_id.to_owned(), content);
+        self.state.save_file_cache();
         self.state.save();
     }
 
@@ -4324,8 +4369,18 @@ impl SlackPlugin {
         match cmd {
             FileTabCommand::Ready => {
                 self.state.open_file_tabs.insert(file_id.to_owned());
-                self.load_file_content(file_id, false);
+                // Cache-first: ALWAYS push the cached snapshot immediately (instant open from
+                // `files_cache.json` or memory, zero blocking on "Loading Slack Canvas / File…").
                 self.push_file_tab_snapshot(file_id);
+                if !self
+                    .state
+                    .file_contents
+                    .get(file_id)
+                    .is_some_and(|c| c.loaded)
+                {
+                    self.load_file_content(file_id, false);
+                    self.push_file_tab_snapshot(file_id);
+                }
             }
             FileTabCommand::Refresh => {
                 self.load_file_content(file_id, true);
@@ -4394,6 +4449,7 @@ impl SlackPlugin {
                         ..CachedFileContent::default()
                     },
                 );
+                self.state.save_file_cache();
                 self.state.save();
                 let _ = host::post_tab_message(
                     FILE_TAB_ID,

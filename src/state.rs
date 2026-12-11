@@ -20,6 +20,10 @@ use std::collections::{BTreeMap, BTreeSet};
 const STORAGE_STATE_KEY: &str = "slack.state.v1";
 const AVATAR_CACHE_FILENAME: &str = "avatars.json";
 const THUMB_CACHE_FILENAME: &str = "thumbs.json";
+const FILE_CACHE_FILENAME: &str = "files_cache.json";
+const MAX_CACHED_FILE_CONTENTS: usize = 24;
+const MAX_CACHED_CUSTOM_EMOJIS: usize = 120;
+const MAX_PERSISTED_MEDIA_DATA_URL_BYTES: usize = 512 * 1024;
 const MAX_CACHED_AVATARS: usize = 300;
 const MAX_CACHED_THUMBS: usize = 50;
 const MAX_CACHED_MESSAGES_PER_KEY: usize = 120;
@@ -79,20 +83,40 @@ pub struct PersistedState {
     pub messages: BTreeMap<String, Vec<Message>>,
 }
 
-/// In-memory loaded content for an open Slack Canvas or File editor tab.
-#[derive(Clone, Debug, Default)]
+/// Loaded content for an open Slack Canvas or File editor tab (cached in memory and persisted
+/// to `plugin_dir/files_cache.json` so previously opened Canvases render instantaneously).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CachedFileContent {
+    #[serde(default)]
     pub content_html: Option<String>,
+    #[serde(default)]
     pub content_markdown: Option<String>,
+    #[serde(default)]
     pub content_code: Option<String>,
+    #[serde(default)]
     pub media_data_url: Option<String>,
+    #[serde(default)]
     pub cover_image_data_url: Option<String>,
+    #[serde(default)]
     pub inline_images: BTreeMap<String, String>,
+    #[serde(default)]
     pub linked_files: BTreeMap<String, crate::model::LinkedFileRef>,
+    #[serde(default)]
     pub custom_emojis: BTreeMap<String, String>,
+    #[serde(default)]
     pub missing_scope: Option<String>,
+    #[serde(default)]
     pub last_error: Option<String>,
+    #[serde(default)]
     pub loaded: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct PersistedFileCache {
+    #[serde(default)]
+    files: BTreeMap<String, CachedFileContent>,
+    #[serde(default)]
+    custom_emojis: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -155,6 +179,7 @@ impl SlackState {
         }
         self.load_avatar_cache();
         self.load_thumb_cache();
+        self.load_file_cache();
         if self.persisted.demo_mode {
             self.sync_mode = SyncMode::Demo;
         } else if host::secret_is_set(crate::slack_api::SECRET_USER_TOKEN) {
@@ -211,6 +236,88 @@ impl SlackState {
             {
                 self.thumb_cache = map;
             }
+        }
+    }
+
+    pub fn load_file_cache(&mut self) {
+        if let Ok(dir) = host::fs::plugin_dir() {
+            let path = format!("{}/{FILE_CACHE_FILENAME}", dir.trim_end_matches('/'));
+            if let Ok(raw) = host::fs::read_file(&path)
+                && let Ok(parsed) = serde_json::from_str::<PersistedFileCache>(&raw)
+            {
+                for (id, content) in parsed.files {
+                    if content.loaded
+                        && content.last_error.is_none()
+                        && content.missing_scope.is_none()
+                    {
+                        self.file_contents.insert(id, content);
+                    }
+                }
+                for (name, data_url) in parsed.custom_emojis {
+                    self.custom_emoji_data_urls.insert(name, data_url);
+                }
+            }
+        }
+    }
+
+    pub fn save_file_cache(&self) {
+        let Ok(dir) = host::fs::plugin_dir() else {
+            return;
+        };
+        let path = format!("{}/{FILE_CACHE_FILENAME}", dir.trim_end_matches('/'));
+        // Prioritize recently viewed files and skip oversized binary media blobs.
+        let mut ranked_ids: Vec<(String, i64)> = self
+            .file_contents
+            .iter()
+            .filter(|(_, c)| {
+                c.loaded
+                    && c.last_error.is_none()
+                    && c.missing_scope.is_none()
+                    && (c.content_html.is_some()
+                        || c.content_markdown.is_some()
+                        || c.content_code.is_some()
+                        || c.media_data_url
+                            .as_ref()
+                            .is_some_and(|m| m.len() <= MAX_PERSISTED_MEDIA_DATA_URL_BYTES))
+            })
+            .map(|(id, _)| {
+                let ts = self
+                    .persisted
+                    .files
+                    .get(id)
+                    .map(|f| f.last_viewed_at.unwrap_or(f.updated.max(f.created)))
+                    .unwrap_or(0);
+                (id.clone(), ts)
+            })
+            .collect();
+        ranked_ids.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+        let mut files = BTreeMap::new();
+        for (id, _) in ranked_ids.into_iter().take(MAX_CACHED_FILE_CONTENTS) {
+            if let Some(c) = self.file_contents.get(&id) {
+                let mut cloned = c.clone();
+                if cloned
+                    .media_data_url
+                    .as_ref()
+                    .is_some_and(|m| m.len() > MAX_PERSISTED_MEDIA_DATA_URL_BYTES)
+                {
+                    cloned.media_data_url = None;
+                }
+                files.insert(id, cloned);
+            }
+        }
+        let custom_emojis: BTreeMap<String, String> = self
+            .custom_emoji_data_urls
+            .iter()
+            .take(MAX_CACHED_CUSTOM_EMOJIS)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let payload = PersistedFileCache {
+            files,
+            custom_emojis,
+        };
+        if let Ok(raw) = serde_json::to_string(&payload) {
+            let _ = host::fs::write_file(&path, &raw);
         }
     }
 
