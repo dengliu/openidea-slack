@@ -336,11 +336,19 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
 
     await user.hover(nav);
     expect(nav).toHaveAttribute("data-expanded", "true");
+    // Clicking a heading inside a table must scroll `.file-tab-body` directly via scrollTo (not get trapped in table overflow).
+    const scroller = document.querySelector(".file-tab-body") as HTMLElement;
+    const scrollCalls: ScrollToOptions[] = [];
+    scroller.scrollTo = ((opts: ScrollToOptions) => {
+      scrollCalls.push(opts);
+    }) as typeof scroller.scrollTo;
+    await user.click(screen.getByTitle("Table subheading ignored for TOC"));
+    expect(scrollCalls.length).toBe(1);
+    expect(nav).toHaveAttribute("data-expanded", "false");
+
     await user.click(screen.getByTitle("Jump to Linear Support Requests"));
     const updatedTicks = nav.querySelectorAll(".canvas-outline-tick");
     expect(updatedTicks[0]).toHaveClass("passed");
     expect(updatedTicks[updatedTicks.length - 1]).toHaveClass("active");
-    await user.unhover(nav);
-    expect(nav).toHaveAttribute("data-expanded", "false");
   });
 });

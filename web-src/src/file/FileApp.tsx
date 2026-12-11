@@ -237,28 +237,27 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
     let rafId: number | null = null;
     const computeActive = () => {
       rafId = null;
-      const headings = Array.from(root.querySelectorAll<HTMLElement>("[data-outline-idx], h1, h2, h3, h4"));
-      if (headings.length === 0) return;
+      const headings = Array.from(root.querySelectorAll<HTMLElement>("[data-outline-idx]"));
+      const list = headings.length > 0 ? headings : Array.from(root.querySelectorAll<HTMLElement>("h1, h2, h3, h4"));
+      if (list.length === 0) return;
       if (scroller.scrollTop <= 4) {
         setActiveOutlineIdx(0);
         return;
       }
       const scrollerRect = scroller.getBoundingClientRect();
       // If scrolled to the very bottom, mark the final heading active.
-      if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8 && scroller.scrollTop > 0) {
+      if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8) {
         setActiveOutlineIdx(outline.length - 1);
         return;
       }
-      const threshold = scrollerRect.top + 96;
+      const threshold = scrollerRect.top + 88;
       let current = 0;
-      for (let i = 0; i < headings.length; i++) {
-        const el = headings[i]!;
+      for (let i = 0; i < list.length; i++) {
+        const el = list[i]!;
         const idxAttr = el.getAttribute("data-outline-idx");
         const idx = idxAttr !== null ? Number(idxAttr) : i;
         if (el.getBoundingClientRect().top <= threshold) {
           current = Number.isFinite(idx) ? idx : i;
-        } else {
-          break;
         }
       }
       setActiveOutlineIdx(Math.max(0, Math.min(outline.length - 1, current)));
@@ -275,7 +274,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
       scroller.removeEventListener("scroll", onScroll);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
-  }, [outline, snapshot?.file.id]);
+  }, [outline, snapshot?.file.id, snapshot?.loading, editing]);
 
   // Center the active heading inside the unfolded TOC popover when hovering.
   useEffect(() => {
@@ -287,11 +286,21 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
 
   const jumpToHeading = (headingIndex: number) => {
     const root = docBodyRef.current;
+    const scroller = scrollBodyRef.current;
     if (!root) return;
     setActiveOutlineIdx(headingIndex);
-    const byAttr = root.querySelector(`[data-outline-idx="${headingIndex}"]`);
-    const target = byAttr ?? root.querySelectorAll("h1, h2, h3, h4")[headingIndex];
-    target?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    setOutlineExpanded(false);
+    const byAttr = root.querySelector<HTMLElement>(`[data-outline-idx="${headingIndex}"]`);
+    const target = byAttr ?? root.querySelectorAll<HTMLElement>("h1, h2, h3, h4")[headingIndex];
+    if (!target) return;
+    if (scroller && typeof scroller.scrollTo === "function") {
+      const scrollerRect = scroller.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const nextTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - 16);
+      scroller.scrollTo({ top: nextTop, behavior: "smooth" });
+    } else {
+      target.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    }
   };
 
   if (!snapshot) {
@@ -483,6 +492,60 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
         </div>
       )}
 
+      <div className="file-tab-stage">
+        {!snapshot.loading && !editing && (snapshot.contentHtml || snapshot.contentMarkdown) && outline.length > 1 && (
+          <nav
+            className={`canvas-outline-dock ${outlineExpanded ? "expanded" : ""}`}
+            aria-label="Document outline"
+            data-expanded={outlineExpanded ? "true" : "false"}
+            onMouseEnter={() => setOutlineExpanded(true)}
+            onMouseLeave={() => setOutlineExpanded(false)}
+            onFocus={() => setOutlineExpanded(true)}
+            onBlur={(e) => {
+              if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                setOutlineExpanded(false);
+              }
+            }}
+          >
+            <div className="canvas-outline-rail" aria-hidden="true">
+              {outline.map((h) => {
+                const stateCls =
+                  h.index === activeOutlineIdx
+                    ? "active"
+                    : h.index < activeOutlineIdx
+                      ? "passed"
+                      : "upcoming";
+                return (
+                  <span
+                    key={`tick-${h.index}`}
+                    className={`canvas-outline-tick level-${h.level} ${stateCls}`}
+                  />
+                );
+              })}
+            </div>
+            <div className="canvas-outline-popover" ref={outlinePopoverRef}>
+              {outline.map((h) => (
+                <button
+                  key={`${h.index}:${h.text}`}
+                  type="button"
+                  className={`canvas-outline-item level-${h.level} ${
+                    h.index === activeOutlineIdx
+                      ? "active"
+                      : h.index < activeOutlineIdx
+                        ? "passed"
+                        : ""
+                  }`}
+                  aria-current={h.index === activeOutlineIdx ? "location" : undefined}
+                  title={h.text}
+                  onClick={() => jumpToHeading(h.index)}
+                >
+                  <EmojiText text={h.text} customEmojis={snapshot.customEmojis} />
+                </button>
+              ))}
+            </div>
+          </nav>
+        )}
+
       <div className="file-tab-body" ref={scrollBodyRef}>
         {snapshot.loading ? (
           <div className="empty-state">Loading {file.isCanvas ? "Canvas" : "file"} content…</div>
@@ -518,58 +581,6 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
           </div>
         ) : snapshot.contentHtml || snapshot.contentMarkdown ? (
           <div className="canvas-layout">
-            {outline.length > 1 && (
-              <nav
-                className={`canvas-outline-dock ${outlineExpanded ? "expanded" : ""}`}
-                aria-label="Document outline"
-                data-expanded={outlineExpanded ? "true" : "false"}
-                onMouseEnter={() => setOutlineExpanded(true)}
-                onMouseLeave={() => setOutlineExpanded(false)}
-                onFocus={() => setOutlineExpanded(true)}
-                onBlur={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setOutlineExpanded(false);
-                  }
-                }}
-              >
-                <div className="canvas-outline-rail" aria-hidden="true">
-                  {outline.map((h) => {
-                    const stateCls =
-                      h.index === activeOutlineIdx
-                        ? "active"
-                        : h.index < activeOutlineIdx
-                          ? "passed"
-                          : "upcoming";
-                    return (
-                      <span
-                        key={`tick-${h.index}`}
-                        className={`canvas-outline-tick level-${h.level} ${stateCls}`}
-                      />
-                    );
-                  })}
-                </div>
-                <div className="canvas-outline-popover" ref={outlinePopoverRef}>
-                  {outline.map((h) => (
-                    <button
-                      key={`${h.index}:${h.text}`}
-                      type="button"
-                      className={`canvas-outline-item level-${h.level} ${
-                        h.index === activeOutlineIdx
-                          ? "active"
-                          : h.index < activeOutlineIdx
-                            ? "passed"
-                            : ""
-                      }`}
-                      aria-current={h.index === activeOutlineIdx ? "location" : undefined}
-                      title={h.text}
-                      onClick={() => jumpToHeading(h.index)}
-                    >
-                      <EmojiText text={h.text} customEmojis={snapshot.customEmojis} />
-                    </button>
-                  ))}
-                </div>
-              </nav>
-            )}
             <div className="canvas-main-col">
               {snapshot.coverImageDataUrl && (
                 <div className="canvas-cover-wrap">
@@ -651,6 +662,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
             )}
           </div>
         )}
+      </div>
       </div>
     </div>
   );
