@@ -8891,3 +8891,115 @@ fn scenario_46_reaction_hover_users_backfill_and_rtm_tracking() {
         Some("Haram Kim")
     );
 }
+
+#[test]
+fn scenario_native_canvas_chat_preview_dedup_and_enrichment() {
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-cvp");
+    host.set_secret("slack_desktop_token", "xoxc-cvp");
+    host.set_secret("slack_cookie_d", "xoxd-cvp");
+    slack_api::set_desktop_api_preferred(true);
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_RFC", "name": "hpc-rfcs", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [{
+                    "ts": "1765900005.000100",
+                    "user": "U_DANIEL",
+                    "text": "RFC: F0CS1554Y8Z proposes a grouping, comments please.",
+                    "attachments": [{
+                        "from_url": "https://microsoft-ai.enterprise.slack.com/docs/E06TQF57079/F0CS1554Y8Z",
+                        "title": "mstreamer NodeCondition grouping proposal",
+                        "text": "mstreamer NodeCondition grouping proposal"
+                    }],
+                    "files": [{
+                        "id": "F0CS1554Y8Z",
+                        "filetype": "quip",
+                        "pretty_type": "Canvas",
+                        "mimetype": "application/vnd.slack-docs",
+                        "size": 24576,
+                        "permalink": "https://microsoft-ai.enterprise.slack.com/docs/E06TQF57079/F0CS1554Y8Z"
+                    }]
+                }]
+            })));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F0CS1554Y8Z",
+                    "title": "mstreamer NodeCondition grouping proposal",
+                    "name": "mstreamer.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F0CS1554Y8Z/canvas",
+                    "permalink": "https://microsoft-ai.enterprise.slack.com/docs/E06TQF57079/F0CS1554Y8Z"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T1-F0CS1554Y8Z/canvas") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: b"<div class=\"quip-canvas-content\"><h1>mstreamer NodeCondition grouping proposal</h1><p>Related: assessments.</p><h2>Why</h2><p>Every GPU node carries <code>Mstreamer*</code> NodeConditions.</p></div>".to_vec(),
+            });
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    let key = ConversationKey::channel("C_RFC", false);
+    plugin
+        .open_conversation_tab(&key, true, false, &inv)
+        .unwrap();
+
+    // 1. Duplicate URL unfurl + generic `Slack Canvas` file entry collapse into ONE Canvas card with the real title!
+    let snap = plugin.state.tab_snapshot(&key);
+    assert_eq!(snap.messages[0].attachments.len(), 1);
+    let att = &snap.messages[0].attachments[0];
+    assert_eq!(att.file_id.as_deref(), Some("F0CS1554Y8Z"));
+    assert_eq!(
+        att.title.as_deref(),
+        Some("mstreamer NodeCondition grouping proposal")
+    );
+    assert!(
+        att.text.is_none(),
+        "redundant title-echo text should be dropped"
+    );
+
+    // 2. Draining background enrichment fetches the Canvas HTML and hydrates `canvas_preview_markdown`
+    //    (with duplicate leading `# <title>` heading stripped)!
+    plugin.drain_enrichment_batch(8);
+    let hydrated = plugin.state.tab_snapshot(&key);
+    let preview_md = hydrated.messages[0].attachments[0]
+        .canvas_preview_markdown
+        .as_deref()
+        .expect("expected hydrated canvas_preview_markdown");
+    assert!(!preview_md.starts_with("# mstreamer NodeCondition grouping proposal"));
+    assert!(preview_md.contains("Why"));
+    assert!(preview_md.contains("`Mstreamer*`"));
+
+    slack_api::set_desktop_api_preferred(false);
+}

@@ -7,11 +7,81 @@
 import type { ReactNode } from "react";
 import { resolveEmojiToken } from "./emoji";
 
+export interface InlineFileRef {
+  title: string;
+  url?: string;
+  isCanvas?: boolean;
+}
+
 export interface MarkdownProps {
   text: string;
   users: Record<string, string>;
   customEmojis?: Record<string, string>;
+  fileLinks?: Record<string, InlineFileRef>;
   onOpenUrl?: (url: string) => void;
+  onOpenFile?: (fileId: string, url?: string) => void;
+}
+
+function parseSlackCanvasUrlId(url: string): string | null {
+  try {
+    const u = new URL(url);
+    const host = u.hostname.toLowerCase();
+    if (!(host === "slack.com" || host.endsWith(".slack.com"))) return null;
+    const segs = u.pathname.split("/").filter(Boolean);
+    if (segs[0] === "docs" || segs[0] === "canvas") {
+      const id = segs.slice(1).find((s) => /^F[A-Z0-9]{6,20}$/.test(s));
+      return id ?? null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function renderPlainWithFileRefs(
+  raw: string,
+  fileLinks: Record<string, InlineFileRef> | undefined,
+  onOpenFile: ((fileId: string, url?: string) => void) | undefined,
+  onOpenUrl: ((url: string) => void) | undefined,
+  keyPrefix: string,
+): ReactNode[] {
+  const decoded = decodeHtmlEntities(raw);
+  if (!fileLinks || Object.keys(fileLinks).length === 0) {
+    return [decoded];
+  }
+  const re = /\b(F[A-Z0-9]{6,20})\b/g;
+  const out: ReactNode[] = [];
+  let last = 0;
+  let idx = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(decoded)) !== null) {
+    const fid = m[1]!;
+    const ref = fileLinks[fid];
+    if (!ref) continue;
+    if (m.index > last) out.push(decoded.slice(last, m.index));
+    out.push(
+      <button
+        key={`${keyPrefix}-fref-${idx++}`}
+        type="button"
+        className="md-canvas-pill"
+        title={ref.title}
+        onClick={(e) => {
+          e.stopPropagation();
+          if (onOpenFile) {
+            onOpenFile(fid, ref.url);
+          } else if (ref.url) {
+            onOpenUrl?.(ref.url);
+          }
+        }}
+      >
+        {ref.title}
+      </button>,
+    );
+    last = m.index + fid.length;
+  }
+  if (last === 0) return [decoded];
+  if (last < decoded.length) out.push(decoded.slice(last));
+  return out;
 }
 
 type BlockNode =
@@ -180,6 +250,8 @@ function renderInline(
   keyPrefix = "in",
   depth = 0,
   customEmojis?: Record<string, string>,
+  fileLinks?: Record<string, InlineFileRef>,
+  onOpenFile?: (fileId: string, url?: string) => void,
 ): ReactNode[] {
   if (depth > 4) return [decodeHtmlEntities(text)];
   const nodes: ReactNode[] = [];
@@ -190,7 +262,15 @@ function renderInline(
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     if (m.index > lastIndex) {
-      nodes.push(decodeHtmlEntities(text.slice(lastIndex, m.index)));
+      nodes.push(
+        ...renderPlainWithFileRefs(
+          text.slice(lastIndex, m.index),
+          fileLinks,
+          onOpenFile,
+          onOpenUrl,
+          `${keyPrefix}-p${tokenIdx}`,
+        ),
+      );
     }
     const key = `${keyPrefix}-${tokenIdx++}`;
     const full = m[0];
@@ -242,26 +322,34 @@ function renderInline(
       const inner = full.slice(1, -1);
       const pipe = inner.indexOf("|");
       const url = pipe >= 0 ? inner.slice(0, pipe) : inner;
-      const label = pipe >= 0 ? decodeHtmlEntities(inner.slice(pipe + 1)) : url;
-      nodes.push(
-        <a
-          key={key}
-          className="md-link"
-          href={url}
-          title={url}
-          onClick={(e) => {
-            e.preventDefault();
-            onOpenUrl?.(url);
-          }}
-        >
-          {label}
-        </a>,
-      );
-    } else if (m[7]) {
-      // Standard Markdown link ([label](https://...))
-      const lm = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(full);
-      if (lm) {
-        const [, label, url] = lm;
+      const rawLabel = pipe >= 0 ? decodeHtmlEntities(inner.slice(pipe + 1)) : url;
+      const canvasId = parseSlackCanvasUrlId(url);
+      if (canvasId && (fileLinks?.[canvasId] || onOpenFile)) {
+        const ref = fileLinks?.[canvasId];
+        const useTitle =
+          rawLabel === url ||
+          rawLabel === canvasId ||
+          /^F[A-Z0-9]{6,20}$/.test(rawLabel.trim());
+        const displayLabel = useTitle && ref?.title ? ref.title : rawLabel;
+        nodes.push(
+          <button
+            key={key}
+            type="button"
+            className="md-canvas-pill"
+            title={displayLabel}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onOpenFile) {
+                onOpenFile(canvasId, url);
+              } else {
+                onOpenUrl?.(url);
+              }
+            }}
+          >
+            {displayLabel}
+          </button>,
+        );
+      } else {
         nodes.push(
           <a
             key={key}
@@ -270,12 +358,56 @@ function renderInline(
             title={url}
             onClick={(e) => {
               e.preventDefault();
-              onOpenUrl?.(url!);
+              e.stopPropagation();
+              onOpenUrl?.(url);
             }}
           >
-            {decodeHtmlEntities(label!)}
+            {rawLabel}
           </a>,
         );
+      }
+    } else if (m[7]) {
+      // Standard Markdown link ([label](https://...))
+      const lm = /^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/.exec(full);
+      if (lm) {
+        const [, label, url] = lm;
+        const canvasId = parseSlackCanvasUrlId(url!);
+        if (canvasId && onOpenFile) {
+          const decoded = decodeHtmlEntities(label!);
+          const ref = fileLinks?.[canvasId];
+          const displayLabel =
+            (decoded === canvasId || decoded === url) && ref?.title ? ref.title : decoded;
+          nodes.push(
+            <button
+              key={key}
+              type="button"
+              className="md-canvas-pill"
+              title={displayLabel}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenFile(canvasId, url!);
+              }}
+            >
+              {displayLabel}
+            </button>,
+          );
+        } else {
+          nodes.push(
+            <a
+              key={key}
+              className="md-link"
+              href={url}
+              title={url}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onOpenUrl?.(url!);
+              }}
+            >
+              {decodeHtmlEntities(label!)}
+            </a>,
+          );
+        }
       } else {
         nodes.push(decodeHtmlEntities(full));
       }
@@ -283,54 +415,78 @@ function renderInline(
       // Bare URL
       const url = full.replace(/[.,!?;:]+$/, "");
       const trailing = full.slice(url.length);
-      nodes.push(
-        <a
-          key={key}
-          className="md-link"
-          href={url}
-          title={url}
-          onClick={(e) => {
-            e.preventDefault();
-            onOpenUrl?.(url);
-          }}
-        >
-          {url}
-        </a>,
-      );
+      const canvasId = parseSlackCanvasUrlId(url);
+      if (canvasId && (fileLinks?.[canvasId] || onOpenFile)) {
+        const displayLabel = fileLinks?.[canvasId]?.title || url;
+        nodes.push(
+          <button
+            key={key}
+            type="button"
+            className="md-canvas-pill"
+            title={displayLabel}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (onOpenFile) {
+                onOpenFile(canvasId, url);
+              } else {
+                onOpenUrl?.(url);
+              }
+            }}
+          >
+            {displayLabel}
+          </button>,
+        );
+      } else {
+        nodes.push(
+          <a
+            key={key}
+            className="md-link"
+            href={url}
+            title={url}
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onOpenUrl?.(url);
+            }}
+          >
+            {url}
+          </a>,
+        );
+      }
       if (trailing) nodes.push(trailing);
     } else if (m[9]) {
       // Markdown **bold**
       nodes.push(
         <strong key={key}>
-          {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1, customEmojis)}
+          {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1, customEmojis, fileLinks, onOpenFile)}
         </strong>,
       );
     } else if (m[10]) {
       // Slack *bold*
       nodes.push(
         <strong key={key}>
-          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
+          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis, fileLinks, onOpenFile)}
         </strong>,
       );
     } else if (m[11]) {
       // Italic _text_
       nodes.push(
         <em key={key}>
-          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
+          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis, fileLinks, onOpenFile)}
         </em>,
       );
     } else if (m[12]) {
       // Markdown ~~strike~~
       nodes.push(
         <del key={key}>
-          {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1, customEmojis)}
+          {renderInline(full.slice(2, -2), users, onOpenUrl, key, depth + 1, customEmojis, fileLinks, onOpenFile)}
         </del>,
       );
     } else if (m[13]) {
       // Slack ~strike~
       nodes.push(
         <del key={key}>
-          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis)}
+          {renderInline(full.slice(1, -1), users, onOpenUrl, key, depth + 1, customEmojis, fileLinks, onOpenFile)}
         </del>,
       );
     } else if (m[14]) {
@@ -361,7 +517,15 @@ function renderInline(
   }
 
   if (lastIndex < text.length) {
-    nodes.push(decodeHtmlEntities(text.slice(lastIndex)));
+    nodes.push(
+      ...renderPlainWithFileRefs(
+        text.slice(lastIndex),
+        fileLinks,
+        onOpenFile,
+        onOpenUrl,
+        `${keyPrefix}-tail`,
+      ),
+    );
   }
   return nodes;
 }
@@ -371,21 +535,35 @@ function renderInline(
  * emojis, and HTML entities) while preserving explicit `\n` line breaks — ideal for channel
  * topics and header subtitles.
  */
-export function SlackInlineText({ text, users, customEmojis, onOpenUrl }: MarkdownProps) {
+export function SlackInlineText({
+  text,
+  users,
+  customEmojis,
+  fileLinks,
+  onOpenUrl,
+  onOpenFile,
+}: MarkdownProps) {
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
   return (
     <>
       {lines.map((line, i) => (
         <span key={i}>
           {i > 0 && <br />}
-          {renderInline(line, users, onOpenUrl, `inl-${i}`, 0, customEmojis)}
+          {renderInline(line, users, onOpenUrl, `inl-${i}`, 0, customEmojis, fileLinks, onOpenFile)}
         </span>
       ))}
     </>
   );
 }
 
-export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: MarkdownProps) {
+export function SlackMarkdown({
+  text,
+  users,
+  customEmojis,
+  fileLinks,
+  onOpenUrl,
+  onOpenFile,
+}: MarkdownProps) {
   const blocks = parseMarkdownBlocks(text);
 
   return (
@@ -412,7 +590,16 @@ export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: Markdown
               </div>
             );
           case "heading": {
-            const content = renderInline(block.text, users, onOpenUrl, key, 0, customEmojis);
+            const content = renderInline(
+              block.text,
+              users,
+              onOpenUrl,
+              key,
+              0,
+              customEmojis,
+              fileLinks,
+              onOpenFile,
+            );
             if (block.level === 1) return <h1 className="md-h1" key={key}>{content}</h1>;
             if (block.level === 2) return <h2 className="md-h2" key={key}>{content}</h2>;
             if (block.level === 3) return <h3 className="md-h3" key={key}>{content}</h3>;
@@ -424,7 +611,18 @@ export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: Markdown
             return (
               <blockquote className="md-quote" key={key}>
                 {block.lines.map((line, li) => (
-                  <div key={li}>{renderInline(line, users, onOpenUrl, `${key}-q-${li}`, 0, customEmojis)}</div>
+                  <div key={li}>
+                    {renderInline(
+                      line,
+                      users,
+                      onOpenUrl,
+                      `${key}-q-${li}`,
+                      0,
+                      customEmojis,
+                      fileLinks,
+                      onOpenFile,
+                    )}
+                  </div>
                 ))}
               </blockquote>
             );
@@ -436,7 +634,18 @@ export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: Markdown
                     {item.checked !== undefined && (
                       <input type="checkbox" checked={item.checked} readOnly tabIndex={-1} />
                     )}
-                    <span>{renderInline(item.text, users, onOpenUrl, `${key}-ul-${ii}`, 0, customEmojis)}</span>
+                    <span>
+                      {renderInline(
+                        item.text,
+                        users,
+                        onOpenUrl,
+                        `${key}-ul-${ii}`,
+                        0,
+                        customEmojis,
+                        fileLinks,
+                        onOpenFile,
+                      )}
+                    </span>
                   </li>
                 ))}
               </ul>
@@ -445,7 +654,18 @@ export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: Markdown
             return (
               <ol className="md-list md-ol" key={key}>
                 {block.items.map((item, ii) => (
-                  <li key={ii}>{renderInline(item, users, onOpenUrl, `${key}-ol-${ii}`, 0, customEmojis)}</li>
+                  <li key={ii}>
+                    {renderInline(
+                      item,
+                      users,
+                      onOpenUrl,
+                      `${key}-ol-${ii}`,
+                      0,
+                      customEmojis,
+                      fileLinks,
+                      onOpenFile,
+                    )}
+                  </li>
                 ))}
               </ol>
             );
@@ -456,7 +676,18 @@ export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: Markdown
                   <thead>
                     <tr>
                       {block.headers.map((h, hi) => (
-                        <th key={hi}>{renderInline(h, users, onOpenUrl, `${key}-th-${hi}`, 0, customEmojis)}</th>
+                        <th key={hi}>
+                          {renderInline(
+                            h,
+                            users,
+                            onOpenUrl,
+                            `${key}-th-${hi}`,
+                            0,
+                            customEmojis,
+                            fileLinks,
+                            onOpenFile,
+                          )}
+                        </th>
                       ))}
                     </tr>
                   </thead>
@@ -464,7 +695,18 @@ export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: Markdown
                     {block.rows.map((row, ri) => (
                       <tr key={ri}>
                         {block.headers.map((_, ci) => (
-                          <td key={ci}>{renderInline(row[ci] ?? "", users, onOpenUrl, `${key}-td-${ri}-${ci}`, 0, customEmojis)}</td>
+                          <td key={ci}>
+                            {renderInline(
+                              row[ci] ?? "",
+                              users,
+                              onOpenUrl,
+                              `${key}-td-${ri}-${ci}`,
+                              0,
+                              customEmojis,
+                              fileLinks,
+                              onOpenFile,
+                            )}
+                          </td>
                         ))}
                       </tr>
                     ))}
@@ -478,7 +720,16 @@ export function SlackMarkdown({ text, users, customEmojis, onOpenUrl }: Markdown
                 {block.lines.map((line, li) => (
                   <span key={li}>
                     {li > 0 && <br />}
-                    {renderInline(line, users, onOpenUrl, `${key}-p-${li}`, 0, customEmojis)}
+                    {renderInline(
+                      line,
+                      users,
+                      onOpenUrl,
+                      `${key}-p-${li}`,
+                      0,
+                      customEmojis,
+                      fileLinks,
+                      onOpenFile,
+                    )}
                   </span>
                 ))}
               </p>

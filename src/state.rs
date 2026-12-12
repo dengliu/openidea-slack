@@ -43,6 +43,7 @@ pub enum EnrichItem {
     Avatar(String),
     CustomEmoji(String),
     Thumb(String),
+    CanvasPreview(String),
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -222,6 +223,7 @@ pub struct SlackState {
     pub failed_user_lookups: BTreeMap<String, i64>,
     pub failed_emoji_lookups: BTreeMap<String, i64>,
     pub failed_thumb_lookups: BTreeMap<String, i64>,
+    pub failed_canvas_lookups: BTreeMap<String, i64>,
     pub last_error: Option<String>,
     pub auth_expired: bool,
     pub rate_limited_hint: Option<String>,
@@ -578,6 +580,37 @@ impl SlackState {
             && let Some(d) = self.thumb_cache.get(u)
         {
             att.image_data_url = Some(d.clone());
+        }
+        if let Some(fid) = crate::link_preview::canvas_file_id_of(att) {
+            att.is_file = true;
+            att.file_id = Some(fid.clone());
+            att.badge = Some("Canvas".into());
+            att.site_name = Some("Canvas".into());
+            if let Some(file) = self.persisted.files.get(&fid) {
+                let decoded_title = crate::slack_files::decode_html_entities(&file.title);
+                if !crate::link_preview::is_generic_canvas_title(&decoded_title)
+                    && att
+                        .title
+                        .as_deref()
+                        .is_none_or(crate::link_preview::is_generic_canvas_title)
+                {
+                    att.title = Some(decoded_title);
+                }
+                if att.url.is_empty()
+                    && let Some(perm) = file.permalink.as_ref()
+                {
+                    att.url = perm.clone();
+                }
+            }
+            if att.canvas_preview_markdown.is_none()
+                && let Some(md) = self
+                    .file_contents
+                    .get(&fid)
+                    .and_then(|c| c.content_markdown.as_deref())
+            {
+                att.canvas_preview_markdown =
+                    crate::link_preview::build_canvas_chat_excerpt(md, att.title.as_deref());
+            }
         }
     }
 
@@ -1227,6 +1260,12 @@ impl SlackState {
             .is_some_and(|&ts| now_sec.saturating_sub(ts) < NEGATIVE_CACHE_TTL_SEC)
     }
 
+    pub fn is_negatively_cached_canvas(&self, file_id: &str, now_sec: i64) -> bool {
+        self.failed_canvas_lookups
+            .get(file_id)
+            .is_some_and(|&ts| now_sec.saturating_sub(ts) < NEGATIVE_CACHE_TTL_SEC)
+    }
+
     /// Enqueues a single enrichment work item if not already cached, negatively cached, or queued.
     pub fn enqueue_enrich(&mut self, item: EnrichItem, tab_key: &str, now_sec: i64) -> bool {
         if self.enrich_queue.len() >= MAX_ENRICH_QUEUE_ITEMS {
@@ -1280,6 +1319,18 @@ impl SlackState {
                     return false;
                 }
             }
+            EnrichItem::CanvasPreview(file_id) => {
+                if file_id.is_empty()
+                    || self.is_negatively_cached_canvas(file_id, now_sec)
+                    || self
+                        .file_contents
+                        .get(file_id)
+                        .and_then(|c| c.content_markdown.as_deref())
+                        .is_some_and(|md| !md.trim().is_empty())
+                {
+                    return false;
+                }
+            }
         }
         if !self.enrich_queued.insert(item.clone()) {
             return false;
@@ -1298,6 +1349,7 @@ impl SlackState {
         self.failed_user_lookups.clear();
         self.failed_emoji_lookups.clear();
         self.failed_thumb_lookups.clear();
+        self.failed_canvas_lookups.clear();
     }
 
     /// Returns the oldest cached message timestamp (`ts`) for a conversation, if any.
@@ -2123,9 +2175,11 @@ impl SlackState {
             .cloned()
             .unwrap_or_default();
         for msg in &mut messages {
+            crate::link_preview::deduplicate_canvas_attachments(&mut msg.attachments);
             for att in &mut msg.attachments {
                 self.hydrate_preview_from_cache(att);
             }
+            crate::link_preview::deduplicate_canvas_attachments(&mut msg.attachments);
         }
 
         let users = self

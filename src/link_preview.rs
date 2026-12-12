@@ -251,6 +251,7 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 image_data_url: None,
                 is_file: false,
                 file_id: None,
+                canvas_preview_markdown: None,
                 is_slack_quote,
                 quote_channel_id,
                 quote_channel_name,
@@ -332,9 +333,9 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 site_name: pretty,
                 author_name: None,
                 badge,
-                fields,
+                fields: if is_canvas { Vec::new() } else { fields },
                 color,
-                footer: is_canvas.then(|| "Click to open in OpenIDEA tab".into()),
+                footer: None,
                 service_icon_url: None,
                 service_icon_data_url: None,
                 thumb_url: None,
@@ -348,7 +349,147 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
         }
     }
 
+    deduplicate_canvas_attachments(&mut out);
     out
+}
+
+/// Returns `true` when `title` is empty, generic (`"Slack Canvas"`, `"Canvas"`, `"Untitled"`),
+/// or a raw Slack file ID (`F0...`) that should be replaced by a real Canvas title when known.
+pub fn is_generic_canvas_title(title: &str) -> bool {
+    let t = title.trim();
+    t.is_empty()
+        || t.eq_ignore_ascii_case("slack canvas")
+        || t.eq_ignore_ascii_case("canvas")
+        || t.eq_ignore_ascii_case("untitled")
+        || t.eq_ignore_ascii_case("untitled canvas")
+        || crate::slack_files::is_slack_file_id(t)
+}
+
+/// Identifies the Slack Canvas file ID (`F...`) for an attachment representing a Canvas
+/// (either via explicit `file_id` + Canvas badge/site, or via a `/docs/` / `/canvas/` URL unfurl).
+pub fn canvas_file_id_of(att: &LinkPreview) -> Option<String> {
+    let is_canvas_url = att.url.contains("/docs/") || att.url.contains("/canvas/");
+    let is_canvas_badge =
+        att.badge.as_deref() == Some("Canvas") || att.site_name.as_deref() == Some("Canvas");
+    if let Some(fid) = att.file_id.as_deref().filter(|s| !s.is_empty())
+        && (is_canvas_badge || is_canvas_url)
+    {
+        return Some(fid.to_owned());
+    }
+    if is_canvas_url {
+        return crate::slack_files::parse_slack_file_url(&att.url);
+    }
+    None
+}
+
+/// Collapses duplicate URL unfurls and `files[]` entries for the same Slack Canvas into ONE
+/// clean native-Slack Canvas preview card, preserving the best non-generic title and rich excerpt.
+pub fn deduplicate_canvas_attachments(atts: &mut Vec<LinkPreview>) {
+    let mut merged: Vec<LinkPreview> = Vec::with_capacity(atts.len());
+    let mut canvas_slot: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+
+    for mut att in atts.drain(..) {
+        if let Some(fid) = canvas_file_id_of(&att) {
+            att.is_file = true;
+            att.file_id = Some(fid.clone());
+            att.badge = Some("Canvas".into());
+            att.site_name = Some("Canvas".into());
+            att.color = Some("#1d9bd1".into());
+            att.fields.clear();
+            att.footer = None;
+            if let (Some(t), Some(body)) = (att.title.as_deref(), att.text.as_deref())
+                && t.trim().eq_ignore_ascii_case(body.trim())
+            {
+                att.text = None;
+            }
+            if let Some(&slot) = canvas_slot.get(&fid) {
+                let existing = &mut merged[slot];
+                let existing_generic = existing
+                    .title
+                    .as_deref()
+                    .is_none_or(is_generic_canvas_title);
+                let incoming_good = att
+                    .title
+                    .as_deref()
+                    .is_some_and(|t| !is_generic_canvas_title(t));
+                if existing_generic && incoming_good {
+                    existing.title = att.title;
+                }
+                if existing.url.is_empty() && !att.url.is_empty() {
+                    existing.url = att.url;
+                }
+                if existing.canvas_preview_markdown.is_none()
+                    && att.canvas_preview_markdown.is_some()
+                {
+                    existing.canvas_preview_markdown = att.canvas_preview_markdown;
+                }
+                if existing.text.is_none() && att.text.is_some() {
+                    existing.text = att.text;
+                }
+                if existing.image_url.is_none() && att.image_url.is_some() {
+                    existing.image_url = att.image_url;
+                }
+                if existing.image_data_url.is_none() && att.image_data_url.is_some() {
+                    existing.image_data_url = att.image_data_url;
+                }
+                if let (Some(t), Some(body)) = (existing.title.as_deref(), existing.text.as_deref())
+                    && t.trim().eq_ignore_ascii_case(body.trim())
+                {
+                    existing.text = None;
+                }
+            } else {
+                canvas_slot.insert(fid, merged.len());
+                merged.push(att);
+            }
+        } else {
+            merged.push(att);
+        }
+    }
+    *atts = merged;
+}
+
+/// Builds a concise, formatted Markdown preview excerpt for a Canvas chat card, stripping a
+/// redundant leading `# <title>` heading so the title isn't repeated right beneath the card header.
+pub fn build_canvas_chat_excerpt(markdown: &str, title: Option<&str>) -> Option<String> {
+    let norm = |s: &str| {
+        s.trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches('*')
+            .to_ascii_lowercase()
+    };
+    let title_norm = title.map(norm).unwrap_or_default();
+    let mut lines: Vec<&str> = Vec::new();
+    let mut skipped_title = false;
+    let mut chars_acc = 0usize;
+    const MAX_PREVIEW_CHARS: usize = 1200;
+    const MAX_PREVIEW_LINES: usize = 24;
+
+    for raw_line in markdown.lines() {
+        let trimmed = raw_line.trim();
+        if lines.is_empty() && trimmed.is_empty() {
+            continue;
+        }
+        if !skipped_title && lines.is_empty() && trimmed.starts_with('#') {
+            let heading_norm = norm(trimmed);
+            if !title_norm.is_empty() && heading_norm == title_norm {
+                skipped_title = true;
+                continue;
+            }
+        }
+        if lines.len() >= MAX_PREVIEW_LINES {
+            break;
+        }
+        if chars_acc + trimmed.len() > MAX_PREVIEW_CHARS && !lines.is_empty() {
+            break;
+        }
+        chars_acc += trimmed.len() + 1;
+        lines.push(raw_line);
+    }
+
+    let joined = lines.join("\n").trim().to_owned();
+    (!joined.is_empty()).then_some(joined)
 }
 
 fn format_byte_size(bytes: u64) -> String {

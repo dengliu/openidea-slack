@@ -1,7 +1,13 @@
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Avatar } from "../shared/Avatar";
-import { CloseIcon, ExternalLinkIcon, LockIcon } from "../shared/icons";
-import { SlackInlineText } from "../shared/markdown";
+import {
+  CanvasIcon,
+  ChevronDownIcon,
+  CloseIcon,
+  ExternalLinkIcon,
+  LockIcon,
+} from "../shared/icons";
+import { SlackInlineText, SlackMarkdown } from "../shared/markdown";
 import type { LinkPreview, ProviderAuthState, UserView } from "../shared/types";
 
 function formatQuoteDate(ts?: string | null): string {
@@ -66,6 +72,7 @@ export function LinkPreviewCard({
   onCancelAuth,
   onCopyText,
 }: LinkPreviewCardProps) {
+  const [canvasCollapsed, setCanvasCollapsed] = useState(false);
   const accentColor = preview.color || undefined;
   const open = () => {
     if (preview.fileId && onOpenFile) {
@@ -74,6 +81,96 @@ export function LinkPreviewCard({
     }
     if (preview.url) onOpenUrl?.(preview.url);
   };
+
+  // Native Slack Desktop Canvas preview card (`Canvas ▾` + rounded card with sky-blue icon + rich excerpt).
+  const isCanvasCard = Boolean(
+    !preview.isSlackQuote &&
+      preview.fileId &&
+      (preview.badge === "Canvas" ||
+        preview.siteName === "Canvas" ||
+        /\/(?:docs|canvas)\//.test(preview.url || "")),
+  );
+  if (isCanvasCard) {
+    const title = preview.title || "Canvas";
+    const bodyMarkdown =
+      preview.canvasPreviewMarkdown?.trim() ||
+      (preview.text && preview.text.trim().toLowerCase() !== title.trim().toLowerCase()
+        ? preview.text.trim()
+        : null);
+    return (
+      <div className={`slack-canvas-wrap ${compact ? "compact" : ""}`}>
+        {!compact && (
+          <button
+            type="button"
+            className="slack-canvas-toggle"
+            aria-expanded={!canvasCollapsed}
+            onClick={() => setCanvasCollapsed((c) => !c)}
+          >
+            <span>Canvas</span>
+            <ChevronDownIcon
+              size={11}
+              style={{
+                transform: canvasCollapsed ? "rotate(-90deg)" : "none",
+                transition: "transform 120ms ease",
+              }}
+            />
+          </button>
+        )}
+        {!canvasCollapsed && (
+          <div
+            className="slack-canvas-card"
+            role="region"
+            aria-label={`Canvas preview: ${title}`}
+          >
+            {onDismiss && (
+              <button
+                type="button"
+                className="composer-unfurl-dismiss"
+                aria-label="Remove link preview"
+                title="Remove link preview (send without preview)"
+                onClick={onDismiss}
+              >
+                <CloseIcon size={10} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="slack-canvas-card-header"
+              title={`Open ${title} in OpenIDEA tab`}
+              onClick={open}
+            >
+              <span className="slack-canvas-card-icon" aria-hidden="true">
+                <CanvasIcon size={18} />
+              </span>
+              <span className="slack-canvas-card-titles">
+                <span className="slack-canvas-card-title">{title}</span>
+                <span className="slack-canvas-card-subtitle">Canvas</span>
+              </span>
+            </button>
+            {bodyMarkdown && (
+              <div
+                className="slack-canvas-card-body"
+                onClick={(e) => {
+                  const target = e.target as HTMLElement | null;
+                  if (target?.closest("a, button")) return;
+                  open();
+                }}
+              >
+                <SlackMarkdown
+                  text={bodyMarkdown}
+                  users={users}
+                  customEmojis={customEmojis}
+                  onOpenUrl={onOpenUrl}
+                  onOpenFile={onOpenFile}
+                />
+                <div className="slack-canvas-card-fade" aria-hidden="true" />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  }
 
   // Native Slack Desktop quoted message / thread permalink card.
   if (preview.isSlackQuote) {

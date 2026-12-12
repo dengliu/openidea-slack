@@ -2490,6 +2490,153 @@ textarea:focus-visible {
   max-height: 110px;
 }
 
+.md-canvas-pill {
+  display: inline;
+  padding: 1px 5px;
+  margin: 0 1px;
+  border: none;
+  border-radius: 4px;
+  background: color-mix(in srgb, #1d9bd1 15%, transparent);
+  color: #1264a3;
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  text-decoration: none;
+  vertical-align: baseline;
+}
+
+.md-canvas-pill:hover {
+  background: color-mix(in srgb, #1d9bd1 24%, transparent);
+  text-decoration: underline;
+}
+
+.slack-canvas-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-width: 560px;
+}
+
+.slack-canvas-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: flex-start;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.slack-canvas-toggle:hover {
+  color: var(--fg-strong);
+}
+
+.slack-canvas-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--bg);
+  overflow: hidden;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.slack-canvas-card-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 14px;
+  border: none;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.slack-canvas-card-header:hover {
+  background: var(--bg-hover);
+}
+
+.slack-canvas-card-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  background: #1d9bd1;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.slack-canvas-card-titles {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.slack-canvas-card-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--fg-strong);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.slack-canvas-card-subtitle {
+  font-size: 12px;
+  color: var(--fg-muted);
+}
+
+.slack-canvas-card-body {
+  position: relative;
+  padding: 10px 14px 12px;
+  border-top: 1px solid var(--border);
+  max-height: 230px;
+  overflow: hidden;
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 1.48;
+}
+
+.slack-canvas-card-body .md-h1,
+.slack-canvas-card-body .md-h2,
+.slack-canvas-card-body .md-h3,
+.slack-canvas-card-body .md-h4 {
+  margin: 8px 0 4px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.slack-canvas-card-body .msg-prose {
+  margin: 0 0 8px;
+}
+
+.slack-canvas-card-body .md-table-wrap {
+  margin-top: 6px;
+}
+
+.slack-canvas-card-body .md-table {
+  font-size: 12px;
+}
+
+.slack-canvas-card-fade {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 28px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--bg));
+}
+
 .slack-quote-card {
   position: relative;
   display: flex;
