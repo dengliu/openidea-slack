@@ -2903,12 +2903,7 @@ impl SlackPlugin {
         changed
     }
 
-    fn resolve_reaction_users_for_message(
-        &mut self,
-        key: &ConversationKey,
-        ts: &str,
-        name: &str,
-    ) {
+    fn resolve_reaction_users_for_message(&mut self, key: &ConversationKey, ts: &str, name: &str) {
         if self.state.persisted.demo_mode || !self.state.is_authenticated() {
             return;
         }
@@ -2973,12 +2968,9 @@ impl SlackPlugin {
                     .filter(|uid| {
                         !uid.is_empty()
                             && **uid != current_uid
-                            && self
-                                .state
-                                .persisted
-                                .users
-                                .get(*uid)
-                                .is_none_or(|u| u.display_name.is_empty() || u.display_name == **uid)
+                            && self.state.persisted.users.get(*uid).is_none_or(|u| {
+                                u.display_name.is_empty() || u.display_name == **uid
+                            })
                     })
                     .take(12)
                     .cloned()
@@ -8700,7 +8692,8 @@ fn apply_reaction_locally(
 ) {
     if let Some(pos) = msg.reactions.iter().position(|r| r.name == name) {
         if add {
-            let already_tracked = actor_uid.is_some_and(|u| msg.reactions[pos].users.iter().any(|x| x == u));
+            let already_tracked =
+                actor_uid.is_some_and(|u| msg.reactions[pos].users.iter().any(|x| x == u));
             if !already_tracked && (!is_me || !msg.reactions[pos].reacted_by_me) {
                 msg.reactions[pos].count = msg.reactions[pos].count.saturating_add(1);
             }
@@ -8713,7 +8706,8 @@ fn apply_reaction_locally(
                 msg.reactions[pos].reacted_by_me = true;
             }
         } else {
-            let was_tracked = actor_uid.is_some_and(|u| msg.reactions[pos].users.iter().any(|x| x == u));
+            let was_tracked =
+                actor_uid.is_some_and(|u| msg.reactions[pos].users.iter().any(|x| x == u));
             if was_tracked || !is_me || msg.reactions[pos].reacted_by_me {
                 msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(1);
             }

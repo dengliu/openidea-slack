@@ -1476,8 +1476,8 @@ fn parse_reactions_array(rs: &[Value], current_user_id: &str) -> Vec<Reaction> {
                     }
                 }
             }
-            let reacted_by_me = !current_user_id.is_empty()
-                && users.iter().any(|u| u == current_user_id);
+            let reacted_by_me =
+                !current_user_id.is_empty() && users.iter().any(|u| u == current_user_id);
             Some(Reaction {
                 name,
                 count,
