@@ -3,6 +3,14 @@ import * as pdfjsWorker from "pdfjs-dist/build/pdf.worker.mjs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLinkIcon, RefreshIcon } from "../shared/icons";
 
+// Polyfill ES2025 `Promise.try` for Node 20 test runners and older WebKit versions used by pdfjs-dist v6.
+if (typeof (Promise as { try?: unknown }).try !== "function") {
+  (Promise as unknown as { try: <T, A extends unknown[]>(fn: (...args: A) => T | PromiseLike<T>, ...args: A) => Promise<T> }).try =
+    function promiseTry(fn, ...args) {
+      return new Promise((resolve) => resolve(fn(...args)));
+    };
+}
+
 // Pre-register PDF.js worker module on globalThis so PDF.js uses its in-process loopback port
 // directly inside OpenIDEA's opaque-origin `sandbox allow-scripts` iframe (where `new Worker()`
 // is blocked by CSP/origin) with zero external network or `blob:` worker dependencies.
