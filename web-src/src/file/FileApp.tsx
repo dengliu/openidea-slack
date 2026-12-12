@@ -16,7 +16,7 @@ import {
 import { SlackMarkdown } from "../shared/markdown";
 import type { FileTabSnapshot, SlackFile } from "../shared/types";
 import { CanvasHtmlView, EmojiText, extractHtmlOutline } from "./CanvasHtmlView";
-import { CanvasRichEditor } from "./CanvasRichEditor";
+import { CanvasRichEditor, type RemoteMentionResults } from "./CanvasRichEditor";
 import type { CanvasEditPlan, LiveOutlineItem } from "./canvasCodec";
 
 function send(msg: Record<string, unknown>) {
@@ -107,6 +107,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   const [savedNonce, setSavedNonce] = useState(0);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [liveOutline, setLiveOutline] = useState<LiveOutlineItem[] | null>(null);
+  const [remoteMentionResults, setRemoteMentionResults] = useState<RemoteMentionResults | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeOutlineIdx, setActiveOutlineIdx] = useState(0);
@@ -149,6 +150,10 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
           type?: string;
           snapshot?: FileTabSnapshot;
           message?: string;
+          kind?: "user" | "channel";
+          query?: string;
+          users?: import("../shared/types").UserView[];
+          channels?: import("../shared/types").CanvasChannelOption[];
         };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
@@ -158,6 +163,17 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
               clampCanvasFontSize(msg.snapshot.canvasFontSize ?? DEFAULT_CANVAS_FONT_SIZE),
             );
           }
+        } else if (
+          msg.type === "mentionSearchResults" &&
+          (msg.kind === "user" || msg.kind === "channel") &&
+          typeof msg.query === "string"
+        ) {
+          setRemoteMentionResults({
+            kind: msg.kind,
+            query: msg.query,
+            users: msg.users ?? [],
+            channels: msg.channels ?? [],
+          });
         } else if (msg.type === "saved") {
           savingRef.current = false;
           setSaving(false);
@@ -728,7 +744,12 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
                   reloadNonce={reloadNonce}
                   editable={snapshot.canEdit}
                   users={snapshot.users}
+                  userProfiles={snapshot.userProfiles}
                   channels={snapshot.channels}
+                  channelOptions={snapshot.channelOptions}
+                  currentUserId={snapshot.currentUserId}
+                  canvasMemberIds={snapshot.canvasMemberIds}
+                  remoteMentionResults={remoteMentionResults}
                   linkedFiles={snapshot.linkedFiles}
                   inlineImages={snapshot.inlineImages}
                   customEmojis={snapshot.customEmojis}
@@ -739,6 +760,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
                   }
                   onJumpToHeading={jumpToHeading}
                   onOutlineChange={setLiveOutline}
+                  onSearchMentions={(kind, query) => send({ op: "searchMentions", kind, query })}
                   onDirtyChange={handleRichDirtyChange}
                   onRequestImmediateSave={dispatchSavePlan}
                   savedNonce={savedNonce}

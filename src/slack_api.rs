@@ -2166,6 +2166,147 @@ pub fn download_private_file(url: &str) -> Result<(Vec<u8>, String), SlackApiErr
     }
 }
 
+/// Searches workspace people via Slack Desktop's `search.modules.people` (works on 100k+
+/// Enterprise Grid orgs in a single call for `@` Canvas mention autocomplete).
+pub fn search_modules_people(
+    workspace_host: Option<&str>,
+    query: &str,
+    count: u32,
+) -> Result<Vec<UserProfile>, SlackApiError> {
+    if !should_prefer_desktop_for(SECRET_USER_TOKEN) {
+        return Err(SlackApiError::Api("desktop_session_required".into()));
+    }
+    let count_str = count.clamp(1, 20).to_string();
+    let v = post_form_with_secret_timeout(
+        workspace_host,
+        "search.modules.people",
+        SECRET_DESKTOP_TOKEN,
+        &[
+            ("module", "people"),
+            ("query", query),
+            ("count", count_str.as_str()),
+            ("page", "1"),
+        ],
+        3_500,
+    )?;
+    let mut out = Vec::new();
+    let clean = |s: &str| {
+        crate::slack_files::decode_html_entities(s)
+            .replace(['\u{e000}', '\u{e001}'], "")
+            .trim()
+            .to_owned()
+    };
+    if let Some(items) = v["items"].as_array() {
+        for item in items {
+            let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let profile = &item["profile"];
+            let username = item["username"]
+                .as_str()
+                .or_else(|| item["name"].as_str())
+                .map(clean)
+                .unwrap_or_else(|| id.to_owned());
+            let display_name = profile["display_name_normalized"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .or_else(|| profile["display_name"].as_str().filter(|s| !s.is_empty()))
+                .or_else(|| {
+                    profile["real_name_normalized"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| profile["real_name"].as_str().filter(|s| !s.is_empty()))
+                .map(clean)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| username.clone());
+            let title = profile["title"]
+                .as_str()
+                .map(clean)
+                .filter(|s| !s.is_empty());
+            let avatar_url = profile["image_72"]
+                .as_str()
+                .or_else(|| profile["image_48"].as_str())
+                .or_else(|| profile["image_32"].as_str())
+                .filter(|s| s.starts_with("https://"))
+                .map(str::to_owned);
+            let status_emoji = profile["status_emoji"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let status_text = profile["status_text"]
+                .as_str()
+                .map(clean)
+                .filter(|s| !s.is_empty());
+            out.push(UserProfile {
+                id: id.to_owned(),
+                username,
+                display_name,
+                title,
+                avatar_url,
+                online: false,
+                dnd_snoozed: false,
+                is_bot: false,
+                status_emoji,
+                status_text,
+                status_expiration: None,
+                profile_enriched: true,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Searches workspace channels via Slack Desktop's `search.modules.channels` for `#` Canvas
+/// mention autocomplete (includes public and accessible private channels).
+pub fn search_modules_channels(
+    workspace_host: Option<&str>,
+    query: &str,
+    count: u32,
+) -> Result<Vec<crate::model::CanvasChannelOption>, SlackApiError> {
+    if !should_prefer_desktop_for(SECRET_USER_TOKEN) {
+        return Err(SlackApiError::Api("desktop_session_required".into()));
+    }
+    let count_str = count.clamp(1, 20).to_string();
+    let v = post_form_with_secret_timeout(
+        workspace_host,
+        "search.modules.channels",
+        SECRET_DESKTOP_TOKEN,
+        &[
+            ("module", "channels"),
+            ("query", query),
+            ("count", count_str.as_str()),
+            ("page", "1"),
+        ],
+        3_500,
+    )?;
+    let mut out = Vec::new();
+    if let Some(items) = v["items"].as_array() {
+        for item in items {
+            let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let Some(raw_name) = item["name"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let name = raw_name
+                .replace(['\u{e000}', '\u{e001}'], "")
+                .trim_start_matches('#')
+                .to_owned();
+            let is_private = item["is_private"].as_bool().unwrap_or(false)
+                || item["is_group"].as_bool().unwrap_or(false)
+                || id.starts_with('G');
+            out.push(crate::model::CanvasChannelOption {
+                id: id.to_owned(),
+                name,
+                is_private,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Lists workspace custom emojis (`emoji.list`), resolving `alias:...` references to HTTPS URLs.
 pub fn list_custom_emojis(
     workspace_host: Option<&str>,

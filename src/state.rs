@@ -1890,12 +1890,44 @@ impl SlackState {
             .iter()
             .map(|(id, u)| (id.clone(), u.display_name.clone()))
             .collect();
-        let mut user_profiles = BTreeMap::new();
-        if !file.user_id.is_empty()
-            && let Some(view) = self.user_view(&file.user_id)
-        {
-            user_profiles.insert(file.user_id.clone(), view);
+
+        // Collect Canvas member IDs (author, editors, and users already mentioned in the Canvas)
+        // so `@` autocomplete prioritizes Canvas members and labels non-members clearly.
+        let mut canvas_member_set = BTreeSet::new();
+        if !file.user_id.is_empty() {
+            canvas_member_set.insert(file.user_id.clone());
         }
+        for uid in &file.editors {
+            if !uid.is_empty() {
+                canvas_member_set.insert(uid.clone());
+            }
+        }
+        if let Some(html) = cached.and_then(|c| c.content_html.as_deref()) {
+            for uid in crate::slack_files::extract_canvas_user_ids(html) {
+                canvas_member_set.insert(uid);
+            }
+        }
+        let canvas_member_ids: Vec<String> = canvas_member_set.iter().cloned().collect();
+
+        // Populate `user_profiles` for Canvas members first, then cached workspace users (up to 200)
+        // so `@` autocomplete renders real avatars, online dots, and status text with 0 HTTP calls.
+        let mut user_profiles = BTreeMap::new();
+        for uid in &canvas_member_ids {
+            if let Some(view) = self.user_view(uid) {
+                user_profiles.insert(uid.clone(), view);
+            }
+        }
+        for uid in self.persisted.users.keys() {
+            if user_profiles.len() >= 200 {
+                break;
+            }
+            if !user_profiles.contains_key(uid)
+                && let Some(view) = self.user_view(uid)
+            {
+                user_profiles.insert(uid.clone(), view);
+            }
+        }
+
         let mut channels: BTreeMap<String, String> = self
             .persisted
             .conversations
@@ -1907,6 +1939,45 @@ impl SlackState {
                 channels.entry(cid.clone()).or_insert_with(|| cname.clone());
             }
         }
+        let shared_channels: BTreeSet<&str> = file.channels.iter().map(String::as_str).collect();
+        let mut channel_options: Vec<crate::model::CanvasChannelOption> = self
+            .persisted
+            .conversations
+            .values()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    ConversationKind::Channel | ConversationKind::PrivateChannel
+                )
+            })
+            .map(|c| crate::model::CanvasChannelOption {
+                id: c.id.clone(),
+                name: c.name.trim_start_matches('#').to_owned(),
+                is_private: matches!(c.kind, ConversationKind::PrivateChannel),
+            })
+            .collect();
+        if let Some(c) = cached {
+            for (cid, cname) in &c.resolved_channels {
+                if !channel_options.iter().any(|ch| ch.id == *cid) {
+                    channel_options.push(crate::model::CanvasChannelOption {
+                        id: cid.clone(),
+                        name: cname.trim_start_matches('#').to_owned(),
+                        is_private: cid.starts_with('G'),
+                    });
+                }
+            }
+        }
+        channel_options.sort_by(|a, b| {
+            shared_channels
+                .contains(b.id.as_str())
+                .cmp(&shared_channels.contains(a.id.as_str()))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+        });
+
         let workspace_host = self
             .persisted
             .workspace
@@ -1951,7 +2022,10 @@ impl SlackState {
             linked_files: cached.map(|c| c.linked_files.clone()).unwrap_or_default(),
             custom_emojis,
             channels,
+            channel_options,
             workspace_host,
+            current_user_id: (!current_uid.is_empty()).then(|| current_uid.to_owned()),
+            canvas_member_ids,
             missing_scope: cached.and_then(|c| c.missing_scope.clone()),
             last_error: cached.and_then(|c| c.last_error.clone()),
             file,

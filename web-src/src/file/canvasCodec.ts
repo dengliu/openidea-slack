@@ -11,6 +11,7 @@ import {
   Extension,
   Node as TiptapNode,
   mergeAttributes,
+  type Editor,
   type JSONContent,
 } from "@tiptap/react";
 import { resolveEmojiToken, resolveSlackEmoji } from "../shared/emoji";
@@ -18,12 +19,56 @@ import type { LinkedFileRef } from "../shared/types";
 
 export interface CanvasCodecContext {
   currentFileId?: string;
+  currentUserId?: string | null;
   users: Record<string, string>;
   channels?: Record<string, string>;
   linkedFiles?: Record<string, LinkedFileRef>;
   inlineImages?: Record<string, string>;
   customEmojis?: Record<string, string>;
   workspaceHost?: string | null;
+}
+
+export interface CanvasMentionTrigger {
+  kind: "user" | "channel";
+  from: number;
+  to: number;
+  query: string;
+}
+
+/**
+ * Inspects text before the ProseMirror caret for `@query` (user mention) or `#query`
+ * (channel mention) autocomplete triggers inside a Canvas editor. Skips code blocks &
+ * inline code marks, and rejects whitespace inside `#query` so `# ` still triggers H1.
+ */
+export function detectCanvasMentionTrigger(editor: Editor): CanvasMentionTrigger | null {
+  if (!editor.isEditable) return null;
+  const { selection } = editor.state;
+  if (!selection.empty) return null;
+  const { $from } = selection;
+  if ($from.parent.type.name === "codeBlock") return null;
+  if (editor.isActive("code")) return null;
+  const before = $from.parent.textBetween(0, $from.parentOffset, "\n", "\uFFFC");
+  const atMatch = /(?:^|[\s(\[])@([^\s@\uFFFC]{0,32})$/.exec(before);
+  if (atMatch) {
+    const query = atMatch[1] ?? "";
+    return {
+      kind: "user",
+      from: selection.from - (query.length + 1),
+      to: selection.from,
+      query,
+    };
+  }
+  const hashMatch = /(?:^|[\s(\[])#([a-zA-Z0-9._-]{0,48})$/.exec(before);
+  if (hashMatch) {
+    const query = hashMatch[1] ?? "";
+    return {
+      kind: "channel",
+      from: selection.from - (query.length + 1),
+      to: selection.from,
+      query,
+    };
+  }
+  return null;
 }
 
 export interface CanvasEditOperation {
@@ -479,6 +524,7 @@ export const CanvasMentionNode = TiptapNode.create({
       kind: { default: "user" }, // "user" | "channel"
       id: { default: "" },
       label: { default: "" },
+      isSelf: { default: false },
     };
   },
 
@@ -488,6 +534,7 @@ export const CanvasMentionNode = TiptapNode.create({
 
   renderHTML({ node, HTMLAttributes }) {
     const isChannel = node.attrs.kind === "channel";
+    const isSelf = !isChannel && Boolean(node.attrs.isSelf);
     const prefix = isChannel ? "#" : "@";
     const label = String(node.attrs.label || node.attrs.id || "").replace(/^[#@]/, "");
     return [
@@ -495,7 +542,11 @@ export const CanvasMentionNode = TiptapNode.create({
       mergeAttributes(HTMLAttributes, {
         "data-canvas-mention": String(node.attrs.id ?? ""),
         "data-mention-kind": String(node.attrs.kind ?? "user"),
-        class: isChannel ? "md-channel-mention" : "md-mention",
+        class: isChannel
+          ? "md-channel-mention"
+          : isSelf
+            ? "md-mention self"
+            : "md-mention",
         contenteditable: "false",
       }),
       `${prefix}${label}`,
@@ -786,6 +837,7 @@ export function canvasHtmlToTipTapDoc(
             kind: "user",
             id: uid ?? "",
             label: explicit || (uid ? ctx.users[uid] : undefined) || uid || "user",
+            isSelf: Boolean(ctx.currentUserId && uid === ctx.currentUserId),
           },
         });
       } else if (m[2]) {
@@ -802,7 +854,12 @@ export function canvasHtmlToTipTapDoc(
         const uid = m[3].slice(1);
         out.push({
           type: "canvasMention",
-          attrs: { kind: "user", id: uid, label: ctx.users[uid] || uid },
+          attrs: {
+            kind: "user",
+            id: uid,
+            label: ctx.users[uid] || uid,
+            isSelf: Boolean(ctx.currentUserId && uid === ctx.currentUserId),
+          },
         });
       } else if (m[4]) {
         const cid = m[4].slice(1);
@@ -939,7 +996,12 @@ export function canvasHtmlToTipTapDoc(
           const uid = rawHref.slice(1);
           out.push({
             type: "canvasMention",
-            attrs: { kind: "user", id: uid, label: ctx.users[uid] || uid },
+            attrs: {
+              kind: "user",
+              id: uid,
+              label: ctx.users[uid] || uid,
+              isSelf: Boolean(ctx.currentUserId && uid === ctx.currentUserId),
+            },
           });
           lastEmoji = null;
           continue;
@@ -1052,7 +1114,12 @@ export function canvasHtmlToTipTapDoc(
           const uid = userHrefMatch[1]!;
           out.push({
             type: "canvasMention",
-            attrs: { kind: "user", id: uid, label: ctx.users[uid] || txt.replace(/^@/, "") || uid },
+            attrs: {
+              kind: "user",
+              id: uid,
+              label: ctx.users[uid] || txt.replace(/^@/, "") || uid,
+              isSelf: Boolean(ctx.currentUserId && uid === ctx.currentUserId),
+            },
           });
           lastEmoji = null;
           continue;
@@ -1490,7 +1557,12 @@ function parseMarkdownInline(
       const uid = m[9]!;
       out.push({
         type: "canvasMention",
-        attrs: { kind: "user", id: uid, label: m[10] || ctx.users[uid] || uid },
+        attrs: {
+          kind: "user",
+          id: uid,
+          label: m[10] || ctx.users[uid] || uid,
+          isSelf: Boolean(ctx.currentUserId && uid === ctx.currentUserId),
+        },
       });
     } else if (m[11]) {
       const cid = m[12]!;

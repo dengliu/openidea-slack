@@ -261,6 +261,11 @@ pub enum FileTabCommand {
         #[serde(default)]
         split: bool,
     },
+    SearchMentions {
+        /// `"user"` for `@` mentions or `"channel"` for `#` mentions.
+        kind: String,
+        query: String,
+    },
     AuthorizeFilesScopes,
 }
 
@@ -272,9 +277,19 @@ pub enum FileTabCommand {
     rename_all_fields = "camelCase"
 )]
 pub enum FileTabOutbound {
-    State { snapshot: Box<FileTabSnapshot> },
+    State {
+        snapshot: Box<FileTabSnapshot>,
+    },
+    MentionSearchResults {
+        kind: String,
+        query: String,
+        users: Vec<crate::model::UserView>,
+        channels: Vec<crate::model::CanvasChannelOption>,
+    },
     Saved,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 /// Outbound envelopes pushed from Rust Wasm to `web/sidebar.html`.

@@ -397,4 +397,95 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     expect(updatedTicks[0]).toHaveClass("passed");
     expect(updatedTicks[updatedTicks.length - 1]).toHaveClass("active");
   });
+
+  it("supports @ user and # channel mention autocomplete inside Canvas with avatars, private channel icons, and surgical <@U...>/<#C...> save", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <FileApp
+        initialSnapshot={demoCanvasSnapshot({
+          currentUserId: "U_ME",
+          canvasMemberIds: ["U_ME", "U_FARAZ"],
+          contentHtml: `
+            <div class="quip-canvas-content">
+              <h1 id="temp:C:h1">On-call Rotation</h1>
+              <p id="temp:C:p1">Assignee </p>
+            </div>
+          `,
+          users: {
+            U_ME: "Deng Liu",
+            U_FARAZ: "Faraz Shaikh",
+            U_JIYANG: "Jiyang Li",
+          },
+          userProfiles: {
+            U_ME: {
+              id: "U_ME",
+              username: "dengliu",
+              displayName: "Deng Liu",
+              online: true,
+              dndSnoozed: false,
+              isBot: false,
+            },
+            U_FARAZ: {
+              id: "U_FARAZ",
+              username: "faraz",
+              displayName: "Faraz Shaikh",
+              online: true,
+              dndSnoozed: false,
+              isBot: false,
+              statusEmoji: ":telescope:",
+              statusText: "In focus mode",
+            },
+            U_JIYANG: {
+              id: "U_JIYANG",
+              username: "jiyang",
+              displayName: "Jiyang Li",
+              online: false,
+              dndSnoozed: false,
+              isBot: false,
+              statusEmoji: ":no_entry:",
+              statusText: "Out of office",
+            },
+          },
+          channelOptions: [
+            { id: "C_PRIV", name: "storage-internal", isPrivate: true },
+            { id: "C_PUB", name: "sq-pi-sc-hpc-storage", isPrivate: false },
+          ],
+        })}
+      />,
+    );
+
+    const textbox = screen.getByRole("textbox", { name: "Slack Canvas document editor" });
+    await user.click(textbox);
+    // Type `@` inside the Canvas -> opens user mention listbox with Canvas member first and "Not in canvas" on non-member!
+    await user.type(textbox, "@");
+    const userListbox = await screen.findByRole("listbox", {
+      name: "Canvas user mention suggestions",
+    });
+    expect(userListbox).toHaveTextContent("Faraz Shaikh");
+    expect(userListbox).toHaveTextContent("In focus mode");
+    expect(userListbox).toHaveTextContent("Not in canvas");
+    expect(userListbox).toHaveTextContent("Only members of the canvas will be notified");
+
+    // Pick Faraz Shaikh -> inserts atomic `@Faraz Shaikh` mention pill!
+    await user.click(screen.getByRole("option", { name: /Faraz Shaikh/ }));
+    expect(screen.getByText("@Faraz Shaikh")).toHaveClass("md-mention");
+
+    // Type `#stor` -> opens channel listbox with private & public matching channels!
+    await user.type(textbox, "#stor");
+    const chanListbox = await screen.findByRole("listbox", {
+      name: "Canvas channel mention suggestions",
+    });
+    expect(chanListbox).toHaveTextContent("storage-internal");
+    expect(chanListbox).toHaveTextContent("sq-pi-sc-hpc-storage");
+    await user.click(screen.getByRole("option", { name: /storage-internal/ }));
+    expect(screen.getByText("#storage-internal")).toHaveClass("md-channel-mention");
+
+    // Save flushes surgical Markdown containing `<@U_FARAZ>` and `<#C_PRIV>`!
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const saveMsg = posted.find((m) => m.op === "saveCanvas");
+    expect(saveMsg).toBeDefined();
+    expect(String(saveMsg?.markdown)).toContain("<@U_FARAZ>");
+    expect(String(saveMsg?.markdown)).toContain("<#C_PRIV>");
+  });
 });

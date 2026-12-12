@@ -3584,6 +3584,134 @@ textarea:focus-visible {
   color: var(--fg);
 }
 
+.md-mention.self {
+  background: color-mix(in srgb, #f2c744 34%, var(--bg-elevated));
+  color: var(--fg);
+}
+
+.canvas-mention-popover {
+  position: absolute;
+  z-index: 48;
+  min-width: 280px;
+  max-width: min(460px, calc(100% - 16px));
+  background: var(--bg-elevated);
+  color: var(--fg);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+  overflow: hidden;
+  user-select: none;
+}
+
+.canvas-mention-popover.above {
+  transform: translateY(-100%);
+}
+
+.canvas-mention-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 270px;
+  overflow-y: auto;
+  padding: 5px;
+  gap: 1px;
+}
+
+.canvas-mention-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.canvas-mention-row:hover,
+.canvas-mention-row.active {
+  background: var(--bg-hover);
+}
+
+.canvas-mention-name {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.canvas-mention-presence {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  border: 1.5px solid var(--fg-muted);
+  flex-shrink: 0;
+}
+
+.canvas-mention-presence.online {
+  border-color: #2bac76;
+  background: #2bac76;
+}
+
+.canvas-mention-secondary {
+  color: var(--fg-muted);
+  font-size: 12.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-mention-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--fg-muted);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.canvas-mention-ch-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--fg-muted);
+  flex-shrink: 0;
+}
+
+.canvas-mention-right {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.canvas-mention-not-in {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+}
+
+.canvas-mention-kbd {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--bg);
+  color: var(--fg-muted);
+}
+
+.canvas-mention-footer {
+  padding: 6px 12px;
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  border-top: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg) 55%, var(--bg-elevated));
+}
+
 .file-media-stage {
   flex: 1;
   display: flex;

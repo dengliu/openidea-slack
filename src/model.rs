@@ -729,6 +729,16 @@ pub struct LinkedFileRef {
     pub permalink: Option<String>,
 }
 
+/// Lightweight channel option surfaced to a Canvas tab for `#channel` mention autocomplete.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasChannelOption {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub is_private: bool,
+}
+
 /// Snapshot pushed to a keyed Slack Canvas / File editor tab (`web/file.html`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -754,7 +764,13 @@ pub struct FileTabSnapshot {
     #[serde(default)]
     pub channels: BTreeMap<String, String>,
     #[serde(default)]
+    pub channel_options: Vec<CanvasChannelOption>,
+    #[serde(default)]
     pub workspace_host: Option<String>,
+    #[serde(default)]
+    pub current_user_id: Option<String>,
+    #[serde(default)]
+    pub canvas_member_ids: Vec<String>,
     pub can_edit: bool,
     pub loading: bool,
     #[serde(default)]
