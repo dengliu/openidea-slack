@@ -1314,6 +1314,10 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
             value={findQuery}
             placeholder="Filter messages in this conversation…"
             aria-label="Filter messages"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             onChange={(e) => setFindQuery(e.target.value)}
           />
           <span className="pill">{filteredMessages.length} matches</span>
@@ -1530,6 +1534,10 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                 className="section-inline-input"
                 placeholder="https://…"
                 aria-label="Link URL"
+                autoComplete="off"
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 autoFocus
                 value={linkUrl}
                 onChange={(e) => setLinkUrl(e.target.value)}

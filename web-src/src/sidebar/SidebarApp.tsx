@@ -852,6 +852,10 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
               value={workspaceInput}
               placeholder="slack.com or org.enterprise.slack.com"
               aria-label="Slack workspace host"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               disabled={!!snapshot.signingIn}
               onChange={(e) => setWorkspaceInput(e.target.value)}
             />
@@ -1008,6 +1012,10 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                       value={fileQuery}
                       placeholder="Search canvases and files…"
                       aria-label="Search Slack canvases and files"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
                       onChange={(e) => setFileQuery(e.target.value)}
                     />
                   </div>
@@ -1140,6 +1148,10 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
               value={query}
               placeholder="Filter channels, threads, DMs…"
               aria-label="Filter Slack conversations"
+              autoComplete="off"
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={handleSearchKeyDown}
             />

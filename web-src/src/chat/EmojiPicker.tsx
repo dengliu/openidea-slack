@@ -32,6 +32,10 @@ export function EmojiPicker({ onSelect, title = "Emoji picker" }: EmojiPickerPro
           className="emoji-search"
           placeholder="Search emoji…"
           aria-label="Search emoji"
+          autoComplete="off"
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
           value={query}
           autoFocus
           onChange={(e) => setQuery(e.target.value)}
