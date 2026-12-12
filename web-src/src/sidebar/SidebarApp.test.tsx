@@ -451,12 +451,18 @@ describe("SidebarApp", () => {
       />,
     );
 
-    // 1. Clicking the header Sync pill opens the Instant Push setup panel.
+    // 1. Clicking the header Sync pill opens the 1-click Instant Push setup panel.
     await user.click(screen.getByRole("button", { name: "Sync status: Sync" }));
     expect(screen.getByText("Enable Instant Push (<1s)")).toBeInTheDocument();
-    expect(screen.getByText(/xoxc- token auto-detected from Slack Desktop/)).toBeInTheDocument();
+    expect(screen.getByText(/Slack Desktop session detected automatically/)).toBeInTheDocument();
 
-    // 2. Copy Mac Sync Command + Connect from Clipboard.
+    // 2. Primary 1-click CTA sends `autoConnectDesktopPush` directly (no Terminal / clipboard steps!).
+    await user.click(screen.getByRole("button", { name: "Enable Instant Push (1-Click)" }));
+    expect(posted).toContainEqual({ op: "autoConnectDesktopPush" });
+    expect(screen.getByRole("button", { name: "Waiting for Keychain…" })).toBeDisabled();
+
+    // 3. Expand manual / Terminal fallback options (Copy Mac Sync Command + Clipboard + manual paste).
+    await user.click(screen.getByRole("button", { name: /Manual paste or Terminal fallback/ }));
     await user.click(screen.getByRole("button", { name: "Copy Mac Sync Command" }));
     expect(posted).toContainEqual({ op: "copyDesktopSyncCommand" });
     expect(screen.getByRole("button", { name: "Copied! Run in Terminal" })).toBeInTheDocument();
@@ -464,8 +470,6 @@ describe("SidebarApp", () => {
     await user.click(screen.getByRole("button", { name: "Connect from Clipboard" }));
     expect(posted).toContainEqual({ op: "connectDesktopPushFromClipboard" });
 
-    // 3. Manual fallback paste flow.
-    await user.click(screen.getByRole("button", { name: /Or paste d cookie manually/ }));
     await user.type(screen.getByLabelText("Slack d cookie (xoxd-...)"), "xoxd-manual-test");
     await user.click(screen.getByRole("button", { name: "Connect Instant Push" }));
     expect(posted).toContainEqual({
@@ -489,7 +493,7 @@ describe("SidebarApp", () => {
     await user.click(screen.getByRole("button", { name: "Sync Unreads" }));
     expect(posted).toContainEqual({ op: "reconcileDesktopCounts" });
 
-    // 5. Session rotation shows a calm info chip (NOT a red role="alert" error wall) with Reconnect + Dismiss.
+    // 5. Session rotation shows a calm info chip (NOT a red role="alert" error wall) with 1-click Reconnect + Dismiss.
     emit({
       type: "state",
       snapshot: demoSnapshot({
@@ -500,6 +504,8 @@ describe("SidebarApp", () => {
     });
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("status")).toHaveTextContent(/Slack Desktop session rotated/);
+    await user.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(posted.filter((m) => (m as { op?: string }).op === "autoConnectDesktopPush")).toHaveLength(2);
     await user.click(screen.getByRole("button", { name: "Dismiss desktop push notice" }));
     expect(posted).toContainEqual({ op: "dismissDesktopPushPaused" });
   });

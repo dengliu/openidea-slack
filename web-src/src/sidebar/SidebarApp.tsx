@@ -227,6 +227,7 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   const [renameDraft, setRenameDraft] = useState("");
   const [moveRowChannelId, setMoveRowChannelId] = useState<string | null>(null);
   const [showDesktopPushPanel, setShowDesktopPushPanel] = useState(false);
+  const [connectingDesktopPush, setConnectingDesktopPush] = useState(false);
   const [copiedSyncCmd, setCopiedSyncCmd] = useState(false);
   const [showManualDesktopPaste, setShowManualDesktopPaste] = useState(false);
   const [manualCookieD, setManualCookieD] = useState("");
@@ -239,6 +240,7 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
         const msg = JSON.parse(raw) as { type?: string; snapshot?: SidebarSnapshot };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
+          setConnectingDesktopPush(false);
           if (msg.snapshot.workspaceHost) {
             setWorkspaceInput((prev) => (prev ? prev : msg.snapshot!.workspaceHost ?? ""));
           }
@@ -686,31 +688,26 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
           ) : (
             <>
               <p className="desktop-push-desc">
-                Layer your running Slack Desktop session on top of OAuth for &lt;1s push, instant read-state sync, and
-                higher API rate limits. Falls back to OAuth automatically if the session rotates.
+                Sync directly with your running Slack Desktop app for &lt;1s push, bidirectional read-state sync, and
+                higher API rate limits. Only macOS Keychain approval is required (click Always Allow once so future
+                rotations auto-heal).
               </p>
               {snapshot.desktopTokenAutoDetected && (
                 <div className="desktop-push-detected">
-                  ✓ xoxc- token auto-detected from Slack Desktop
+                  ✓ Slack Desktop session detected automatically
                 </div>
               )}
               <div className="desktop-push-actions">
                 <button
                   type="button"
-                  className="btn"
+                  className="btn primary"
+                  disabled={connectingDesktopPush}
                   onClick={() => {
-                    send({ op: "copyDesktopSyncCommand" });
-                    setCopiedSyncCmd(true);
+                    setConnectingDesktopPush(true);
+                    send({ op: "autoConnectDesktopPush" });
                   }}
                 >
-                  {copiedSyncCmd ? "Copied! Run in Terminal" : "Copy Mac Sync Command"}
-                </button>
-                <button
-                  type="button"
-                  className="btn primary"
-                  onClick={() => send({ op: "connectDesktopPushFromClipboard" })}
-                >
-                  Connect from Clipboard
+                  {connectingDesktopPush ? "Waiting for Keychain…" : "Enable Instant Push (1-Click)"}
                 </button>
               </div>
               <button
@@ -718,10 +715,29 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                 className="desktop-push-link"
                 onClick={() => setShowManualDesktopPaste((v) => !v)}
               >
-                {showManualDesktopPaste ? "Hide manual paste" : "Or paste d cookie manually…"}
+                {showManualDesktopPaste ? "Hide manual / Terminal options" : "Manual paste or Terminal fallback…"}
               </button>
               {showManualDesktopPaste && (
                 <div className="desktop-push-manual">
+                  <div className="desktop-push-actions">
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        send({ op: "copyDesktopSyncCommand" });
+                        setCopiedSyncCmd(true);
+                      }}
+                    >
+                      {copiedSyncCmd ? "Copied! Run in Terminal" : "Copy Mac Sync Command"}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => send({ op: "connectDesktopPushFromClipboard" })}
+                    >
+                      Connect from Clipboard
+                    </button>
+                  </div>
                   <input
                     type="password"
                     className="onboarding-input"
@@ -769,10 +785,14 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
           <div className="desktop-push-chip-actions">
             <button
               type="button"
-              className="btn"
-              onClick={() => setShowDesktopPushPanel(true)}
+              className="btn primary"
+              disabled={connectingDesktopPush}
+              onClick={() => {
+                setConnectingDesktopPush(true);
+                send({ op: "autoConnectDesktopPush" });
+              }}
             >
-              Reconnect
+              {connectingDesktopPush ? "Reconnecting…" : "Reconnect"}
             </button>
             <button
               type="button"

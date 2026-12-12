@@ -3,6 +3,7 @@
 //! with each conversation opening as a keyed, splittable editor tab (`[[contributes.webTabs]]`, API 1.23).
 pub mod code_links;
 pub mod datadog_chart;
+pub mod desktop_cookies;
 pub mod desktop_session;
 pub mod link_preview;
 pub mod mcp;
@@ -2091,6 +2092,73 @@ impl SlackPlugin {
         self.connect_desktop_push_with_project(ctx.project(), true)
     }
 
+    fn effective_cookie_paths(&self) -> Vec<String> {
+        if let Some(custom) = &self.state.desktop_cookie_paths_override {
+            custom.clone()
+        } else {
+            desktop_cookies::SLACK_COOKIE_PATHS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        }
+    }
+
+    /// True 1-click Slack Desktop Instant Push setup (zero Terminal, zero Python, zero clipboard):
+    /// 1) Auto-reads `xoxc-` from local Slack Desktop LevelDB.
+    /// 2) Reads & decrypts `xoxd-` from `Slack/Cookies` in pure Rust using macOS Keychain (`security`
+    ///    prompt — the ONLY human step; choosing "Always Allow" once enables silent future rotation).
+    /// 3) Stores both secrets in OpenIDEA Keychain and opens the RTM WebSocket immediately.
+    pub fn auto_connect_desktop_push(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        // Use a 60s background task budget so the user has plenty of time to approve the native
+        // macOS Keychain dialog without hitting OpenIDEA's 5s command timeout.
+        let task = host::begin_task("Enabling Slack Instant Push", true);
+        task.report(15, Some(100), Some("Reading Slack Desktop session token"));
+
+        let leveldb_res = self.try_refresh_desktop_token_from_leveldb();
+        if !host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+            if let Err(msg) = leveldb_res {
+                let _ = host::open_permissions();
+                return Err(Error::Denied(msg));
+            }
+            return Err(Error::NotFound(
+                "Could not find a signed-in Slack Desktop session in Local Storage/leveldb. Make sure Slack Desktop is running and signed in."
+                    .into(),
+            ));
+        }
+
+        if task.is_cancelled() {
+            return Ok(());
+        }
+        task.report(
+            45,
+            Some(100),
+            Some("Unlocking Slack Desktop cookie via macOS Keychain"),
+        );
+
+        let cookie_paths = self.effective_cookie_paths();
+        let path_refs: Vec<&str> = cookie_paths.iter().map(String::as_str).collect();
+        let cookie_d = match desktop_cookies::discover_slack_desktop_cookie_d_in(&path_refs) {
+            Ok(d) => d,
+            Err(desktop_cookies::CookieDiscoveryError::PermissionDenied(msg)) => {
+                let _ = host::open_permissions();
+                return Err(Error::Denied(msg));
+            }
+            Err(err) => {
+                return Err(Error::Failed(err.message().to_owned()));
+            }
+        };
+
+        if task.is_cancelled() {
+            return Ok(());
+        }
+        task.report(80, Some(100), Some("Connecting Slack Realtime WebSocket"));
+        host::secret_set(SECRET_COOKIE_D, &cookie_d)?;
+        self.connect_desktop_push(ctx)?;
+        task.report(100, Some(100), Some("Live Push connected"));
+        Ok(())
+    }
+
     /// Configures Desktop Push from an explicit `d` cookie (`xoxd-...`) and optional manual `xoxc-`
     /// token (auto-discovering `xoxc-` from Slack Desktop LevelDB when omitted), then connects RTM.
     pub fn configure_and_connect_desktop_push(
@@ -3894,6 +3962,16 @@ impl SlackPlugin {
             }
             SidebarCommand::DisconnectSocket => {
                 self.disconnect_socket_mode();
+            }
+            SidebarCommand::AutoConnectDesktopPush => {
+                if let Err(err) = self.auto_connect_desktop_push(ctx) {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Slack Instant Push",
+                        &format!("{err}"),
+                    );
+                    self.push_sidebar_snapshot();
+                }
             }
             SidebarCommand::CopyDesktopSyncCommand => {
                 if host::copy_to_clipboard(desktop_session::MACOS_COOKIE_SYNC_COMMAND).is_ok() {
@@ -6703,10 +6781,11 @@ impl Plugin for SlackPlugin {
                 Ok(None)
             }
             "connect-desktop-push" => {
-                if host::secret_is_set(SECRET_COOKIE_D) {
+                if host::secret_is_set(SECRET_COOKIE_D) && host::secret_is_set(SECRET_DESKTOP_TOKEN)
+                {
                     self.connect_desktop_push(ctx)?;
                 } else {
-                    self.connect_desktop_push_from_clipboard(ctx)?;
+                    self.auto_connect_desktop_push(ctx)?;
                 }
                 Ok(None)
             }
