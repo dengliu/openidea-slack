@@ -3659,6 +3659,9 @@ impl SlackPlugin {
         self.state.last_activity_sec.clear();
         self.state.promoted_threads.clear();
         self.state.clear_enrichment_state();
+        self.state.files_loaded_page = 0;
+        self.state.files_has_more = false;
+        self.state.files_exhausted = false;
         self.state.visible_file_tabs.clear();
         self.state.subscribed_canvas_files.clear();
         self.state.pending_canvas_sync_ids.clear();
@@ -6107,6 +6110,7 @@ impl SlackPlugin {
         if self.state.persisted.demo_mode || !self.state.is_authenticated() {
             return;
         }
+        self.state.files_exhausted = false;
         let _task = host::begin_task("Loading Slack files and canvases…", false);
         self.maybe_proactively_refresh_slack_oauth();
         let ws_host = self.workspace_host().map(str::to_owned);
@@ -6319,9 +6323,18 @@ impl SlackPlugin {
         }
     }
 
-    /// Loads the next page of workspace Files & Canvases (`page = files_loaded_page + 1`).
+    /// Loads the next page of workspace Files & Canvases (`page = files_loaded_page + 1`)
+    /// triggered automatically by Files-tab infinite scroll.
     pub fn load_more_files(&mut self) {
-        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+        if self.state.persisted.demo_mode
+            || !self.state.is_authenticated()
+            || self.state.files_exhausted
+        {
+            return;
+        }
+        if self.state.persisted.files.len() >= 600 {
+            self.state.files_has_more = false;
+            self.state.files_exhausted = true;
             return;
         }
         let _task = host::begin_task("Loading more Slack files…", false);
@@ -6331,6 +6344,27 @@ impl SlackPlugin {
         let desktop_all_q =
             "type:lists type:quip type:documents type:spreadsheets type:presentations type:pdfs";
 
+        let apply_page = |this: &mut Self, items: Vec<SlackFile>, total: Option<u64>| {
+            if let Some(t) = total {
+                this.state.persisted.files_total_count = Some(t);
+            }
+            this.state.files_loaded_page = next_page;
+            let added_new = items
+                .iter()
+                .filter(|f| !this.state.persisted.files.contains_key(&f.id))
+                .count();
+            let got_full_page = items.len() >= 50;
+            if !items.is_empty() {
+                this.state.upsert_files(items);
+                this.backfill_and_enqueue_file_authors();
+                this.state.save();
+            }
+            let reached_end =
+                !got_full_page || added_new == 0 || this.state.persisted.files.len() >= 600;
+            this.state.files_has_more = !reached_end;
+            this.state.files_exhausted = reached_end;
+        };
+
         if let Ok((items, total)) = slack_api::search_modules_files(
             ws_host.as_deref(),
             desktop_all_q,
@@ -6339,16 +6373,7 @@ impl SlackPlugin {
             "last_engaged",
             &self.state.persisted.users,
         ) {
-            if let Some(t) = total {
-                self.state.persisted.files_total_count = Some(t);
-            }
-            self.state.files_loaded_page = next_page;
-            self.state.files_has_more = items.len() >= 50;
-            if !items.is_empty() {
-                self.state.upsert_files(items);
-                self.backfill_and_enqueue_file_authors();
-                self.state.save();
-            }
+            apply_page(self, items, total);
             return;
         }
 
@@ -6362,18 +6387,10 @@ impl SlackPlugin {
             search_tid.as_deref(),
             &self.state.persisted.users,
         ) {
-            if let Some(t) = total {
-                self.state.persisted.files_total_count = Some(t);
-            }
-            self.state.files_loaded_page = next_page;
-            self.state.files_has_more = items.len() >= 50;
-            if !items.is_empty() {
-                self.state.upsert_files(items);
-                self.backfill_and_enqueue_file_authors();
-                self.state.save();
-            }
+            apply_page(self, items, total);
         } else {
             self.state.files_has_more = false;
+            self.state.files_exhausted = true;
         }
     }
 
