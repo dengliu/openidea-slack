@@ -255,7 +255,16 @@ fn parse_slack_response(resp: openidea_plugin::HttpResponse) -> Result<Value, Sl
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("unknown_error");
-        return Err(SlackApiError::Api(err.to_owned()));
+        let detail = json["response_metadata"]["messages"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(Value::as_str)
+            .or_else(|| json["needed"].as_str());
+        let formatted = match detail {
+            Some(d) if !d.trim().is_empty() => format!("{err} ({})", d.trim()),
+            _ => err.to_owned(),
+        };
+        return Err(SlackApiError::Api(formatted));
     }
     Ok(json)
 }
@@ -333,12 +342,13 @@ pub fn list_conversations(
     team_id: Option<&str>,
     enterprise_id: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
-) -> Result<Vec<Conversation>, SlackApiError> {
+) -> Result<(Vec<Conversation>, Vec<String>), SlackApiError> {
     let mut by_id: BTreeMap<String, Conversation> = BTreeMap::new();
     let mut last_err: Option<SlackApiError> = None;
 
     // Only real workspace IDs (`T...`) are valid `team_id` values; never pass `E...` org IDs.
     let mut team_ids: Vec<String> = Vec::new();
+    let mut accessible_team_ids: Vec<String> = Vec::new();
     if let Some(tid) = team_id.filter(|t| t.starts_with('T')) {
         team_ids.push(tid.to_owned());
     }
@@ -370,7 +380,7 @@ pub fn list_conversations(
     // 2. For Enterprise Grid / multi-workspace tokens, also query each accessible `T...` workspace
     // (skipping individual restricted teams that return `team_access_not_granted`).
     for tid in &team_ids {
-        if let Err(err) = collect_conversations(
+        match collect_conversations(
             workspace_host,
             "users.conversations",
             "public_channel,private_channel,im,mpim",
@@ -378,11 +388,18 @@ pub fn list_conversations(
             users,
             &mut by_id,
         ) {
-            if matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired() {
-                return Err(err);
+            Ok(_) => {
+                if !accessible_team_ids.contains(tid) {
+                    accessible_team_ids.push(tid.clone());
+                }
             }
-            if last_err.is_none() {
-                last_err = Some(err);
+            Err(err) => {
+                if matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired() {
+                    return Err(err);
+                }
+                if last_err.is_none() {
+                    last_err = Some(err);
+                }
             }
         }
     }
@@ -450,7 +467,14 @@ pub fn list_conversations(
         }
     }
 
-    Ok(by_id.into_values().collect())
+    // Prefer teams whose `users.conversations` succeeded over restricted teams.
+    for tid in team_ids {
+        if !accessible_team_ids.contains(&tid) {
+            accessible_team_ids.push(tid);
+        }
+    }
+
+    Ok((by_id.into_values().collect(), accessible_team_ids))
 }
 
 fn collect_conversations(
@@ -1254,25 +1278,32 @@ pub struct SearchHit {
 
 /// Searches Slack messages (`search.messages`) sorted newest-first (`sort=timestamp`, `sort_dir=desc`),
 /// extracting `thread_ts` from either the JSON field or the Slack permalink query string.
+/// On Enterprise Grid org-wide tokens, pass a workspace `team_id` (`T...`) to avoid `missing_argument`.
+#[allow(clippy::too_many_arguments)]
 pub fn search_messages_sorted(
     workspace_host: Option<&str>,
     query: &str,
     limit: u32,
+    team_id: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
     current_user_id: &str,
     team_url: &str,
 ) -> Result<Vec<SearchHit>, SlackApiError> {
     let count = limit.clamp(1, 100).to_string();
+    let mut params = vec![
+        ("query", query),
+        ("count", count.as_str()),
+        ("sort", "timestamp"),
+        ("sort_dir", "desc"),
+    ];
+    if let Some(tid) = team_id.filter(|t| t.starts_with('T')) {
+        params.push(("team_id", tid));
+    }
     let v = get_query(
         workspace_host,
         "search.messages",
         SECRET_USER_TOKEN,
-        &[
-            ("query", query),
-            ("count", count.as_str()),
-            ("sort", "timestamp"),
-            ("sort_dir", "desc"),
-        ],
+        &params,
     )?;
     let matches = v["messages"]["matches"]
         .as_array()
@@ -1314,10 +1345,12 @@ pub fn search_messages_sorted(
 }
 
 /// Searches Slack messages (`search.messages`).
+#[allow(clippy::too_many_arguments)]
 pub fn search_messages(
     workspace_host: Option<&str>,
     query: &str,
     limit: u32,
+    team_id: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
     current_user_id: &str,
     team_url: &str,
@@ -1326,6 +1359,7 @@ pub fn search_messages(
         workspace_host,
         query,
         limit,
+        team_id,
         users,
         current_user_id,
         team_url,
@@ -1364,15 +1398,15 @@ pub fn search_files(
     workspace_host: Option<&str>,
     query: &str,
     count: u32,
+    team_id: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
 ) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
     let count_str = count.clamp(1, 100).to_string();
-    let v = get_query(
-        workspace_host,
-        "search.files",
-        SECRET_USER_TOKEN,
-        &[("query", query), ("count", count_str.as_str())],
-    )?;
+    let mut params = vec![("query", query), ("count", count_str.as_str())];
+    if let Some(tid) = team_id.filter(|t| t.starts_with('T')) {
+        params.push(("team_id", tid));
+    }
+    let v = get_query(workspace_host, "search.files", SECRET_USER_TOKEN, &params)?;
     let matches = v["files"]["matches"]
         .as_array()
         .cloned()

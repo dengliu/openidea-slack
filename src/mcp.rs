@@ -246,10 +246,26 @@ fn search_messages(plugin: &SlackPlugin, arguments: &str) -> Result<String, Erro
             .as_ref()
             .map(|w| w.team_url.as_str())
             .unwrap_or("");
+        let team_id = plugin
+            .state
+            .persisted
+            .search_team_id
+            .as_deref()
+            .filter(|t| t.starts_with('T'))
+            .or_else(|| {
+                plugin
+                    .state
+                    .persisted
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.team_id.as_str())
+                    .filter(|t| t.starts_with('T'))
+            });
         if let Ok(remote) = crate::slack_api::search_messages(
             plugin.workspace_host(),
             q,
             limit,
+            team_id,
             &plugin.state.persisted.users,
             current_uid,
             team_url,

@@ -21,11 +21,14 @@ const STORAGE_STATE_KEY: &str = "slack.state.v1";
 const AVATAR_CACHE_FILENAME: &str = "avatars.json";
 const THUMB_CACHE_FILENAME: &str = "thumbs.json";
 const FILE_CACHE_FILENAME: &str = "files_cache.json";
+const EMOJI_CACHE_FILENAME: &str = "emojis.json";
 const MAX_CACHED_FILE_CONTENTS: usize = 24;
 const MAX_CACHED_CUSTOM_EMOJIS: usize = 300;
 const MAX_PERSISTED_MEDIA_DATA_URL_BYTES: usize = 512 * 1024;
+const MAX_PERSISTED_THUMB_BYTES: usize = 160 * 1024;
+const MAX_PERSISTED_EMOJI_BYTES: usize = 64 * 1024;
 const MAX_CACHED_AVATARS: usize = 300;
-const MAX_CACHED_THUMBS: usize = 50;
+const MAX_CACHED_THUMBS: usize = 40;
 const MAX_CACHED_MESSAGES_PER_KEY: usize = 120;
 const MAX_IN_MEMORY_MESSAGES_PER_KEY: usize = 1000;
 /// 1-hour negative cache TTL for missing users, custom emojis, and failed thumbnails.
@@ -48,6 +51,9 @@ pub struct PersistedState {
     pub workspace: Option<WorkspaceInfo>,
     #[serde(default)]
     pub preferred_workspace_host: Option<String>,
+    /// Resolved workspace ID (`T...`) used for Enterprise Grid org-token `search.messages` / `search.files`.
+    #[serde(default)]
+    pub search_team_id: Option<String>,
     pub demo_mode: bool,
     pub dnd_enabled: bool,
     pub pinned_keys: BTreeSet<String>,
@@ -173,6 +179,10 @@ pub struct SlackState {
     pub last_search_channels_ts: Option<String>,
     pub search_seen_keys: BTreeSet<String>,
     pub search_missing_scope: bool,
+    pub search_poll_tick: u64,
+    /// Lazy-load guards so heavy caches (`files_cache.json`) don't block `activate()`.
+    pub file_cache_loaded: bool,
+    pub emoji_cache_dirty: bool,
     /// Per-method-tier token-bucket & 429 rate-limit coordinator.
     pub rate_limiter: crate::rate_limit::RateLimiter,
     /// Per-conversation last send/receive activity epoch sec (for burst -> decay polling).
@@ -220,13 +230,53 @@ impl SlackState {
         }
         self.load_avatar_cache();
         self.load_thumb_cache();
-        self.load_file_cache();
+        self.load_emoji_cache();
         if self.persisted.demo_mode {
             self.sync_mode = SyncMode::Demo;
         } else if host::secret_is_set(crate::slack_api::SECRET_USER_TOKEN) {
             self.sync_mode = SyncMode::Polling;
         }
         self.apply_repo_channel_flags();
+    }
+
+    pub fn load_emoji_cache(&mut self) {
+        if let Ok(dir) = host::fs::plugin_dir() {
+            let path = format!("{}/{EMOJI_CACHE_FILENAME}", dir.trim_end_matches('/'));
+            if let Ok(raw) = host::fs::read_file(&path)
+                && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
+            {
+                for (name, data_url) in map {
+                    self.custom_emoji_data_urls.insert(name, data_url);
+                }
+            }
+        }
+    }
+
+    pub fn save_emoji_cache(&mut self) {
+        let Ok(dir) = host::fs::plugin_dir() else {
+            return;
+        };
+        let path = format!("{}/{EMOJI_CACHE_FILENAME}", dir.trim_end_matches('/'));
+        let filtered: BTreeMap<String, String> = self
+            .custom_emoji_data_urls
+            .iter()
+            .filter(|(_, v)| v.len() <= MAX_PERSISTED_EMOJI_BYTES)
+            .take(MAX_CACHED_CUSTOM_EMOJIS)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        if let Ok(raw) = serde_json::to_string(&filtered)
+            && host::fs::write_file(&path, &raw).is_ok()
+        {
+            self.emoji_cache_dirty = false;
+        }
+    }
+
+    pub fn ensure_file_cache_loaded(&mut self) {
+        if self.file_cache_loaded {
+            return;
+        }
+        self.file_cache_loaded = true;
+        self.load_file_cache();
     }
 
     pub fn load_avatar_cache(&mut self) {
@@ -275,7 +325,19 @@ impl SlackState {
             if let Ok(raw) = host::fs::read_file(&path)
                 && let Ok(map) = serde_json::from_str::<BTreeMap<String, String>>(&raw)
             {
-                self.thumb_cache = map;
+                let original_len = map.len();
+                let mut had_oversized = false;
+                for (k, v) in map {
+                    if v.len() <= MAX_PERSISTED_THUMB_BYTES {
+                        self.thumb_cache.insert(k, v);
+                    } else {
+                        had_oversized = true;
+                    }
+                }
+                if had_oversized || original_len > MAX_CACHED_THUMBS {
+                    self.thumb_cache_dirty = true;
+                    self.save_thumb_cache();
+                }
             }
         }
     }
@@ -286,7 +348,43 @@ impl SlackState {
             if let Ok(raw) = host::fs::read_file(&path)
                 && let Ok(parsed) = serde_json::from_str::<PersistedFileCache>(&raw)
             {
-                for (id, content) in parsed.files {
+                let mut had_legacy_bloat = !parsed.custom_emojis.is_empty();
+                let mut emojis_migrated = false;
+                for (name, data_url) in parsed.custom_emojis {
+                    if data_url.len() <= MAX_PERSISTED_EMOJI_BYTES
+                        && !self.custom_emoji_data_urls.contains_key(&name)
+                    {
+                        self.custom_emoji_data_urls.insert(name, data_url);
+                        emojis_migrated = true;
+                    }
+                }
+                for (id, mut content) in parsed.files {
+                    if !content.custom_emojis.is_empty() {
+                        had_legacy_bloat = true;
+                        for (name, data_url) in std::mem::take(&mut content.custom_emojis) {
+                            if data_url.len() <= MAX_PERSISTED_EMOJI_BYTES
+                                && !self.custom_emoji_data_urls.contains_key(&name)
+                            {
+                                self.custom_emoji_data_urls.insert(name, data_url);
+                                emojis_migrated = true;
+                            }
+                        }
+                    }
+                    if content
+                        .cover_image_data_url
+                        .as_ref()
+                        .is_some_and(|m| m.len() > MAX_PERSISTED_THUMB_BYTES)
+                    {
+                        content.cover_image_data_url = None;
+                        had_legacy_bloat = true;
+                    }
+                    let before_inline = content.inline_images.len();
+                    content
+                        .inline_images
+                        .retain(|_, v| v.len() <= MAX_PERSISTED_THUMB_BYTES);
+                    if content.inline_images.len() < before_inline {
+                        had_legacy_bloat = true;
+                    }
                     if content.loaded
                         && content.last_error.is_none()
                         && content.missing_scope.is_none()
@@ -294,8 +392,11 @@ impl SlackState {
                         self.file_contents.insert(id, content);
                     }
                 }
-                for (name, data_url) in parsed.custom_emojis {
-                    self.custom_emoji_data_urls.insert(name, data_url);
+                if emojis_migrated {
+                    self.save_emoji_cache();
+                }
+                if had_legacy_bloat {
+                    self.save_file_cache();
                 }
             }
         }
@@ -337,6 +438,9 @@ impl SlackState {
         for (id, _) in ranked_ids.into_iter().take(MAX_CACHED_FILE_CONTENTS) {
             if let Some(c) = self.file_contents.get(&id) {
                 let mut cloned = c.clone();
+                // Never duplicate global workspace custom emojis inside every cached file entry!
+                // They are persisted once in `emojis.json` and merged dynamically in `file_tab_snapshot`.
+                cloned.custom_emojis.clear();
                 if cloned
                     .media_data_url
                     .as_ref()
@@ -344,18 +448,22 @@ impl SlackState {
                 {
                     cloned.media_data_url = None;
                 }
+                if cloned
+                    .cover_image_data_url
+                    .as_ref()
+                    .is_some_and(|m| m.len() > MAX_PERSISTED_THUMB_BYTES)
+                {
+                    cloned.cover_image_data_url = None;
+                }
+                cloned
+                    .inline_images
+                    .retain(|_, v| v.len() <= MAX_PERSISTED_THUMB_BYTES);
                 files.insert(id, cloned);
             }
         }
-        let custom_emojis: BTreeMap<String, String> = self
-            .custom_emoji_data_urls
-            .iter()
-            .take(MAX_CACHED_CUSTOM_EMOJIS)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
         let payload = PersistedFileCache {
             files,
-            custom_emojis,
+            custom_emojis: BTreeMap::new(),
         };
         if let Ok(raw) = serde_json::to_string(&payload) {
             let _ = host::fs::write_file(&path, &raw);
@@ -366,6 +474,8 @@ impl SlackState {
         if !self.thumb_cache_dirty {
             return;
         }
+        self.thumb_cache
+            .retain(|_, v| v.len() <= MAX_PERSISTED_THUMB_BYTES);
         while self.thumb_cache.len() > MAX_CACHED_THUMBS {
             if let Some(first_key) = self.thumb_cache.keys().next().cloned() {
                 self.thumb_cache.remove(&first_key);
@@ -384,6 +494,9 @@ impl SlackState {
     }
 
     pub fn insert_thumb_data_url(&mut self, url: impl Into<String>, data_url: String) {
+        if data_url.len() > MAX_PERSISTED_THUMB_BYTES {
+            return;
+        }
         let u = url.into();
         if self.thumb_cache.get(&u) != Some(&data_url) {
             self.thumb_cache.insert(u, data_url);
@@ -1726,6 +1839,13 @@ impl SlackState {
         };
         let tab_key = format!("file:{file_id}");
         let canvas_font_size = self.persisted.tab_font_sizes.get(&tab_key).copied();
+        let mut custom_emojis = self.custom_emoji_data_urls.clone();
+        if let Some(c) = cached {
+            for (k, v) in &c.custom_emojis {
+                custom_emojis.insert(k.clone(), v.clone());
+            }
+        }
+
         FileTabSnapshot {
             tab_key,
             can_edit,
@@ -1737,7 +1857,7 @@ impl SlackState {
             cover_image_data_url: cached.and_then(|c| c.cover_image_data_url.clone()),
             inline_images: cached.map(|c| c.inline_images.clone()).unwrap_or_default(),
             linked_files: cached.map(|c| c.linked_files.clone()).unwrap_or_default(),
-            custom_emojis: cached.map(|c| c.custom_emojis.clone()).unwrap_or_default(),
+            custom_emojis,
             channels,
             workspace_host,
             missing_scope: cached.and_then(|c| c.missing_scope.clone()),

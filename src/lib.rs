@@ -80,14 +80,38 @@ pub struct SearchPollReport {
     pub updated_keys: Vec<String>,
 }
 
-/// Builds the Tier-2 inbox query covering workspace-wide `@mentions` and DMs in 1 call.
-pub fn build_inbox_search_query(current_user_id: &str) -> String {
+/// Formats `(now_sec - days_ago * 86400)` as UTC `YYYY-MM-DD` for Slack `search.messages` `after:` filters.
+pub fn utc_date_days_ago(now_sec: i64, days_ago: i64) -> String {
+    let days = (now_sec.saturating_sub(days_ago.saturating_mul(86_400))).div_euclid(86_400);
+    // Howard Hinnant civil-from-days algorithm (UTC, zero external deps).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
+/// Builds a valid native Slack `search.messages` query for direct mentions or DMs
+/// (never using unsupported `OR` boolean syntax).
+pub fn build_inbox_search_query(current_user_id: &str, after_date: &str, dm_mode: bool) -> String {
     let uid = current_user_id.trim();
-    if uid.is_empty() {
-        "is:dm".to_owned()
+    if dm_mode || uid.is_empty() {
+        format!("is:dm after:{after_date}")
     } else {
-        format!("<@{uid}> OR is:dm")
+        format!("<@{uid}> after:{after_date}")
     }
+}
+
+/// Builds a valid native Slack `search.messages` query covering all recent workspace messages
+/// across every joined channel, private channel, DM, and thread in 1 Tier-2 call.
+pub fn build_workspace_recent_search_query(after_date: &str) -> String {
+    format!("after:{after_date}")
 }
 
 /// Batches up to `max_channels` open/pinned channel names into a single Tier-2 `search.messages`
@@ -580,7 +604,7 @@ impl SlackPlugin {
             self.state.persisted.users = users;
         }
         task.report(35, Some(100), Some("Loading channels and direct messages"));
-        let mut convs = match slack_api::list_conversations(
+        let (mut convs, discovered_teams) = match slack_api::list_conversations(
             effective_host.as_deref(),
             team_id.as_deref(),
             enterprise_id.as_deref(),
@@ -597,6 +621,9 @@ impl SlackPlugin {
             }
             Err(err) => return Err(err),
         };
+        if let Some(first_tid) = discovered_teams.into_iter().find(|t| t.starts_with('T')) {
+            self.state.persisted.search_team_id = Some(first_tid);
+        }
         // Lazily resolve DM peer profiles (`users.info`), presence (`users.getPresence`), and avatars.
         task.report(60, Some(100), Some("Resolving DM profiles & statuses"));
         let now_sec = Self::now_epoch_sec();
@@ -895,7 +922,7 @@ impl SlackPlugin {
             }
         }
         if changed {
-            self.state.save_file_cache();
+            self.state.save_emoji_cache();
         }
         changed
     }
@@ -1580,7 +1607,7 @@ impl SlackPlugin {
             self.state.save_avatar_cache();
         }
         if emojis_updated {
-            self.state.save_file_cache();
+            self.state.save_emoji_cache();
         }
         if thumbs_updated {
             self.state.save_thumb_cache();
@@ -2863,14 +2890,17 @@ impl SlackPlugin {
         self.state.custom_emojis_fetched = false;
         self.state.history_has_more.clear();
         self.state.last_search_inbox_ts = None;
+        self.state.persisted.search_team_id = None;
         self.state.last_search_channels_ts = None;
         self.state.search_seen_keys.clear();
         self.state.search_missing_scope = false;
+        self.state.search_poll_tick = 0;
         self.state.rate_limiter.clear();
         self.state.last_activity_sec.clear();
         self.state.promoted_threads.clear();
         self.state.clear_enrichment_state();
         host::cancel_schedule(TIMER_ENRICH_DRAIN);
+        self.state.save_emoji_cache();
         self.state.save_file_cache();
         self.state.sync_mode = SyncMode::Disconnected;
         self.state.last_error = None;
@@ -4418,11 +4448,69 @@ impl SlackPlugin {
         }
     }
 
+    /// Resolves a workspace `T...` team ID required by `search.messages` / `search.files`
+    /// when using an Enterprise Grid org-level token (`workspace.team_id` starts with `E...`).
+    fn resolve_search_team_id(&mut self, force_refresh: bool) -> Option<String> {
+        if !force_refresh
+            && let Some(tid) = self
+                .state
+                .persisted
+                .search_team_id
+                .as_deref()
+                .filter(|t| t.starts_with('T'))
+        {
+            return Some(tid.to_owned());
+        }
+        if !force_refresh
+            && let Some(tid) = self
+                .state
+                .persisted
+                .workspace
+                .as_ref()
+                .map(|w| w.team_id.as_str())
+                .filter(|t| t.starts_with('T'))
+        {
+            let owned = tid.to_owned();
+            self.state.persisted.search_team_id = Some(owned.clone());
+            return Some(owned);
+        }
+        let is_org_token = force_refresh
+            || self.state.persisted.workspace.as_ref().is_some_and(|w| {
+                w.team_id.starts_with('E')
+                    || w.enterprise_id.is_some()
+                    || w.team_url.contains(".enterprise.slack.com")
+            });
+        if is_org_token {
+            let ws_host = self.workspace_host().map(str::to_owned);
+            if let Ok(teams) = slack_api::list_accessible_teams(ws_host.as_deref())
+                && let Some(first) = teams.into_iter().find(|t| t.starts_with('T'))
+            {
+                self.state.persisted.search_team_id = Some(first.clone());
+                self.state.save();
+                return Some(first);
+            }
+        }
+        None
+    }
+
+    fn is_non_fatal_search_error(err: &SlackApiError) -> bool {
+        matches!(
+            err,
+            SlackApiError::Api(msg)
+                if msg.starts_with("missing_scope")
+                    || msg.starts_with("not_allowed_token_type")
+                    || msg.starts_with("enterprise_is_restricted")
+                    || msg.starts_with("team_access_not_granted")
+                    || msg.starts_with("missing_argument")
+        )
+    }
+
     /// Executes one Tier-2 `search.messages` real-time delta poll covering:
-    /// 1) Workspace-wide `@mentions` & DMs (`<@MY_UID> OR is:dm`) in 1 HTTP call
-    /// 2) Up to 8 open/pinned channels batched into 1 HTTP call (`in:#c1 OR in:#c2 ...`).
+    /// 1) Workspace-wide `@mentions` (even ticks) / DMs (odd ticks) via native Slack syntax (`<@UID> after:YYYY-MM-DD` / `is:dm after:YYYY-MM-DD`)
+    /// 2) Recent messages across ALL channels & DMs via `after:YYYY-MM-DD` (1 single Tier-2 call!)
     ///
-    /// Gracefully disables search polling for the session if the token lacks `search:read`.
+    /// Automatically supplies a resolved `T...` workspace `team_id` on Enterprise Grid org tokens
+    /// and disables itself silently if the token lacks `search:read` or search access.
     pub fn poll_search_delta(&mut self) -> Result<SearchPollReport, SlackApiError> {
         if self.state.persisted.demo_mode
             || !self.state.is_authenticated()
@@ -4447,37 +4535,68 @@ impl SlackPlugin {
             .as_ref()
             .map(|w| w.team_url.clone())
             .unwrap_or_else(|| "https://slack.com".into());
+        let mut search_team_id = self.resolve_search_team_id(false);
+
+        let now_sec = Self::now_epoch_sec();
+        let after_date = utc_date_days_ago(now_sec, 1);
+        let tick = self.state.search_poll_tick;
+        self.state.search_poll_tick = tick.wrapping_add(1);
 
         let mut report = SearchPollReport::default();
         let mut updated_tabs: std::collections::BTreeSet<String> =
             std::collections::BTreeSet::new();
         let mut notify_samples: Vec<(String, String, String)> = Vec::new();
 
-        // 1. Workspace-wide mentions & DMs (1 Tier-2 call).
-        let inbox_query = build_inbox_search_query(&current_uid);
+        // 1. Dedicated inbox query (alternating `<@MY_UID> after:YYYY-MM-DD` and `is:dm after:YYYY-MM-DD`)
+        //    so high-volume channel chatter never pushes out direct mentions or 1:1 DMs.
+        let inbox_query = build_inbox_search_query(&current_uid, &after_date, tick % 2 == 1);
         report.http_calls += 1;
-        let inbox_hits = match slack_api::search_messages_sorted(
+        let inbox_res = slack_api::search_messages_sorted(
             effective_host.as_deref(),
             &inbox_query,
             20,
+            search_team_id.as_deref(),
             &self.state.persisted.users,
             &current_uid,
             &team_url,
-        ) {
+        );
+        let inbox_hits = match inbox_res {
             Ok(h) => h,
             Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
                 slack_api::search_messages_sorted(
                     effective_host.as_deref(),
                     &inbox_query,
                     20,
+                    search_team_id.as_deref(),
                     &self.state.persisted.users,
                     &current_uid,
                     &team_url,
                 )?
             }
-            Err(SlackApiError::Api(code))
-                if code == "missing_scope" || code == "not_allowed_token_type" =>
+            Err(SlackApiError::Api(ref msg))
+                if msg.starts_with("missing_argument") && search_team_id.is_none() =>
             {
+                // Org-level token that wasn't flagged as Enterprise yet: resolve `T...` via `auth.teams.list` and retry once.
+                search_team_id = self.resolve_search_team_id(true);
+                match slack_api::search_messages_sorted(
+                    effective_host.as_deref(),
+                    &inbox_query,
+                    20,
+                    search_team_id.as_deref(),
+                    &self.state.persisted.users,
+                    &current_uid,
+                    &team_url,
+                ) {
+                    Ok(h) => h,
+                    Err(retry_err) if Self::is_non_fatal_search_error(&retry_err) => {
+                        self.state.search_missing_scope = true;
+                        host::cancel_schedule(TIMER_SEARCH_POLL);
+                        return Ok(report);
+                    }
+                    Err(retry_err) => return Err(retry_err),
+                }
+            }
+            Err(ref err) if Self::is_non_fatal_search_error(err) => {
                 self.state.search_missing_scope = true;
                 host::cancel_schedule(TIMER_SEARCH_POLL);
                 return Ok(report);
@@ -4493,38 +4612,26 @@ impl SlackPlugin {
             &mut notify_samples,
         );
 
-        // 2. Batched open + pinned channel delta poll (up to 8 channels in 1 Tier-2 call).
-        let mut channel_names: Vec<String> = Vec::new();
-        for key_str in self
+        // 2. Single workspace-wide recent feed (`after:YYYY-MM-DD`, count=40) covering ALL open,
+        //    pinned, and joined channels + DMs in 1 valid Tier-2 call (zero `OR` operator issues).
+        let watched_channels = self
             .state
             .visible_tabs
             .iter()
             .chain(self.state.open_tabs.iter())
             .chain(self.state.persisted.pinned_keys.iter())
-        {
-            if let Some(key) = ConversationKey::parse(key_str)
-                && matches!(
-                    key.kind,
-                    ConversationKind::Channel | ConversationKind::PrivateChannel
-                )
-                && let Some(conv) = self.state.persisted.conversations.get(&key.channel_id)
-            {
-                let name = conv.name.trim().trim_start_matches('#').to_owned();
-                if !name.is_empty() && !channel_names.iter().any(|n| n == &name) {
-                    channel_names.push(name);
-                    if channel_names.len() >= 8 {
-                        break;
-                    }
-                }
-            }
-        }
-        if let Some(batch_query) = build_batched_channel_search_query(&channel_names, 8) {
-            report.channels_batched = channel_names.len();
+            .filter(|k| k.starts_with("ch:"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        if watched_channels > 0 {
+            let recent_query = build_workspace_recent_search_query(&after_date);
+            report.channels_batched = watched_channels;
             report.http_calls += 1;
             let batch_hits = match slack_api::search_messages_sorted(
                 effective_host.as_deref(),
-                &batch_query,
-                30,
+                &recent_query,
+                40,
+                search_team_id.as_deref(),
                 &self.state.persisted.users,
                 &current_uid,
                 &team_url,
@@ -4533,16 +4640,15 @@ impl SlackPlugin {
                 Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
                     slack_api::search_messages_sorted(
                         effective_host.as_deref(),
-                        &batch_query,
-                        30,
+                        &recent_query,
+                        40,
+                        search_team_id.as_deref(),
                         &self.state.persisted.users,
                         &current_uid,
                         &team_url,
                     )?
                 }
-                Err(SlackApiError::Api(code))
-                    if code == "missing_scope" || code == "not_allowed_token_type" =>
-                {
+                Err(ref err) if Self::is_non_fatal_search_error(err) => {
                     self.state.search_missing_scope = true;
                     host::cancel_schedule(TIMER_SEARCH_POLL);
                     return Ok(report);
@@ -4557,6 +4663,17 @@ impl SlackPlugin {
                 &mut updated_tabs,
                 &mut notify_samples,
             );
+        }
+
+        // Clear any stale `missing_argument` banner once search polling succeeds cleanly.
+        if self
+            .state
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("missing_argument"))
+        {
+            self.state.last_error = None;
+            self.push_sidebar_snapshot();
         }
 
         if report.new_messages > 0 {
@@ -4891,14 +5008,19 @@ impl SlackPlugin {
             }
         }
 
-        if collected.is_empty()
-            && missing_scope.is_some()
-            && let Ok(found) =
-                slack_api::search_files(ws_host.as_deref(), "*", 40, &self.state.persisted.users)
-            && !found.is_empty()
-        {
-            collected.extend(found);
-            missing_scope = None;
+        if collected.is_empty() && missing_scope.is_some() {
+            let search_tid = self.resolve_search_team_id(false);
+            if let Ok(found) = slack_api::search_files(
+                ws_host.as_deref(),
+                "*",
+                40,
+                search_tid.as_deref(),
+                &self.state.persisted.users,
+            ) && !found.is_empty()
+            {
+                collected.extend(found);
+                missing_scope = None;
+            }
         }
 
         self.state.persisted.files_missing_scope = missing_scope;
@@ -5082,6 +5204,7 @@ impl SlackPlugin {
         _ctx: &Invocation,
     ) -> Result<(), Error> {
         self.state.ensure_loaded();
+        self.state.ensure_file_cache_loaded();
         let fid = file_id.trim();
         if fid.is_empty() {
             return Err(Error::Invalid("file id must not be empty".into()));
@@ -5179,6 +5302,7 @@ impl SlackPlugin {
     }
 
     pub fn load_file_content(&mut self, file_id: &str, force: bool) {
+        self.state.ensure_file_cache_loaded();
         if self.state.persisted.demo_mode {
             return;
         }
@@ -5280,10 +5404,6 @@ impl SlackPlugin {
                                 missing_linked_ids.push(rid);
                             }
                         }
-                        for (name, data_url) in &self.state.custom_emoji_data_urls {
-                            content.custom_emojis.insert(name.clone(), data_url.clone());
-                        }
-
                         // Phase 1 fast render: push the sanitized Canvas immediately so even large
                         // 24-min Canvases appear on screen right away instead of blocking on hydration!
                         self.state
@@ -5396,12 +5516,7 @@ impl SlackPlugin {
                         }
                         emoji_scan.push_str(&clean_html);
                         let emoji_names = slack_files::extract_custom_emoji_names(&emoji_scan);
-                        self.hydrate_custom_emojis(emoji_names.iter().cloned(), 16);
-                        for name in emoji_names {
-                            if let Some(val) = self.state.custom_emoji_data_urls.get(&name) {
-                                content.custom_emojis.insert(name, val.clone());
-                            }
-                        }
+                        self.hydrate_custom_emojis(emoji_names, 16);
                     } else if file.kind == SlackFileKind::Image {
                         let mime = if resp_mime.starts_with("image/") {
                             resp_mime
@@ -5589,6 +5704,7 @@ impl SlackPlugin {
         cmd: FileTabCommand,
         ctx: &Invocation,
     ) -> Result<(), Error> {
+        self.state.ensure_file_cache_loaded();
         let tab_key = format!("file:{file_id}");
         match cmd {
             FileTabCommand::Ready => {
@@ -5742,8 +5858,6 @@ impl Plugin for SlackPlugin {
         if self.state.is_authenticated() && !self.state.persisted.demo_mode {
             if self.state.persisted.conversations.is_empty() {
                 let _ = self.sync_workspace();
-            } else if self.state.persisted.sections.is_empty() {
-                let _ = self.sync_slack_sections(false);
             }
             self.maybe_auto_connect_socket_mode(None);
         }
@@ -5972,6 +6086,7 @@ impl Views for SlackPlugin {
             if let Some(vis) = event.tab_visibility() {
                 let file_id = vis.key.strip_prefix("file:").unwrap_or(&vis.key);
                 if vis.visible {
+                    self.state.ensure_file_cache_loaded();
                     self.state.open_file_tabs.insert(file_id.to_owned());
                     self.push_file_tab_snapshot(file_id);
                 }

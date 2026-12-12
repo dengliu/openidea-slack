@@ -4800,11 +4800,27 @@ fn scenario_30_scroll_back_older_history_pagination_and_memory_retention() {
 fn scenario_31_batched_search_messages_poller_and_benchmark() {
     use openidea_plugin_dengliu_slack::{
         build_batched_channel_search_query, build_inbox_search_query,
+        build_workspace_recent_search_query, utc_date_days_ago,
     };
 
-    // Unit checks for query builders.
-    assert_eq!(build_inbox_search_query("U_ME"), "<@U_ME> OR is:dm");
-    assert_eq!(build_inbox_search_query(""), "is:dm");
+    // Unit checks for query builders (valid native Slack syntax, zero unsupported `OR`).
+    assert_eq!(utc_date_days_ago(1_766_000_000, 1), "2025-12-16");
+    assert_eq!(
+        build_inbox_search_query("U_ME", "2025-12-16", false),
+        "<@U_ME> after:2025-12-16"
+    );
+    assert_eq!(
+        build_inbox_search_query("U_ME", "2025-12-16", true),
+        "is:dm after:2025-12-16"
+    );
+    assert_eq!(
+        build_inbox_search_query("", "2025-12-16", false),
+        "is:dm after:2025-12-16"
+    );
+    assert_eq!(
+        build_workspace_recent_search_query("2025-12-16"),
+        "after:2025-12-16"
+    );
     assert_eq!(
         build_batched_channel_search_query(
             &[
@@ -4889,7 +4905,12 @@ fn scenario_31_batched_search_messages_poller_and_benchmark() {
                     "error": "missing_scope"
                 })));
             }
-            if req.url.contains("is%3Adm") {
+            if req.url.contains("%3C%40U_ME%3E") || req.url.contains("is%3Adm") {
+                assert!(
+                    !req.url.contains("+OR+") && !req.url.contains("%20OR%20"),
+                    "Slack search must never emit unsupported OR operator: {}",
+                    req.url
+                );
                 if p == 0 {
                     // Baseline poll returns only historical messages (watermark seeding, zero spam).
                     return Ok(json_ok(serde_json::json!({
@@ -5530,4 +5551,249 @@ fn scenario_33_two_phase_micro_batch_enrichment_and_negative_cache() {
         "[BENCH #3 two-phase micro-batch enrichment] calls before first TabSnapshot: 61 -> 1 (61x faster TTFR); blocking HTTP calls per Wasm turn: {} -> {} (-{:.1}%); deferred micro-batches drained: {} ticks; negative-cache repeat misses: 1 -> 0 (-100%)",
         baseline_blocking_calls, sync_turn_http_calls, reduction_pct, drain_ticks
     );
+}
+
+#[test]
+fn scenario_34_enterprise_grid_search_team_id_and_compact_cache_split() {
+    use openidea_plugin::host;
+    use openidea_plugin_dengliu_slack::state::CachedFileContent;
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-enterprise-grid");
+    host.set_setting("searchPollIntervalSec", "15");
+
+    let teams_list_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let teams_list_calls_c = teams_list_calls.clone();
+    let search_urls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let search_urls_c = search_urls.clone();
+    let fail_search_missing_arg = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_search_missing_arg_c = fail_search_missing_arg.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "E06TQF57079",
+                "enterprise_id": "E06TQF57079",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/auth.teams.list") {
+            teams_list_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "teams": [{"id": "T06WORK123", "name": "Microsoft AI Core"}]
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{
+                    "id": "C_ENG",
+                    "name": "engineering",
+                    "is_channel": true
+                }]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": [{
+                    "ts": "1766000001.000100",
+                    "user": "U_ME",
+                    "text": "hello"
+                }]
+            })));
+        }
+        if req.url.contains("/search.messages") {
+            search_urls_c.lock().unwrap().push(req.url.clone());
+            if fail_search_missing_arg_c.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "missing_argument",
+                    "response_metadata": {"messages": ["[ERROR] missing required field: team_id"]}
+                })));
+            }
+            // Enterprise Grid org tokens MUST supply `team_id=T...` and never emit unsupported `OR`.
+            assert!(
+                req.url.contains("team_id=T06WORK123"),
+                "Enterprise Grid search.messages missing workspace team_id: {}",
+                req.url
+            );
+            assert!(
+                !req.url.contains("+OR+") && !req.url.contains("%20OR%20"),
+                "Invalid Slack OR operator in query: {}",
+                req.url
+            );
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": {
+                    "matches": [{
+                        "ts": "1766000010.000100",
+                        "user": "U_ALEX",
+                        "username": "Alex",
+                        "text": "Enterprise Grid search works!",
+                        "channel": {"id": "C_ENG", "name": "engineering", "is_channel": true}
+                    }]
+                }
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "online": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    // 1. Seed a legacy bloated `files_cache.json` (duplicated custom_emojis inside every file)
+    //    and an oversized 300 KiB entry in `thumbs.json` before plugin activation!
+    let plugin_dir = host::fs::plugin_dir().unwrap();
+    let big_emoji_payload = format!("data:image/png;base64,{}", "A".repeat(4096));
+    let mut dup_emojis = std::collections::BTreeMap::new();
+    for i in 0..8 {
+        dup_emojis.insert(format!("team_emoji_{i}"), big_emoji_payload.clone());
+    }
+    let mut legacy_files = std::collections::BTreeMap::new();
+    for f in ["F_DOC_1", "F_DOC_2", "F_DOC_3"] {
+        legacy_files.insert(
+            f.to_owned(),
+            CachedFileContent {
+                content_html: Some("<p>Spec doc</p>".into()),
+                custom_emojis: dup_emojis.clone(),
+                loaded: true,
+                ..CachedFileContent::default()
+            },
+        );
+    }
+    let legacy_files_raw = serde_json::to_string(&serde_json::json!({
+        "files": legacy_files,
+        "custom_emojis": dup_emojis,
+    }))
+    .unwrap();
+    let legacy_files_len = legacy_files_raw.len();
+    host::fs::write_file(&format!("{plugin_dir}/files_cache.json"), &legacy_files_raw).unwrap();
+
+    let mut legacy_thumbs = std::collections::BTreeMap::new();
+    legacy_thumbs.insert(
+        "https://small.example/icon.png".to_owned(),
+        "data:image/png;base64,AAAA".to_owned(),
+    );
+    legacy_thumbs.insert(
+        "https://huge.example/hero.png".to_owned(),
+        format!("data:image/png;base64,{}", "B".repeat(250_000)),
+    );
+    host::fs::write_file(
+        &format!("{plugin_dir}/thumbs.json"),
+        &serde_json::to_string(&legacy_thumbs).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Activate: `files_cache.json` is NOT eagerly loaded during activate(), and oversized
+    //    `thumbs.json` blobs are stripped & compacted immediately on startup!
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    assert!(
+        !plugin.state.file_cache_loaded,
+        "files_cache.json must be lazy-loaded, not parsed synchronously in activate()"
+    );
+    assert!(
+        plugin
+            .state
+            .thumb_cache
+            .contains_key("https://small.example/icon.png")
+    );
+    assert!(
+        !plugin
+            .state
+            .thumb_cache
+            .contains_key("https://huge.example/hero.png"),
+        "oversized >160 KiB thumb must be pruned on load"
+    );
+
+    // 3. Lazy-loading file cache migrates emojis to `emojis.json` & rewrites compacted `files_cache.json`!
+    plugin.state.ensure_file_cache_loaded();
+    assert!(plugin.state.file_cache_loaded);
+    let compacted_files_raw =
+        host::fs::read_file(&format!("{plugin_dir}/files_cache.json")).unwrap();
+    let emojis_raw = host::fs::read_file(&format!("{plugin_dir}/emojis.json")).unwrap();
+    assert!(
+        compacted_files_raw.len() * 10 < legacy_files_len,
+        "compacted files_cache.json ({}) should be >10x smaller than legacy bloated ({})",
+        compacted_files_raw.len(),
+        legacy_files_len
+    );
+    assert!(emojis_raw.contains("team_emoji_0"));
+    // Even though per-file `custom_emojis` was stripped, `file_tab_snapshot` merges `emojis.json`!
+    let fsnap = plugin.state.file_tab_snapshot("F_DOC_1");
+    assert!(fsnap.custom_emojis.contains_key("team_emoji_0"));
+
+    // 4. Enterprise Grid `E...` -> `T...` workspace team_id resolution for `search.messages`!
+    let inv = host.invocation();
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_ENG"))
+        .unwrap();
+    let report = plugin.poll_search_delta().unwrap();
+    assert_eq!(report.http_calls, 2);
+    assert_eq!(
+        teams_list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "auth.teams.list should be called once and cached"
+    );
+    assert_eq!(
+        plugin.state.persisted.search_team_id.as_deref(),
+        Some("T06WORK123")
+    );
+    // Second tick reuses cached `search_team_id` with ZERO extra `auth.teams.list` calls,
+    // and alternates `<@U_ME> after:...` -> `is:dm after:...`!
+    let _ = plugin.poll_search_delta().unwrap();
+    assert_eq!(
+        teams_list_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    {
+        let urls = search_urls.lock().unwrap();
+        assert!(
+            urls.iter().any(|u| u.contains("%3C%40U_ME%3E%20after%3A")),
+            "urls: {:?}",
+            *urls
+        );
+        assert!(
+            urls.iter().any(|u| u.contains("is%3Adm%20after%3A")),
+            "urls: {:?}",
+            *urls
+        );
+        assert!(
+            urls.iter().any(|u| u.contains("query=after%3A")),
+            "urls: {:?}",
+            *urls
+        );
+    }
+
+    // 5. If `search.messages` still fails with `missing_argument`, degrade gracefully without
+    //    showing a red sidebar error banner!
+    fail_search_missing_arg.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin.handle_events(&[Event::Timer("slack-poll-search".into())], &inv);
+    assert!(plugin.state.search_missing_scope);
+    assert!(
+        plugin.state.last_error.is_none(),
+        "non-fatal search missing_argument must disable search poller silently without red banner"
+    );
+    assert!(!host.timers().contains_key("slack-poll-search"));
 }
