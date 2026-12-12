@@ -217,12 +217,20 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
     let user_id = v["user"].as_str().unwrap_or_default().to_owned();
     let author_name = users
         .get(&user_id)
-        .map(|u| u.display_name.clone())
+        .map(|u| u.display_name.as_str())
+        .filter(|s| !s.is_empty() && *s != user_id)
+        .map(str::to_owned)
         .or_else(|| {
-            v["username"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+            [
+                v["user_profile"]["display_name"].as_str(),
+                v["user_profile"]["real_name"].as_str(),
+                v["username"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .find(|s| !s.is_empty() && *s != user_id)
+            .map(str::to_owned)
         })
         .unwrap_or_else(|| {
             if user_id.is_empty() {
