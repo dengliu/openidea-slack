@@ -23,6 +23,7 @@ import {
   CanvasIcon,
   CheckIcon,
   ChevronIcon,
+  CloudDownloadIcon,
   CodeIcon,
   FileDocIcon,
   FolderIcon,
@@ -1385,6 +1386,20 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                     </div>
                   </div>
                   <div className="file-row-actions">
+                    {!f.isCanvas && (
+                      <button
+                        type="button"
+                        className="icon-btn file-row-split-btn"
+                        aria-label={`Download ${f.title}`}
+                        title="Download to ~/Downloads"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          send({ op: "downloadFile", fileId: f.id });
+                        }}
+                      >
+                        <CloudDownloadIcon size={12} />
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="icon-btn file-row-split-btn"

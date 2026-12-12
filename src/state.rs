@@ -245,6 +245,7 @@ pub struct SlackState {
     pub desktop_token_auto_detected: bool,
     pub desktop_leveldb_roots_override: Option<Vec<String>>,
     pub desktop_cookie_paths_override: Option<Vec<String>>,
+    pub downloads_dir_override: Option<String>,
     pub rtm_ping_id: u64,
     pub rtm_using_user_token: bool,
     pub signing_in: bool,

@@ -4,6 +4,7 @@ import {
   CanvasIcon,
   ChevronDownIcon,
   CloseIcon,
+  CloudDownloadIcon,
   ExternalLinkIcon,
   LockIcon,
 } from "../shared/icons";
@@ -44,6 +45,7 @@ export interface LinkPreviewCardProps {
   customEmojis?: Record<string, string>;
   onOpenUrl?: (url: string) => void;
   onOpenFile?: (fileId: string, url?: string) => void;
+  onDownloadFile?: (fileId: string, url?: string) => void;
   onDismiss?: () => void;
   onLoadThumbnail?: () => void;
   onConnectProvider?: (provider: string, url: string) => void;
@@ -66,6 +68,7 @@ export function LinkPreviewCard({
   customEmojis = {},
   onOpenUrl,
   onOpenFile,
+  onDownloadFile,
   onDismiss,
   onLoadThumbnail,
   onConnectProvider,
@@ -534,6 +537,20 @@ export function LinkPreviewCard({
             ) : (
               preview.title && <span className="unfurl-title">{preview.title}</span>
             )}
+            {preview.isFile && preview.fileId && onDownloadFile && (
+              <button
+                type="button"
+                className="icon-btn unfurl-download-btn"
+                aria-label={`Download ${preview.title || "file"}`}
+                title="Download to ~/Downloads"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onDownloadFile(preview.fileId!, preview.url || undefined);
+                }}
+              >
+                <CloudDownloadIcon size={14} />
+              </button>
+            )}
           </div>
 
           {preview.text && <p className="unfurl-desc">{renderInlineCodeText(preview.text)}</p>}
@@ -581,19 +598,35 @@ export function LinkPreviewCard({
       </div>
 
       {preview.imageDataUrl && (
-        <button
-          type="button"
-          className="unfurl-image-btn"
-          title={`Open ${preview.url || "image"}`}
-          onClick={open}
-        >
-          <img
-            className="unfurl-image"
-            src={preview.imageDataUrl}
-            alt={preview.title || preview.siteName || "Preview thumbnail"}
-            draggable={false}
-          />
-        </button>
+        <div className="unfurl-image-wrap">
+          <button
+            type="button"
+            className="unfurl-image-btn"
+            title={`Open ${preview.url || "image"}`}
+            onClick={open}
+          >
+            <img
+              className="unfurl-image"
+              src={preview.imageDataUrl}
+              alt={preview.title || preview.siteName || "Preview thumbnail"}
+              draggable={false}
+            />
+          </button>
+          {preview.isFile && preview.fileId && onDownloadFile && (
+            <button
+              type="button"
+              className="unfurl-image-download-overlay"
+              aria-label={`Download ${preview.title || "image"}`}
+              title="Download to ~/Downloads"
+              onClick={(e) => {
+                e.stopPropagation();
+                onDownloadFile(preview.fileId!, preview.url || undefined);
+              }}
+            >
+              <CloudDownloadIcon size={16} />
+            </button>
+          )}
+        </div>
       )}
     </div>
   );

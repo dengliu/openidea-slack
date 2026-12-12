@@ -4523,6 +4523,9 @@ impl SlackPlugin {
             SidebarCommand::OpenFile { file_id, split } => {
                 self.open_file_tab(&file_id, None, true, split, ctx)?;
             }
+            SidebarCommand::DownloadFile { file_id } => {
+                let _ = self.download_slack_file(&file_id, None);
+            }
             SidebarCommand::ToggleStarFile { file_id } => {
                 self.toggle_and_sync_file_star(&file_id);
             }
@@ -4964,6 +4967,19 @@ impl SlackPlugin {
                     .or_else(|| url.as_deref().and_then(slack_files::parse_slack_file_url));
                 if let Some(fid) = resolved_id {
                     self.open_file_tab(&fid, url.as_deref(), true, split, ctx)?;
+                } else if let Some(u) = url {
+                    let _ = host::open_url(&u);
+                }
+            }
+            TabCommand::DownloadFile { file_id, url } => {
+                let resolved_id = file_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| url.as_deref().and_then(slack_files::parse_slack_file_url));
+                if let Some(fid) = resolved_id {
+                    let _ = self.download_slack_file(&fid, url.as_deref());
                 } else if let Some(u) = url {
                     let _ = host::open_url(&u);
                 }
@@ -7849,6 +7865,211 @@ impl SlackPlugin {
         self.state.save();
     }
 
+    /// Downloads a Slack file (PDF, PNG, image, document, code, or Markdown export of a Canvas)
+    /// directly into `~/Downloads`, deconflicting existing filenames (`name (1).ext`) and reusing
+    /// already-cached bytes when available.
+    pub fn download_slack_file(
+        &mut self,
+        file_id: &str,
+        fallback_url: Option<&str>,
+    ) -> Result<(String, String), String> {
+        self.state.ensure_file_cache_loaded();
+        let _task = host::begin_task("Downloading Slack file…", false);
+
+        if !self.state.persisted.demo_mode && self.state.is_authenticated() {
+            let needs_info = self
+                .state
+                .persisted
+                .files
+                .get(file_id)
+                .is_none_or(|f| f.url_private_download.is_none() && f.url_private.is_none());
+            if needs_info {
+                self.maybe_proactively_refresh_slack_oauth();
+                let ws_host = self.workspace_host().map(str::to_owned);
+                let res = slack_api::fetch_file_info(
+                    ws_host.as_deref(),
+                    file_id,
+                    &self.state.persisted.users,
+                );
+                let res = match res {
+                    Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                        slack_api::fetch_file_info(
+                            ws_host.as_deref(),
+                            file_id,
+                            &self.state.persisted.users,
+                        )
+                    }
+                    other => other,
+                };
+                if let Ok(fresh) = res {
+                    self.state.upsert_files(vec![fresh]);
+                    self.state.save();
+                }
+            }
+        }
+
+        let file = self
+            .state
+            .persisted
+            .files
+            .get(file_id)
+            .cloned()
+            .unwrap_or_else(|| SlackFile {
+                id: file_id.to_owned(),
+                title: file_id.to_owned(),
+                url_private_download: fallback_url.map(str::to_owned),
+                ..SlackFile::default()
+            });
+
+        let bytes: Vec<u8> = if file.is_canvas {
+            if self
+                .state
+                .file_contents
+                .get(file_id)
+                .and_then(|c| c.content_markdown.as_deref())
+                .is_none()
+            {
+                self.load_file_content(file_id, false);
+            }
+            self.state
+                .file_contents
+                .get(file_id)
+                .and_then(|c| c.content_markdown.as_deref())
+                .map(|md| md.as_bytes().to_vec())
+                .ok_or_else(|| {
+                    "Could not export Canvas Markdown — click Refresh and try again.".to_owned()
+                })?
+        } else if let Some(cached_bytes) = self
+            .state
+            .file_contents
+            .get(file_id)
+            .and_then(|c| c.media_data_url.as_deref())
+            .and_then(slack_files::base64_standard_decode)
+        {
+            cached_bytes
+        } else if let Some(cached_text) = self
+            .state
+            .file_contents
+            .get(file_id)
+            .and_then(|c| c.content_code.as_deref().or(c.content_markdown.as_deref()))
+        {
+            cached_text.as_bytes().to_vec()
+        } else if self.state.persisted.demo_mode {
+            format!("Demo Slack file: {}\n", file.title).into_bytes()
+        } else {
+            let mut candidates: Vec<String> = Vec::new();
+            for u in [
+                file.url_private_download.as_deref(),
+                file.url_private.as_deref(),
+                fallback_url,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if u.starts_with("https://") && !candidates.iter().any(|c| c == u) {
+                    candidates.push(u.to_owned());
+                }
+            }
+            if candidates.is_empty() {
+                if let Some(perm) = file.permalink.as_deref() {
+                    let _ = host::open_url(perm);
+                }
+                return Err("No downloadable URL available for this Slack file.".into());
+            }
+            let mut downloaded: Option<Vec<u8>> = None;
+            let mut last_err: Option<SlackApiError> = None;
+            for url in &candidates {
+                match slack_api::download_private_file(url) {
+                    Ok((b, _)) if !b.is_empty() => {
+                        downloaded = Some(b);
+                        break;
+                    }
+                    Ok(_) => {
+                        last_err = Some(SlackApiError::Transport(
+                            "Slack returned empty file bytes.".into(),
+                        ));
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+            match downloaded {
+                Some(b) => b,
+                None => {
+                    let msg = last_err
+                        .map(|e| e.message())
+                        .unwrap_or_else(|| "Failed to download file from Slack.".into());
+                    if msg.contains("16 MiB")
+                        && let Some(u) = candidates.first().or(file.permalink.as_ref())
+                    {
+                        let _ = host::open_url(u);
+                        host::notify(
+                            NotificationLevel::Info,
+                            "Opening Large File in Browser",
+                            "File exceeds 16 MiB plugin limit — opened in browser to download.",
+                        );
+                    }
+                    return Err(msg);
+                }
+            }
+        };
+
+        let downloads_dir = self
+            .state
+            .downloads_dir_override
+            .as_deref()
+            .unwrap_or("~/Downloads")
+            .trim_end_matches('/');
+        let base_name = slack_files::sanitize_download_filename(
+            &file.name,
+            &file.title,
+            &file.filetype,
+            &file.mimetype,
+            file.is_canvas,
+        );
+        let (stem, ext) = slack_files::split_filename_for_suffix(&base_name);
+        let mut chosen_name = base_name.clone();
+        let mut dest_path = format!("{downloads_dir}/{chosen_name}");
+        for n in 1..=99u32 {
+            match host::fs::stat(&dest_path) {
+                Ok(_) => {
+                    chosen_name = format!("{stem} ({n}){ext}");
+                    dest_path = format!("{downloads_dir}/{chosen_name}");
+                }
+                Err(_) => break,
+            }
+        }
+
+        match host::fs::write_bytes(&dest_path, &bytes) {
+            Ok(()) => {
+                host::notify(
+                    NotificationLevel::Info,
+                    "Downloaded to ~/Downloads",
+                    &chosen_name,
+                );
+                Ok((dest_path, chosen_name))
+            }
+            Err(Error::Denied(_)) => {
+                let _ = host::open_permissions();
+                let msg =
+                    "Grant ~/Downloads write access in Plugin Permissions to download Slack files."
+                        .to_owned();
+                host::notify(
+                    NotificationLevel::Warning,
+                    "Downloads Permission Needed",
+                    &msg,
+                );
+                Err(msg)
+            }
+            Err(err) => {
+                let msg = format!("Could not save {chosen_name}: {err:?}");
+                host::notify(NotificationLevel::Error, "Slack Download Failed", &msg);
+                Err(msg)
+            }
+        }
+    }
+
     fn create_and_open_canvas(&mut self, title: &str, ctx: &Invocation) -> Result<(), Error> {
         let initial_md = format!("# {title}\n\n## Context\n\n");
         let canvas_id = if self.state.persisted.demo_mode {
@@ -8242,6 +8463,20 @@ impl SlackPlugin {
                     let _ = host::open_url(&u);
                 }
             }
+            FileTabCommand::DownloadFile => match self.download_slack_file(file_id, None) {
+                Ok((path, filename)) => {
+                    if let Ok(json) =
+                        serde_json::to_string(&FileTabOutbound::Downloaded { path, filename })
+                    {
+                        let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
+                    }
+                }
+                Err(message) => {
+                    if let Ok(json) = serde_json::to_string(&FileTabOutbound::Error { message }) {
+                        let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
+                    }
+                }
+            },
             FileTabCommand::SearchMentions { kind, query } => {
                 let q = query.trim();
                 let mut found_users = Vec::new();

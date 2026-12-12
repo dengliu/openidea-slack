@@ -2447,6 +2447,44 @@ textarea:focus-visible {
   color: var(--fg-muted);
 }
 
+.unfurl-image-wrap {
+  position: relative;
+  display: inline-flex;
+  align-self: flex-start;
+}
+
+.unfurl-image-download-overlay {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 30px;
+  height: 30px;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(29, 28, 29, 0.78);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 120ms ease, background 120ms ease;
+}
+
+.unfurl-image-wrap:hover .unfurl-image-download-overlay,
+.unfurl-image-download-overlay:focus-visible {
+  opacity: 1;
+}
+
+.unfurl-image-download-overlay:hover {
+  background: rgba(29, 28, 29, 0.94);
+}
+
+.unfurl-download-btn {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
 .unfurl-thumb-btn,
 .unfurl-image-btn {
   padding: 0;
@@ -4773,6 +4811,13 @@ textarea:focus-visible {
   align-items: center;
   text-align: center;
   gap: 10px;
+}
+
+.file-fallback-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .muted-hint {

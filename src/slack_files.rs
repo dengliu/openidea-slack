@@ -1306,6 +1306,157 @@ pub fn decode_html_entities(s: &str) -> String {
         .replace("&ldquo;", "“")
 }
 
+/// Builds a safe, portable download filename for saving a Slack file (PDF, PNG, image, code,
+/// document, or Markdown export of a Canvas) into `~/Downloads`.
+pub fn sanitize_download_filename(
+    name: &str,
+    title: &str,
+    filetype: &str,
+    mimetype: &str,
+    is_canvas: bool,
+) -> String {
+    let raw = if !name.trim().is_empty() && !is_slack_file_id(name.trim()) {
+        name.trim()
+    } else if !title.trim().is_empty() {
+        title.trim()
+    } else if is_canvas {
+        "slack-canvas"
+    } else {
+        "slack-file"
+    };
+    let mut cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while cleaned.starts_with('.') {
+        cleaned.remove(0);
+    }
+    let cleaned = cleaned.trim().to_owned();
+    let mut stem = if cleaned.is_empty() {
+        if is_canvas {
+            "slack-canvas".to_owned()
+        } else {
+            "slack-file".to_owned()
+        }
+    } else {
+        cleaned
+    };
+
+    let inferred_ext = if is_canvas {
+        Some("md")
+    } else {
+        let ft = filetype.trim().to_ascii_lowercase();
+        let mt = mimetype.trim().to_ascii_lowercase();
+        match ft.as_str() {
+            "pdf" => Some("pdf"),
+            "png" => Some("png"),
+            "jpg" | "jpeg" => Some("jpg"),
+            "gif" => Some("gif"),
+            "webp" => Some("webp"),
+            "svg" => Some("svg"),
+            "mp4" => Some("mp4"),
+            "mov" => Some("mov"),
+            "mp3" => Some("mp3"),
+            "wav" => Some("wav"),
+            "csv" => Some("csv"),
+            "json" => Some("json"),
+            "zip" => Some("zip"),
+            "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "yaml" | "yml"
+            | "toml" | "py" | "rs" | "ts" | "tsx" | "js" | "go" | "java" | "sql" | "sh" | "log" => {
+                None
+            }
+            _ => match mt.as_str() {
+                "application/pdf" => Some("pdf"),
+                "image/png" => Some("png"),
+                "image/jpeg" => Some("jpg"),
+                "image/gif" => Some("gif"),
+                "image/webp" => Some("webp"),
+                "image/svg+xml" => Some("svg"),
+                _ => None,
+            },
+        }
+    };
+
+    // Cap overly long titles before appending extension.
+    if stem.chars().count() > 150 {
+        stem = stem
+            .chars()
+            .take(150)
+            .collect::<String>()
+            .trim_end()
+            .to_owned();
+    }
+
+    if let Some(ext) = inferred_ext {
+        let suffix = format!(".{ext}");
+        let has_matching = stem.to_ascii_lowercase().ends_with(&suffix);
+        let has_any_ext = !is_canvas
+            && stem.rsplit_once('.').is_some_and(|(base, tail)| {
+                !base.is_empty()
+                    && !tail.is_empty()
+                    && tail.len() <= 6
+                    && tail.chars().all(|c| c.is_ascii_alphanumeric())
+            });
+        if is_canvas {
+            if let Some(stripped) = stem.strip_suffix(".canvas") {
+                stem = stripped.to_owned();
+            }
+            if !stem.to_ascii_lowercase().ends_with(".md") {
+                stem.push_str(".md");
+            }
+        } else if !has_matching && !has_any_ext {
+            stem.push_str(&suffix);
+        }
+    }
+    stem
+}
+
+/// Splits a download filename into `(stem, ext_with_dot)` for collision suffixes (`deck (1).pdf`).
+pub fn split_filename_for_suffix(filename: &str) -> (&str, &str) {
+    if let Some(dot) = filename.rfind('.')
+        && dot > 0
+        && filename.len() - dot <= 8
+    {
+        return (&filename[..dot], &filename[dot..]);
+    }
+    (filename, "")
+}
+
+/// Decodes a standard base64 string (or `data:...;base64,...` URL) back into raw bytes.
+pub fn base64_standard_decode(input: &str) -> Option<Vec<u8>> {
+    let raw = input
+        .split_once(";base64,")
+        .map(|(_, b)| b)
+        .unwrap_or(input);
+    let mut out = Vec::with_capacity((raw.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in raw.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1413,6 +1564,39 @@ mod tests {
             format_tab_title(":robot_face: Bot &lt;v2&gt; :rocket:"),
             "🤖 Bot <v2> 🚀"
         );
+    }
+
+    #[test]
+    fn sanitizes_download_filenames_and_decodes_base64_roundtrip() {
+        assert_eq!(
+            sanitize_download_filename("deck.pdf", "Deck", "pdf", "application/pdf", false),
+            "deck.pdf"
+        );
+        assert_eq!(
+            sanitize_download_filename("../evil/report", "Report", "png", "image/png", false),
+            "_evil_report.png"
+        );
+        assert_eq!(
+            sanitize_download_filename(
+                "spec.canvas",
+                "Spec: Q4/Q1",
+                "quip",
+                "application/vnd.slack-docs",
+                true,
+            ),
+            "spec.md"
+        );
+        assert_eq!(
+            split_filename_for_suffix("kubecon.pdf"),
+            ("kubecon", ".pdf")
+        );
+
+        let sample = b"%PDF-1.7\n\x00\xffhello";
+        let b64 = format!(
+            "data:application/pdf;base64,{}",
+            crate::slack_api::base64_standard_encode(sample)
+        );
+        assert_eq!(base64_standard_decode(&b64).as_deref(), Some(&sample[..]));
     }
 
     #[test]

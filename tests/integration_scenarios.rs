@@ -32,9 +32,13 @@ fn slack_host() -> MockHost {
         "fs.read:/mock/slack/Local Storage/leveldb",
         "fs.read:/mock/slack/Cookies",
         "fs.write:/mock/slack/Cookies",
+        "fs.read:/mock/Downloads",
+        "fs.write:/mock/Downloads",
         "fs.read:~/Library/Application Support/Slack/IndexedDB",
         "fs.read:~/Library/Application Support/Slack/Local Storage/leveldb",
         "fs.read:~/Library/Application Support/Slack/Cookies",
+        "fs.read:~/Downloads",
+        "fs.write:~/Downloads",
         "process:security",
         "net:microsoft-ai.enterprise.slack.com",
         "net:wss-primary.slack.com",
@@ -9000,6 +9004,103 @@ fn scenario_native_canvas_chat_preview_dedup_and_enrichment() {
     assert!(!preview_md.starts_with("# mstreamer NodeCondition grouping proposal"));
     assert!(preview_md.contains("Why"));
     assert!(preview_md.contains("`Mstreamer*`"));
+
+    slack_api::set_desktop_api_preferred(false);
+}
+
+#[test]
+fn scenario_download_slack_files_to_downloads_with_deconflict() {
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-dl");
+    host.set_secret("slack_desktop_token", "xoxc-dl");
+    host.set_secret("slack_cookie_d", "xoxd-dl");
+    slack_api::set_desktop_api_preferred(true);
+
+    let png_bytes = b"\x89PNG\r\n\x1a\nfake-png-payload".to_vec();
+    let png_clone = png_bytes.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_PNG_1",
+                    "title": "Architecture Diagram",
+                    "name": "architecture.png",
+                    "filetype": "png",
+                    "pretty_type": "PNG",
+                    "mimetype": "image/png",
+                    "size": png_clone.len(),
+                    "user": "U_ME",
+                    "created": 1765900000,
+                    "updated": 1765900000,
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_PNG_1/architecture.png",
+                    "permalink": "https://microsoft-ai.enterprise.slack.com/files/U_ME/F_PNG_1/architecture.png"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T1-F_PNG_1/architecture.png") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: png_clone.clone(),
+            });
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    plugin.state.downloads_dir_override = Some("/mock/Downloads".into());
+    let inv = host.invocation();
+
+    // 1. First download writes raw PNG bytes to `/mock/Downloads/architecture.png` and emits `Downloaded`.
+    let before = host.tab_messages().len();
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message("file:F_PNG_1", r#"{"op":"downloadFile"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        openidea_plugin::host::fs::read_bytes("/mock/Downloads/architecture.png").unwrap(),
+        png_bytes
+    );
+    assert!(
+        host.tab_messages()[before..].iter().any(|(tid, key, p)| {
+            tid == "file"
+                && key == "file:F_PNG_1"
+                && p.contains("\"type\":\"downloaded\"")
+                && p.contains("\"filename\":\"architecture.png\"")
+        }),
+        "expected Downloaded confirmation message"
+    );
+
+    // 2. Second download sees existing file and saves cleanly as `architecture (1).png`!
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"downloadFile","fileId":"F_PNG_1"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        openidea_plugin::host::fs::read_bytes("/mock/Downloads/architecture (1).png").unwrap(),
+        png_bytes
+    );
 
     slack_api::set_desktop_api_preferred(false);
 }
