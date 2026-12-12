@@ -1,0 +1,91 @@
+# Real-Time Sync & Performance Optimization Plan (`dengliu.slack`)
+
+## 1. Problem Statement & Constraints
+
+When `dengliu.slack` runs with a standard **OAuth user token (`xoxp-` / `xoxe.xoxp-`)** — without an `xoxc-` browser session token (Slack's internal RTM WebSocket + `client.counts`) and without a workspace-installed `xapp-` Socket Mode app token — all updates must flow through Slack's documented REST Web API.
+
+Under Slack's 2025+ rate-limit rules for non-Marketplace OAuth apps:
+
+| Endpoint | Slack Tier | Practical Budget | What It Returns |
+| --- | --- | --- | --- |
+| `conversations.history` / `conversations.replies` | Tier 1 (restricted) | **~1 req/min** (max 15 msgs) | Messages for **1** conversation |
+| `search.messages` | **Tier 2** | **~20 req/min** (up to 100 msgs) | Messages across **all** channels, DMs, and threads in **1 call** |
+| `users.conversations` / `conversations.info` / `users.info` | **Tier 3** | **~50 req/min** | Metadata, unread counts, user profiles |
+| `chat.postMessage` / `reactions.*` / `conversations.mark` | **Tier 4** | **~60+ req/min** | Writes & read cursors |
+
+### Current Bottlenecks in `openidea-slack`
+
+1. **Multi-tab starvation & blind background notifications:** `TIMER_ACTIVE_POLL` polls at most **1 visible tab per 60s** via `conversations.history`. With 4–8 open split tabs, each tab waits **4–8 minutes** for new messages, and unopened channels/DMs/mentions emit **zero** live notifications between 5-minute `sync_workspace()` runs.
+2. **Global rate-limit lockouts & static cadence:** A single global `rate_limited_until_sec` blocks every API method when `conversations.history` hits HTTP 429 — stalling `chat.postMessage`, `search.messages`, and metadata lookups. Quiet idle tabs poll at the exact same cadence as actively chatting tabs, and dormant threads compete with active threads.
+3. **Synchronous enrichment waterfalls (5s Wasm timeouts):** Opening an uncached conversation runs up to **90+ sequential HTTP calls** (`users.info`, avatars, custom emojis, link previews, thumbnails) **before** returning or pushing the first `TabSnapshot` to the UI, causing slow tab opens and hitting OpenIDEA's 5-second Wasm turn timeout.
+4. **Heavy background syncs & monolithic disk writes (Phase 4 roadmap):** `sync_workspace()` repeats low-volatility calls every 5 min, and `state.save()` rewrites the entire `slack.state.v1` JSON blob on every update.
+
+---
+
+## 2. Ideas Borrowed from Open-Source 3rd-Party Slack Clients
+
+| Open-Source Reference | Pattern Borrowed | How It Applies to `openidea-slack` |
+| --- | --- | --- |
+| [`xy3/slick`](https://github.com/xy3/slick) | `search.messages` (`sort=timestamp`, `sort_dir=desc`) as a cross-channel feed + extracting `thread_ts` from permalinks when omitted | Powers our Tier-2 batched real-time inbox + multi-channel delta poller |
+| [`victor-develop/advanced-tasker`](https://github.com/victor-develop/advanced-tasker) (`08-slack-poller`) | Two-level polling with explicit thread promotion & cursor watermarks | Promotes only open or recently active threads to reply polling, ignoring dormant threads |
+| [`raunakdoesdev/slack-mirror`](https://github.com/raunakdoesdev/slack-mirror) & [`wee-slack/wee-slack`](https://github.com/wee-slack/wee-slack) | Contiguous history watermarks, dual-path auth (`xoxc-` RTM + `client.counts` vs `xoxp-` REST) | Informs watermark tracking and future optional `xoxc-` fast path |
+| [`Ship-Systems/Jarvis`](https://github.com/Ship-Systems/Jarvis) | Outbound Socket Mode (`xapp-`) for zero-polling push behind NAT | Already supported as Tier 2; automatically cancels all polling timers including search polling |
+
+---
+
+## 3. Phased Optimization Plan
+
+### Phase 1 — Batched Multi-Channel Real-Time Notifications via `search.messages` (Commit 1)
+
+- Add `slack_api::search_messages_sorted` (`sort=timestamp`, `sort_dir=desc`, `count≤100`) with permalink fallback for `thread_ts` and channel metadata extraction.
+- Introduce `TIMER_SEARCH_POLL` (`slack-poll-search`, default **15s**, configurable via `searchPollIntervalSec`; canceled automatically in Socket Mode or if `search:read` scope is missing).
+- Each search poll cycle executes at most **2 Tier-2 calls** (≈ 8 req/min, well under Tier 2's 20 req/min cap):
+  1. **Workspace Inbox (`<@MY_UID> OR is:dm`):** Discovers new `@mentions`, 1:1/group DMs, and thread replies mentioning you across **all** conversations in ~15s, updating badges and firing desktop notifications once per new `ts`.
+  2. **Batched Open/Pinned Channels (`in:#c1 OR in:#c2 ...`, up to 8 channels in 1 call):** Delivers live message updates across all open split tabs without consuming a single Tier-1 `conversations.history` slot.
+- Keep `conversations.history` for initial loads, scroll-back pagination, explicit Refresh, and slower reconciliation (covering edits, deletes, and reactions not indexed by Slack search).
+
+### Phase 2 — Per-Method Token-Bucket Rate Limiter, Burst/Decay Cadence & Thread Promotion (Commit 2)
+
+- Introduce `src/rate_limit.rs` with isolated per-tier `RateBucket` buckets:
+  - `History` (Tier 1: `conversations.history`, `conversations.replies`)
+  - `Search` (Tier 2: `search.messages`, `search.files`)
+  - `Metadata` (Tier 3: `users.*`, `conversations.info/members`, `emoji.list`, `files.info`)
+  - `Write` (Tier 4: `chat.*`, `reactions.*`, `conversations.mark`)
+- A 429 on `History` backs off **only** `History` (`TIMER_ACTIVE_POLL`), leaving `Search`, `Write`, and `Metadata` unblocked.
+- **Activity-adaptive burst → decay cadence:**
+  - Sending or receiving a message in a visible tab activates **burst mode** (`min(base, 10s)` for 60s, then `min(base, 20s)` for 60–180s).
+  - Quiet/idle conversations decay smoothly (`base → 2× base → 3× base`, capped at `180s`) to cut wasted background calls.
+- **Two-level thread promotion:** Only threads that are open/visible or had user send/mention activity within 30 minutes are eligible for `conversations.replies` polling.
+
+### Phase 3 — Two-Phase Non-Blocking Micro-Batch Enrichment (Commit 3)
+
+- **Phase 1 (immediate render, 1 HTTP call):** `sync_conversation_mode` and `load_older_messages` immediately merge newly fetched messages with already-cached users/avatars/emojis/thumbnails and push `TabSnapshot` to the UI **before** any enrichment HTTP requests run.
+- **Bounded inline hydration + deferred micro-batch queue:**
+  - Cap inline synchronous enrichment to a small budget (≤ 6 HTTP calls per turn, down from up to 90+), guaranteeing every Wasm turn finishes well under OpenIDEA's 5-second timeout.
+  - Enqueue all remaining uncached users, avatars, custom emojis, and thumbnails onto deduplicated `VecDeque` queues drained via `TIMER_ENRICH_DRAIN` (`slack-enrich-drain`, `120ms` tick, ≤ 4 HTTP calls per tick), pushing incremental UI updates as items resolve.
+- **1-hour negative cache:** Cache missing/failing `users.info`, custom emojis, and thumbnail URLs for 1 hour so broken or non-existent assets generate **0** repeat network calls.
+
+### Future Phases (Phase 4 & 5 Roadmap)
+
+- **Phase 4 — Volatility-split `sync_workspace()` & sharded disk persistence:** Move channel-list/section sync to 30–60 min intervals and split `slack.state.v1` into dirty-flagged per-channel files (`channels/<key>.json`) + `users_cache.json`.
+- **Phase 5 — Optional `xoxc-` RTM + `client.counts` fast path:** When a user authenticates with an `xoxc-` + `d` cookie session, upgrade automatically to `rtm.connect` WebSocket + `client.counts` + `subscriptions.thread.getView`.
+
+---
+
+## 4. Measured Before / After Results
+
+*(Populated automatically from automated benchmark scenarios `scenario_31`, `scenario_32`, and `scenario_33` in `tests/integration_scenarios.rs`.)*
+
+| Optimization | Workload / Metric | Before (Baseline) | After | Improvement |
+| --- | --- | --- | --- | --- |
+| **#1 Batched `search.messages`** | HTTP calls per sweep across 8 open tabs + background inbox | Pending measurement | Pending measurement | — |
+| **#1 Batched `search.messages`** | Tier-1 `conversations.history` calls per sweep | Pending measurement | Pending measurement | — |
+| **#1 Batched `search.messages`** | Worst-case freshness across 8 open split tabs | Pending measurement | Pending measurement | — |
+| **#1 Batched `search.messages`** | Background `@mention` / DM notification latency | Pending measurement | Pending measurement | — |
+| **#2 Per-method rate buckets** | Unrelated methods (`Write`, `Search`) blocked by `History` 429 | Pending measurement | Pending measurement | — |
+| **#2 Burst / decay cadence** | Active-chat reply poll interval (first 60s after send/recv) | Pending measurement | Pending measurement | — |
+| **#2 Burst / decay cadence** | Idle polling calls over 1 hour (1 quiet tab) | Pending measurement | Pending measurement | — |
+| **#2 Two-level thread promotion** | Polled threads out of 25 discovered (2 active) | Pending measurement | Pending measurement | — |
+| **#3 Two-phase micro-batch enrichment** | HTTP calls before first `TabSnapshot` render (busy channel) | Pending measurement | Pending measurement | — |
+| **#3 Two-phase micro-batch enrichment** | Max blocking HTTP calls in single Wasm turn (58 uncached assets) | Pending measurement | Pending measurement | — |
+| **#3 Negative caching** | Repeat HTTP calls for missing users/emojis on subsequent sync | Pending measurement | Pending measurement | — |
