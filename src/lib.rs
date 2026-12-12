@@ -7492,6 +7492,53 @@ impl SlackPlugin {
                     let _ = host::open_url(&u);
                 }
             }
+            FileTabCommand::SearchMentions { kind, query } => {
+                let q = query.trim();
+                let mut found_users = Vec::new();
+                let mut found_channels = Vec::new();
+                if !q.is_empty() && !self.state.persisted.demo_mode && self.state.is_authenticated()
+                {
+                    let ws_host = self.workspace_host().map(str::to_owned);
+                    if kind == "user" {
+                        if let Ok(profiles) =
+                            slack_api::search_modules_people(ws_host.as_deref(), q, 12)
+                        {
+                            self.state.ensure_avatar_cache_loaded();
+                            let mut avatar_uids = Vec::new();
+                            for p in profiles {
+                                let uid = p.id.clone();
+                                if let Some(existing) = self.state.persisted.users.get(&uid) {
+                                    let mut merged = p;
+                                    merged.online = existing.online;
+                                    self.state.persisted.users.insert(uid.clone(), merged);
+                                } else {
+                                    self.state.persisted.users.insert(uid.clone(), p);
+                                }
+                                avatar_uids.push(uid);
+                            }
+                            self.hydrate_avatars(&avatar_uids, 4);
+                            for uid in &avatar_uids {
+                                if let Some(view) = self.state.user_view(uid) {
+                                    found_users.push(view);
+                                }
+                            }
+                        }
+                    } else if kind == "channel"
+                        && let Ok(chans) =
+                            slack_api::search_modules_channels(ws_host.as_deref(), q, 12)
+                    {
+                        found_channels = chans;
+                    }
+                }
+                if let Ok(json) = serde_json::to_string(&FileTabOutbound::MentionSearchResults {
+                    kind,
+                    query: q.to_owned(),
+                    users: found_users,
+                    channels: found_channels,
+                }) {
+                    let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
+                }
+            }
             FileTabCommand::AuthorizeFilesScopes => {
                 let needs_files_read = self
                     .state

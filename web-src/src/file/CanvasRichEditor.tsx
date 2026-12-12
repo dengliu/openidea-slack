@@ -18,6 +18,8 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from "react";
 import { EmojiPicker } from "../chat/EmojiPicker";
+import { Avatar } from "../shared/Avatar";
+import { resolveSlackEmoji } from "../shared/emoji";
 import {
   AddReactionIcon,
   BulletListIcon,
@@ -26,11 +28,13 @@ import {
   CloseIcon,
   CodeIcon,
   ExternalLinkIcon,
+  HashIcon,
   LinkIcon,
+  LockIcon,
   OrderedListIcon,
   QuoteIcon,
 } from "../shared/icons";
-import type { LinkedFileRef } from "../shared/types";
+import type { CanvasChannelOption, LinkedFileRef, UserView } from "../shared/types";
 import {
   CanvasCallout,
   CanvasDatePillNode,
@@ -50,14 +54,23 @@ import {
   canvasHtmlToTipTapDoc,
   canvasMarkdownToTipTapDoc,
   computeCanvasEditPlan,
+  detectCanvasMentionTrigger,
   extractCanvasSections,
   extractTipTapOutline,
   tiptapDocToCanvasMarkdown,
   type CanvasCodecContext,
   type CanvasEditPlan,
+  type CanvasMentionTrigger,
   type CanvasSectionSnapshot,
   type LiveOutlineItem,
 } from "./canvasCodec";
+
+export interface RemoteMentionResults {
+  kind: "user" | "channel";
+  query: string;
+  users: UserView[];
+  channels: CanvasChannelOption[];
+}
 
 export interface CanvasRichEditorProps {
   fileId: string;
@@ -67,7 +80,12 @@ export interface CanvasRichEditorProps {
   reloadNonce: number;
   editable: boolean;
   users: Record<string, string>;
+  userProfiles?: Record<string, UserView>;
   channels?: Record<string, string>;
+  channelOptions?: CanvasChannelOption[];
+  currentUserId?: string | null;
+  canvasMemberIds?: string[];
+  remoteMentionResults?: RemoteMentionResults | null;
   linkedFiles?: Record<string, LinkedFileRef>;
   inlineImages?: Record<string, string>;
   customEmojis?: Record<string, string>;
@@ -76,6 +94,7 @@ export interface CanvasRichEditorProps {
   onOpenFile: (fileId: string, url?: string) => void;
   onJumpToHeading?: (outlineIndex: number) => void;
   onOutlineChange?: (outline: LiveOutlineItem[]) => void;
+  onSearchMentions?: (kind: "user" | "channel", query: string) => void;
   onDirtyChange: (plan: CanvasEditPlan) => void;
   onRequestImmediateSave: (plan: CanvasEditPlan) => void;
   /** Updated by parent whenever a save completes so baseline section snapshots stay synced. */
@@ -163,7 +182,12 @@ export function CanvasRichEditor({
   reloadNonce,
   editable,
   users,
+  userProfiles = {},
   channels = {},
+  channelOptions = [],
+  currentUserId = null,
+  canvasMemberIds = [],
+  remoteMentionResults = null,
   linkedFiles = {},
   inlineImages = {},
   customEmojis = {},
@@ -172,6 +196,7 @@ export function CanvasRichEditor({
   onOpenFile,
   onJumpToHeading,
   onOutlineChange,
+  onSearchMentions,
   onDirtyChange,
   onRequestImmediateSave,
   savedNonce,
@@ -191,11 +216,142 @@ export function CanvasRichEditor({
     href: string;
     pos: FloatingPos;
   } | null>(null);
+  const [mentionTrigger, setMentionTrigger] = useState<CanvasMentionTrigger | null>(null);
+  const [mentionPos, setMentionPos] = useState<{ top: number; left: number; placeAbove: boolean } | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const mentionSearchTimerRef = useRef<number | null>(null);
+  const lastRemoteQueryRef = useRef<string>("");
   const [, setToolbarTick] = useState(0);
+
+  const canvasMemberSet = useMemo(() => new Set(canvasMemberIds), [canvasMemberIds]);
+
+  const mentionCandidates = useMemo(() => {
+    if (!mentionTrigger) return [] as Array<
+      | { kind: "user"; id: string; label: string; user: UserView; inCanvas: boolean }
+      | { kind: "channel"; id: string; label: string; isPrivate: boolean }
+    >;
+    const q = mentionTrigger.query.trim().toLowerCase();
+
+    if (mentionTrigger.kind === "user") {
+      const byId = new Map<string, UserView>();
+      for (const [uid, view] of Object.entries(userProfiles)) {
+        byId.set(uid, view);
+      }
+      for (const [uid, name] of Object.entries(users)) {
+        if (!byId.has(uid) && name && name !== uid) {
+          byId.set(uid, {
+            id: uid,
+            username: name,
+            displayName: name,
+            online: false,
+            dndSnoozed: false,
+            isBot: false,
+          });
+        }
+      }
+      if (
+        remoteMentionResults &&
+        remoteMentionResults.kind === "user" &&
+        remoteMentionResults.query.toLowerCase() === q
+      ) {
+        for (const u of remoteMentionResults.users) {
+          const existing = byId.get(u.id);
+          byId.set(u.id, existing ? { ...u, avatarDataUrl: u.avatarDataUrl ?? existing.avatarDataUrl, online: existing.online || u.online } : u);
+        }
+      }
+      const list = Array.from(byId.values())
+        .filter((u) => {
+          if (!q) return true;
+          return (
+            u.displayName.toLowerCase().includes(q) ||
+            (u.username ?? "").toLowerCase().includes(q) ||
+            (u.title?.toLowerCase().includes(q) ?? false)
+          );
+        })
+        .map((u) => ({
+          kind: "user" as const,
+          id: u.id,
+          label: u.displayName,
+          user: u,
+          inCanvas: canvasMemberSet.size === 0 || canvasMemberSet.has(u.id),
+        }));
+
+      list.sort((a, b) => {
+        if (a.inCanvas !== b.inCanvas) return a.inCanvas ? -1 : 1;
+        if (q) {
+          const aStarts = a.label.toLowerCase().startsWith(q);
+          const bStarts = b.label.toLowerCase().startsWith(q);
+          if (aStarts !== bStarts) return aStarts ? -1 : 1;
+        }
+        return a.label.localeCompare(b.label);
+      });
+      return list.slice(0, 10);
+    }
+
+    // Channel (`#`) candidates
+    const byId = new Map<string, CanvasChannelOption>();
+    for (const ch of channelOptions) {
+      byId.set(ch.id, ch);
+    }
+    for (const [cid, name] of Object.entries(channels)) {
+      if (!byId.has(cid) && name) {
+        byId.set(cid, {
+          id: cid,
+          name: name.replace(/^#/, ""),
+          isPrivate: cid.startsWith("G"),
+        });
+      }
+    }
+    if (
+      remoteMentionResults &&
+      remoteMentionResults.kind === "channel" &&
+      remoteMentionResults.query.toLowerCase() === q
+    ) {
+      for (const ch of remoteMentionResults.channels) {
+        if (!byId.has(ch.id)) {
+          byId.set(ch.id, ch);
+        }
+      }
+    }
+    const list = Array.from(byId.values())
+      .filter((ch) => !q || ch.name.toLowerCase().includes(q))
+      .map((ch) => ({
+        kind: "channel" as const,
+        id: ch.id,
+        label: ch.name,
+        isPrivate: Boolean(ch.isPrivate),
+      }));
+
+    if (q) {
+      list.sort((a, b) => {
+        const aStarts = a.label.toLowerCase().startsWith(q);
+        const bStarts = b.label.toLowerCase().startsWith(q);
+        if (aStarts !== bStarts) return aStarts ? -1 : 1;
+        return a.label.localeCompare(b.label);
+      });
+    }
+    return list.slice(0, 10);
+  }, [
+    mentionTrigger,
+    userProfiles,
+    users,
+    channelOptions,
+    channels,
+    canvasMemberSet,
+    remoteMentionResults,
+  ]);
+
+  const mentionTriggerRef = useRef(mentionTrigger);
+  mentionTriggerRef.current = mentionTrigger;
+  const mentionCandidatesRef = useRef(mentionCandidates);
+  mentionCandidatesRef.current = mentionCandidates;
+  const mentionIndexRef = useRef(mentionIndex);
+  mentionIndexRef.current = mentionIndex;
 
   const codecCtx = useMemo<CanvasCodecContext>(
     () => ({
       currentFileId: fileId,
+      currentUserId,
       users,
       channels,
       linkedFiles,
@@ -205,6 +361,7 @@ export function CanvasRichEditor({
     }),
     [
       fileId,
+      currentUserId,
       users,
       channels,
       linkedFiles,
@@ -324,6 +481,106 @@ export function CanvasRichEditor({
     [editable, linkPopoverOpen, emojiPopoverOpen],
   );
 
+  const updateMentionTrigger = useCallback(
+    (ed: Editor) => {
+      if (!editable) {
+        setMentionTrigger(null);
+        setMentionPos(null);
+        return;
+      }
+      const trigger = detectCanvasMentionTrigger(ed);
+      setMentionTrigger(trigger);
+      if (!trigger) {
+        setMentionPos(null);
+        return;
+      }
+      setMentionIndex(0);
+      const wrap = wrapRef.current;
+      if (wrap && typeof ed.view?.coordsAtPos === "function") {
+        try {
+          const coords = ed.view.coordsAtPos(trigger.from);
+          const rect = wrap.getBoundingClientRect();
+          const popoverWidth = Math.min(440, Math.max(260, rect.width - 24));
+          const left = Math.max(
+            8,
+            Math.min(Math.max(8, rect.width - popoverWidth - 8), coords.left - rect.left),
+          );
+          const spaceAbove = coords.top - rect.top;
+          const placeAbove = spaceAbove >= 220;
+          const top = placeAbove
+            ? Math.max(8, coords.top - rect.top - 8)
+            : Math.max(8, coords.bottom - rect.top + 6);
+          setMentionPos({ top, left, placeAbove });
+        } catch {
+          setMentionPos({ top: 32, left: 12, placeAbove: false });
+        }
+      } else {
+        setMentionPos({ top: 32, left: 12, placeAbove: false });
+      }
+    },
+    [editable],
+  );
+
+  // Debounced live workspace search when typing `@query` or `#query` (finds any org user/channel!).
+  useEffect(() => {
+    if (mentionSearchTimerRef.current !== null) {
+      window.clearTimeout(mentionSearchTimerRef.current);
+      mentionSearchTimerRef.current = null;
+    }
+    if (!mentionTrigger || !onSearchMentions) return;
+    const q = mentionTrigger.query.trim();
+    if (q.length < 1) return;
+    const key = `${mentionTrigger.kind}:${q.toLowerCase()}`;
+    if (lastRemoteQueryRef.current === key) return;
+    mentionSearchTimerRef.current = window.setTimeout(() => {
+      mentionSearchTimerRef.current = null;
+      lastRemoteQueryRef.current = key;
+      onSearchMentions(mentionTrigger.kind, q);
+    }, 200);
+    return () => {
+      if (mentionSearchTimerRef.current !== null) {
+        window.clearTimeout(mentionSearchTimerRef.current);
+        mentionSearchTimerRef.current = null;
+      }
+    };
+  }, [mentionTrigger, onSearchMentions]);
+
+  const editorRef = useRef<Editor | null>(null);
+
+  const selectMentionCandidate = useCallback(
+    (
+      item:
+        | { kind: "user"; id: string; label: string; user: UserView; inCanvas: boolean }
+        | { kind: "channel"; id: string; label: string; isPrivate: boolean },
+    ) => {
+      const ed = editorRef.current;
+      const trigger = mentionTriggerRef.current;
+      if (!ed || !trigger) return;
+      ed.chain()
+        .focus()
+        .deleteRange({ from: trigger.from, to: trigger.to })
+        .insertContent([
+          {
+            type: "canvasMention",
+            attrs: {
+              kind: item.kind,
+              id: item.id,
+              label: item.label,
+              isSelf: Boolean(item.kind === "user" && currentUserId && item.id === currentUserId),
+            },
+          },
+          { type: "text", text: " " },
+        ])
+        .run();
+      setMentionTrigger(null);
+      setMentionPos(null);
+      setMentionIndex(0);
+    },
+    [currentUserId],
+  );
+  const selectMentionCandidateRef = useRef(selectMentionCandidate);
+  selectMentionCandidateRef.current = selectMentionCandidate;
+
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
@@ -368,6 +625,34 @@ export function CanvasRichEditor({
         return false;
       },
       handleKeyDown: (view, event) => {
+        const activeTrigger = mentionTriggerRef.current;
+        const candidates = mentionCandidatesRef.current;
+        if (activeTrigger && candidates.length > 0) {
+          if (event.key === "ArrowDown") {
+            event.preventDefault();
+            setMentionIndex((idx) => (idx + 1) % candidates.length);
+            return true;
+          }
+          if (event.key === "ArrowUp") {
+            event.preventDefault();
+            setMentionIndex((idx) => (idx - 1 + candidates.length) % candidates.length);
+            return true;
+          }
+          if (event.key === "Enter" || event.key === "Tab") {
+            event.preventDefault();
+            const picked = candidates[Math.min(mentionIndexRef.current, candidates.length - 1)];
+            if (picked) {
+              selectMentionCandidateRef.current(picked);
+            }
+            return true;
+          }
+          if (event.key === "Escape") {
+            event.preventDefault();
+            setMentionTrigger(null);
+            setMentionPos(null);
+            return true;
+          }
+        }
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
           event.preventDefault();
           if (editor) {
@@ -415,6 +700,7 @@ export function CanvasRichEditor({
     },
     onSelectionUpdate: ({ editor: ed }) => {
       updateFloatingPosition(ed);
+      updateMentionTrigger(ed);
     },
     onUpdate: ({ editor: ed }) => {
       if (suppressingUpdateRef.current) return;
@@ -423,8 +709,10 @@ export function CanvasRichEditor({
       onOutlineChange?.(extractTipTapOutline(json));
       onDirtyChange(computeCanvasEditPlan(initialSectionsRef.current, json));
       updateFloatingPosition(ed);
+      updateMentionTrigger(ed);
     },
   });
+  editorRef.current = editor;
 
   // Keep `editable` synced if permissions change.
   useEffect(() => {
@@ -490,6 +778,8 @@ export function CanvasRichEditor({
         setLinkPopoverOpen(false);
         setEmojiPopoverOpen(false);
         setActiveLinkPill(null);
+        setMentionTrigger(null);
+        setMentionPos(null);
       }
     };
     document.addEventListener("mousedown", onDocMouseDown);
@@ -541,7 +831,7 @@ export function CanvasRichEditor({
 
   const handleWrapClick = (event: ReactMouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
-    if (!target || target.closest(".canvas-floating-toolbar, .canvas-link-pill")) {
+    if (!target || target.closest(".canvas-floating-toolbar, .canvas-link-pill, .canvas-mention-popover")) {
       return;
     }
     const chip = target.closest<HTMLElement>("[data-canvas-file-chip]");
@@ -924,6 +1214,98 @@ export function CanvasRichEditor({
           >
             Unlink
           </button>
+        </div>
+      )}
+
+      {editable && editor && mentionTrigger && mentionPos && mentionCandidates.length > 0 && (
+        <div
+          className={`canvas-mention-popover ${mentionPos.placeAbove ? "above" : "below"}`}
+          role="listbox"
+          aria-label={
+            mentionTrigger.kind === "user"
+              ? "Canvas user mention suggestions"
+              : "Canvas channel mention suggestions"
+          }
+          style={{ top: mentionPos.top, left: mentionPos.left }}
+          onMouseDown={(e) => e.preventDefault()}
+        >
+          <div className="canvas-mention-list">
+            {mentionCandidates.map((item, idx) => {
+              const active = idx === mentionIndex;
+              if (item.kind === "user") {
+                const statusGlyph = resolveSlackEmoji(item.user.statusEmoji);
+                const secondary =
+                  item.user.username && item.user.username !== item.label
+                    ? item.user.username
+                    : item.label;
+                return (
+                  <button
+                    key={`u:${item.id}`}
+                    type="button"
+                    role="option"
+                    aria-selected={active}
+                    className={`canvas-mention-row ${active ? "active" : ""}`}
+                    onMouseEnter={() => setMentionIndex(idx)}
+                    onMouseDown={(e) => {
+                      e.preventDefault();
+                      selectMentionCandidate(item);
+                    }}
+                  >
+                    <Avatar
+                      name={item.label}
+                      src={item.user.avatarDataUrl}
+                      size="sm"
+                    />
+                    <span className="canvas-mention-name">{item.label}</span>
+                    <span
+                      className={`canvas-mention-presence ${item.user.online ? "online" : ""}`}
+                      aria-hidden="true"
+                    />
+                    <span className="canvas-mention-secondary">{secondary}</span>
+                    {(statusGlyph || item.user.statusText) && (
+                      <span className="canvas-mention-status">
+                        {statusGlyph && <span>{statusGlyph}</span>}
+                        {item.user.statusText && <span>{item.user.statusText}</span>}
+                      </span>
+                    )}
+                    <span className="canvas-mention-right">
+                      {!item.inCanvas && (
+                        <span className="canvas-mention-not-in">Not in canvas</span>
+                      )}
+                      {active && <kbd className="canvas-mention-kbd">Enter</kbd>}
+                    </span>
+                  </button>
+                );
+              }
+              return (
+                <button
+                  key={`c:${item.id}`}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  className={`canvas-mention-row ${active ? "active" : ""}`}
+                  onMouseEnter={() => setMentionIndex(idx)}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    selectMentionCandidate(item);
+                  }}
+                >
+                  <span className="canvas-mention-ch-icon" aria-hidden="true">
+                    {item.isPrivate ? <LockIcon size={14} /> : <HashIcon size={14} />}
+                  </span>
+                  <span className="canvas-mention-name">{item.label}</span>
+                  <span className="canvas-mention-right">
+                    {active && <kbd className="canvas-mention-kbd">Enter</kbd>}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+          {mentionTrigger.kind === "user" && (
+            <div className="canvas-mention-footer">
+              Only members of the canvas will be notified
+            </div>
+          )}
         </div>
       )}
 

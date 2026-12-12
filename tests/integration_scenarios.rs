@@ -7993,3 +7993,159 @@ fn scenario_42_surgical_canvas_section_edit_and_fallback() {
     );
     openidea_plugin_dengliu_slack::slack_api::set_desktop_api_preferred(false);
 }
+
+#[test]
+fn scenario_43_canvas_mention_autocomplete_people_and_channels() {
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-mentions");
+    host.set_secret("slack_desktop_token", "xoxc-mentions");
+    host.set_secret("slack_cookie_d", "xoxd-mentions");
+    slack_api::set_desktop_api_preferred(true);
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    {"id": "C_PRIV", "name": "storage-internal", "is_channel": true, "is_private": true},
+                    {"id": "C_PUB", "name": "sq-pi-sc-hpc-storage", "is_channel": true, "is_private": false}
+                ]
+            })));
+        }
+        if req.url.contains("/search.modules.people") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "items": [{
+                    "id": "U_YIPU",
+                    "username": "yipumiao",
+                    "profile": {
+                        "display_name": "Yipu Miao",
+                        "real_name": "Yipu Miao",
+                        "status_emoji": ":telescope:",
+                        "status_text": "In focus mode"
+                    }
+                }]
+            })));
+        }
+        if req.url.contains("/search.modules.channels") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "items": [{
+                    "id": "C_SUP",
+                    "name": "support-storage",
+                    "is_private": true
+                }]
+            })));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_ONCALL",
+                    "title": "On-call",
+                    "name": "oncall.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "size": 1024,
+                    "user": "U_SRINATH",
+                    "editors": ["U_SRINATH", "U_ME"],
+                    "channels": ["C_PUB"],
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_ONCALL/download/canvas",
+                    "editable": true,
+                    "access": "write"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T1-F_ONCALL/") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: b"<div class=\"quip-canvas-content\"><p id=\"temp:C:p1\">Primary: <control><a>@U_SRINATH</a></control></p></div>".to_vec(),
+            });
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": "U_SRINATH",
+                    "name": "srinath",
+                    "profile": {"display_name": "Srinath Premachandran"}
+                }
+            })));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .open_file_tab("F_ONCALL", None, true, false, &inv)
+        .unwrap();
+
+    // 1. Snapshot includes `currentUserId`, `canvasMemberIds`, `userProfiles`, and `channelOptions` with `isPrivate`.
+    let snap = plugin.state.file_tab_snapshot("F_ONCALL");
+    assert_eq!(snap.current_user_id.as_deref(), Some("U_ME"));
+    assert!(snap.canvas_member_ids.iter().any(|u| u == "U_SRINATH"));
+    assert!(snap.user_profiles.contains_key("U_SRINATH"));
+    assert_eq!(snap.channel_options.len(), 2);
+    // Canvas-shared channel `C_PUB` sorts first; private channel `C_PRIV` preserves `is_private = true`.
+    assert_eq!(snap.channel_options[0].id, "C_PUB");
+    assert!(!snap.channel_options[0].is_private);
+    assert_eq!(snap.channel_options[1].id, "C_PRIV");
+    assert!(snap.channel_options[1].is_private);
+
+    // 2. Live `searchMentions` queries `search.modules.people` and `search.modules.channels` and pushes results!
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_ONCALL",
+                serde_json::json!({"op": "searchMentions", "kind": "user", "query": "yipu"})
+                    .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_ONCALL",
+                serde_json::json!({"op": "searchMentions", "kind": "channel", "query": "storage"})
+                    .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+
+    let tab_msgs = host.tab_messages();
+    assert!(tab_msgs.iter().any(|(tid, k, payload)| {
+        tid == "file"
+            && k == "file:F_ONCALL"
+            && payload.contains("\"type\":\"mentionSearchResults\"")
+            && payload.contains("Yipu Miao")
+            && payload.contains("In focus mode")
+    }));
+    assert!(tab_msgs.iter().any(|(tid, k, payload)| {
+        tid == "file"
+            && k == "file:F_ONCALL"
+            && payload.contains("\"type\":\"mentionSearchResults\"")
+            && payload.contains("support-storage")
+    }));
+
+    slack_api::set_desktop_api_preferred(false);
+}

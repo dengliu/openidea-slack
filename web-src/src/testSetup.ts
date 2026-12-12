@@ -20,4 +20,7 @@ if (typeof document !== "undefined" && !document.elementFromPoint) {
 if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
+if (typeof Selection !== "undefined" && !(Selection.prototype as unknown as { modify?: unknown }).modify) {
+  (Selection.prototype as unknown as { modify: () => void }).modify = () => {};
+}
 

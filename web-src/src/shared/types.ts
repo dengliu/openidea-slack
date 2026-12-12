@@ -235,6 +235,12 @@ export interface LinkedFileRef {
   permalink?: string | null;
 }
 
+export interface CanvasChannelOption {
+  id: string;
+  name: string;
+  isPrivate?: boolean;
+}
+
 export interface FileTabSnapshot {
   tabKey: string;
   file: SlackFile;
@@ -247,7 +253,10 @@ export interface FileTabSnapshot {
   linkedFiles?: Record<string, LinkedFileRef>;
   customEmojis?: Record<string, string>;
   channels?: Record<string, string>;
+  channelOptions?: CanvasChannelOption[];
   workspaceHost?: string | null;
+  currentUserId?: string | null;
+  canvasMemberIds?: string[];
   canEdit: boolean;
   loading: boolean;
   missingScope?: string | null;
