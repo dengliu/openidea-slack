@@ -472,7 +472,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
         <div className="file-header-main">
           <button
             type="button"
-            className={`icon-btn ${file.isStarred ? "active" : ""}`}
+            className={`icon-btn file-star-btn ${file.isStarred ? "active" : ""}`}
             aria-label={file.isStarred ? "Unstar file" : "Star file"}
             title={file.isStarred ? "Remove star" : "Star file"}
             onClick={() => send({ op: "toggleStar" })}

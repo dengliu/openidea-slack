@@ -2771,13 +2771,42 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   gap: 2px;
-  opacity: 0;
   flex-shrink: 0;
 }
 
-.file-row:hover .file-row-actions,
-.file-row:focus-within .file-row-actions {
+.file-row-split-btn {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.file-row:hover .file-row-split-btn,
+.file-row:focus-within .file-row-split-btn {
   opacity: 1;
+}
+
+.file-star-btn {
+  color: var(--fg-muted);
+  opacity: 0.72;
+  border-radius: 6px;
+  transition: opacity 120ms ease, background 120ms ease, color 120ms ease;
+}
+
+.file-row:hover .file-star-btn,
+.file-star-btn:hover,
+.file-star-btn:focus-visible {
+  opacity: 1;
+  color: var(--fg);
+}
+
+.file-star-btn.active {
+  opacity: 1;
+  background: color-mix(in srgb, #f2c744 26%, var(--bg-elevated));
+  color: #b88400;
+}
+
+.file-star-btn.active:hover {
+  background: color-mix(in srgb, #f2c744 38%, var(--bg-elevated));
+  color: #9e7000;
 }
 
 .file-type-badge {

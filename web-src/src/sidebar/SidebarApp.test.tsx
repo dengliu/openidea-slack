@@ -721,6 +721,9 @@ describe("SidebarApp", () => {
 
     await user.click(screen.getByRole("tab", { name: /Files/ }));
     expect(screen.queryByRole("button", { name: "Load more files" })).not.toBeInTheDocument();
+    // Star button is always rendered on file rows (with `file-star-btn`), while Split Right stays hover-only.
+    expect(screen.getByRole("button", { name: "Star Storage Design" })).toHaveClass("file-star-btn");
+    expect(screen.getByRole("button", { name: "Open Storage Design in Split Right" })).toHaveClass("file-row-split-btn");
 
     const tree = screen.getByRole("tree", { name: "Slack files and canvases" });
     Object.defineProperty(tree, "scrollHeight", { value: 600, configurable: true });
