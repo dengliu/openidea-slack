@@ -176,6 +176,8 @@ pub struct SlackState {
     pub sync_mode: SyncMode,
     pub open_tabs: BTreeSet<String>,
     pub open_file_tabs: BTreeSet<String>,
+    /// Open Canvas file IDs queued for debounced live reload after RTM `document_update` / `file_change`.
+    pub pending_canvas_sync_ids: BTreeSet<String>,
     pub files_loaded_page: u32,
     pub files_has_more: bool,
     pub file_contents: BTreeMap<String, CachedFileContent>,

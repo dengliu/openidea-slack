@@ -410,7 +410,7 @@ export function CanvasRichEditor({
     onCreate: ({ editor: ed }) => {
       const json = ed.getJSON();
       initialSectionsRef.current = extractCanvasSections(json);
-      loadedKeyRef.current = `${fileId}:${reloadNonce}:${contentHtml?.length ?? 0}:${contentMarkdown?.length ?? 0}`;
+      loadedKeyRef.current = `${fileId}\0${reloadNonce}\0${contentHtml ?? ""}\0${contentMarkdown ?? ""}`;
       onOutlineChange?.(extractTipTapOutline(json));
     },
     onSelectionUpdate: ({ editor: ed }) => {
@@ -433,17 +433,18 @@ export function CanvasRichEditor({
     }
   }, [editor, editable]);
 
-  // Reload document when switching files, clicking Refresh, or receiving fresh initial HTML while clean.
+  // Reload document when switching files, clicking Refresh, or receiving a live remote Canvas update while clean.
   useEffect(() => {
     if (!editor) return;
-    const nextKey = `${fileId}:${reloadNonce}:${contentHtml?.length ?? 0}:${contentMarkdown?.length ?? 0}`;
+    const nextKey = `${fileId}\0${reloadNonce}\0${contentHtml ?? ""}\0${contentMarkdown ?? ""}`;
     if (loadedKeyRef.current === nextKey) return;
-    const fileChanged = !loadedKeyRef.current.startsWith(`${fileId}:`);
-    const forcedReload = !loadedKeyRef.current.startsWith(`${fileId}:${reloadNonce}:`);
+    const fileChanged = !loadedKeyRef.current.startsWith(`${fileId}\0`);
+    const forcedReload = !loadedKeyRef.current.startsWith(`${fileId}\0${reloadNonce}\0`);
     // Never clobber in-progress user typing during background snapshot refreshes!
     if (dirtyRef.current && !fileChanged && !forcedReload) {
       return;
     }
+    const prevPos = !fileChanged ? editor.state.selection.from : null;
     loadedKeyRef.current = nextKey;
     dirtyRef.current = false;
     suppressingUpdateRef.current = true;
@@ -452,6 +453,10 @@ export function CanvasRichEditor({
       const json = editor.getJSON();
       initialSectionsRef.current = extractCanvasSections(json);
       onOutlineChange?.(extractTipTapOutline(json));
+      if (prevPos !== null) {
+        const clamped = Math.max(1, Math.min(prevPos, editor.state.doc.content.size - 1));
+        editor.commands.setTextSelection(clamped);
+      }
     } finally {
       suppressingUpdateRef.current = false;
     }

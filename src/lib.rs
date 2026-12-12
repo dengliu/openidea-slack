@@ -59,6 +59,7 @@ const TIMER_GITHUB_DEVICE_POLL: &str = "slack-github-device-poll";
 const TIMER_SOCKET_RECONNECT: &str = "slack-socket-reconnect";
 const TIMER_RTM_PING: &str = "slack-rtm-ping";
 const TIMER_RTM_RECONCILE: &str = "slack-rtm-reconcile";
+const TIMER_CANVAS_LIVE_SYNC: &str = "slack-canvas-live-sync";
 const RTM_PING_INTERVAL_MS: u32 = 30_000;
 const RTM_RECONCILE_DELAY_MS: u32 = 250;
 /// Max enrichment HTTP calls executed synchronously inside a single conversation sync turn.
@@ -2678,6 +2679,21 @@ impl SlackPlugin {
                     "presence_change" => {
                         if self.apply_rtm_presence_change(&env) {
                             any_change = true;
+                        }
+                    }
+                    "document_update"
+                    | "file_change"
+                    | "channel_canvas_updated"
+                    | "tabbed_canvas_updated" => {
+                        if let Some(fid) = env["file_id"]
+                            .as_str()
+                            .or_else(|| env["file"]["id"].as_str())
+                            .or_else(|| env["canvas_id"].as_str())
+                            .filter(|s| !s.is_empty())
+                            && self.state.open_file_tabs.contains(fid)
+                        {
+                            self.state.pending_canvas_sync_ids.insert(fid.to_owned());
+                            let _ = host::schedule(TIMER_CANVAS_LIVE_SYNC, 800);
                         }
                     }
                     _ => {
@@ -6020,6 +6036,15 @@ impl SlackPlugin {
                     let _ = host::schedule(TIMER_RTM_PING, RTM_PING_INTERVAL_MS);
                 }
             }
+        } else if id == TIMER_CANVAS_LIVE_SYNC {
+            let ids: Vec<String> = std::mem::take(&mut self.state.pending_canvas_sync_ids)
+                .into_iter()
+                .collect();
+            for fid in ids {
+                if self.state.open_file_tabs.contains(&fid) {
+                    self.refresh_open_canvas_live(&fid);
+                }
+            }
         } else if id == TIMER_UNFURL_REFRESH {
             if let Some(key_str) = self.state.pending_unfurl_key.take()
                 && let Some(key) = ConversationKey::parse(&key_str)
@@ -6669,6 +6694,61 @@ impl SlackPlugin {
         }) {
             let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
         }
+    }
+
+    /// Lightweight background refresh for an open Canvas tab triggered by RTM `document_update`
+    /// / `file_change`: re-downloads fresh Canvas HTML (`url_private_download`) and pushes updated
+    /// state to the open tab without wiping existing linked-file/image metadata.
+    pub fn refresh_open_canvas_live(&mut self, file_id: &str) {
+        self.state.ensure_file_cache_loaded();
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        let Some(download_url) = self.state.persisted.files.get(file_id).and_then(|f| {
+            f.url_private_download
+                .clone()
+                .or_else(|| f.url_private.clone())
+        }) else {
+            return;
+        };
+        let _task = host::begin_task("Syncing live Canvas update…", false);
+        let Ok((bytes, _)) = slack_api::download_private_file(&download_url) else {
+            return;
+        };
+        let raw = String::from_utf8_lossy(&bytes);
+        let clean_html = slack_files::sanitize_canvas_html(&raw);
+        let md = slack_files::canvas_html_to_markdown(&raw);
+        if clean_html.is_empty() && md.is_empty() {
+            return;
+        }
+        let mut entry = self
+            .state
+            .file_contents
+            .get(file_id)
+            .cloned()
+            .unwrap_or_default();
+        if entry.content_html.as_deref() == Some(clean_html.as_str())
+            && entry.content_markdown.as_deref() == Some(md.as_str())
+        {
+            return;
+        }
+        entry.loaded = true;
+        entry.last_error = None;
+        if !clean_html.is_empty() {
+            entry.content_html = Some(clean_html);
+        }
+        if !md.is_empty() {
+            let mins = slack_files::estimate_read_time_min(&md);
+            if let Some(f) = self.state.persisted.files.get_mut(file_id) {
+                f.updated = Self::now_epoch_sec();
+                f.read_time_min = Some(mins);
+            }
+            entry.content_markdown = Some(md);
+        }
+        self.state.file_contents.insert(file_id.to_owned(), entry);
+        self.state.save_file_cache();
+        self.state.save();
+        self.push_file_tab_snapshot(file_id);
     }
 
     pub fn load_file_content(&mut self, file_id: &str, force: bool) {

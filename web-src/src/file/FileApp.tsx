@@ -113,6 +113,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   const [outlineExpanded, setOutlineExpanded] = useState(false);
   const autoSaveTimerRef = useRef<number | null>(null);
   const savingRef = useRef(false);
+  const dirtyPlanRef = useRef<CanvasEditPlan | null>(null);
   const queuedPlanRef = useRef<CanvasEditPlan | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
   const docBodyRef = useRef<HTMLDivElement>(null);
@@ -124,6 +125,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
       window.clearTimeout(autoSaveTimerRef.current);
       autoSaveTimerRef.current = null;
     }
+    dirtyPlanRef.current = null;
     if (savingRef.current) {
       queuedPlanRef.current = plan;
       return;
@@ -182,11 +184,22 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
 
     window.openidea?.tab?.onChange((tabState) => {
       tabVisibleRef.current = tabState.visible;
-      if (tabState.visible) {
+      if (!tabState.visible && dirtyPlanRef.current) {
+        dispatchSavePlan(dirtyPlanRef.current);
+      } else if (tabState.visible) {
         send({ op: "ready" });
       }
     });
+    const onWindowBlur = () => {
+      if (dirtyPlanRef.current) {
+        dispatchSavePlan(dirtyPlanRef.current);
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
     send({ op: "ready" });
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+    };
   }, [dispatchSavePlan]);
 
   useEffect(() => {
@@ -199,6 +212,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
 
   const handleRichDirtyChange = useCallback(
     (plan: CanvasEditPlan) => {
+      dirtyPlanRef.current = plan;
       setDirtyPlan(plan);
       if (autoSaveTimerRef.current !== null) {
         window.clearTimeout(autoSaveTimerRef.current);
@@ -206,7 +220,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
       autoSaveTimerRef.current = window.setTimeout(() => {
         autoSaveTimerRef.current = null;
         dispatchSavePlan(plan);
-      }, 1500);
+      }, 750);
     },
     [dispatchSavePlan],
   );
