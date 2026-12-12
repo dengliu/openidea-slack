@@ -299,6 +299,9 @@ pub struct LinkPreview {
     /// Slack File or Canvas ID (`F...`) when this attachment represents a Slack File/Canvas openable in an editor tab.
     #[serde(default)]
     pub file_id: Option<String>,
+    /// Rich Markdown excerpt of a Canvas document rendered inside native Slack's chat preview card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas_preview_markdown: Option<String>,
     /// True when this attachment represents a quoted Slack message / thread permalink.
     #[serde(default)]
     pub is_slack_quote: bool,

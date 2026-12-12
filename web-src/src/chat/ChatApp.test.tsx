@@ -1366,4 +1366,86 @@ describe("ChatApp", () => {
       name: "eyes",
     });
   });
+
+  it("renders native Slack inline Canvas pill (resolving bare F0... IDs) and collapsible rich Canvas preview card with formatted body", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    const canvasUrl = "https://microsoft-ai.enterprise.slack.com/docs/E06TQF57079/F0CS1554Y8Z";
+    const snap = channelSnapshot({
+      messages: [
+        {
+          ts: "1797047200.000100",
+          channelId: "C_ALERTS",
+          threadTs: null,
+          userId: "U_DANIEL",
+          authorName: "Daniel Ahlin",
+          text: "RFC: We can't have a Node Condition per assessment as before F0CS1554Y8Z proposes a grouping, comments please.",
+          replyCount: 1,
+          reactions: [],
+          mentionsMe: false,
+          codeAnchors: [],
+          diffBlocks: [],
+          attachments: [
+            {
+              url: canvasUrl,
+              title: "mstreamer NodeCondition grouping proposal",
+              siteName: "Canvas",
+              badge: "Canvas",
+              isFile: true,
+              fileId: "F0CS1554Y8Z",
+              canvasPreviewMarkdown: [
+                "Related: [mstreamer assessments](https://microsoft-ai.enterprise.slack.com/docs/E06TQF57079/F0OTHER123), which lists assessments.",
+                "",
+                "## Why",
+                "",
+                "Every GPU node now carries 36 to 37 `Mstreamer*` NodeConditions.",
+                "",
+                "| Cluster (GPU nodes) | Mstreamer* conditions |",
+                "| --- | --- |",
+                "| gb | 36 |",
+              ].join("\n"),
+            },
+          ],
+        },
+      ],
+    });
+    render(<ChatApp initialSnapshot={snap} />);
+
+    // Bare `F0CS1554Y8Z` in prose resolves to clickable inline Canvas pill with the real title!
+    expect(screen.queryByText(/F0CS1554Y8Z/)).not.toBeInTheDocument();
+    const inlinePill = document.querySelector("button.md-canvas-pill");
+    expect(inlinePill).toHaveTextContent("mstreamer NodeCondition grouping proposal");
+
+    // Native Slack collapsible Canvas preview card renders rich Markdown body (heading, inline code, table).
+    const card = screen.getByRole("region", {
+      name: "Canvas preview: mstreamer NodeCondition grouping proposal",
+    });
+    expect(card).toHaveTextContent("Why");
+    expect(card).toHaveTextContent("Mstreamer*");
+    expect(card).toHaveTextContent("Cluster (GPU nodes)");
+
+    // Clicking the card header opens the Canvas directly inside an OpenIDEA editor tab!
+    await user.click(card.querySelector(".slack-canvas-card-header") as HTMLElement);
+    expect(posted).toContainEqual({
+      op: "openFile",
+      fileId: "F0CS1554Y8Z",
+      url: canvasUrl,
+      split: true,
+    });
+
+    // Clicking `Canvas` toggle collapses and re-expands the preview card.
+    const toggle = screen.getByRole("button", { name: "Canvas" });
+    await user.click(toggle);
+    expect(
+      screen.queryByRole("region", {
+        name: "Canvas preview: mstreamer NodeCondition grouping proposal",
+      }),
+    ).not.toBeInTheDocument();
+    await user.click(toggle);
+    expect(
+      screen.getByRole("region", {
+        name: "Canvas preview: mstreamer NodeCondition grouping proposal",
+      }),
+    ).toBeInTheDocument();
+  });
 });

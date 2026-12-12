@@ -1472,6 +1472,32 @@ impl SlackPlugin {
                 }
             }
         }
+
+        // 5. Rich Canvas body previews for Canvases shared in the newest 15 messages.
+        self.enqueue_canvas_previews_for_messages(key, msgs);
+    }
+
+    fn enqueue_canvas_previews_for_messages(&mut self, key: &ConversationKey, msgs: &[Message]) {
+        if self.state.persisted.demo_mode
+            || !self.state.is_authenticated()
+            || self.state.auth_expired
+        {
+            return;
+        }
+        self.state.ensure_file_cache_loaded();
+        let key_str = key.as_key_string();
+        let now_sec = Self::now_epoch_sec();
+        for msg in msgs.iter().rev().take(15) {
+            for att in &msg.attachments {
+                if let Some(fid) = link_preview::canvas_file_id_of(att) {
+                    self.state.enqueue_enrich(
+                        crate::state::EnrichItem::CanvasPreview(fid),
+                        &key_str,
+                        now_sec,
+                    );
+                }
+            }
+        }
     }
 
     /// Drains up to `max_http_calls` queued enrichment items (users, avatars, custom emojis,
@@ -1495,6 +1521,7 @@ impl SlackPlugin {
         let mut avatars_updated = false;
         let mut emojis_updated = false;
         let mut thumbs_updated = false;
+        let mut canvas_updated = false;
 
         while report.http_calls < max_http_calls {
             let Some(item) = self.state.enrich_queue.pop_front() else {
@@ -1672,11 +1699,101 @@ impl SlackPlugin {
                         }
                     }
                 }
+                crate::state::EnrichItem::CanvasPreview(file_id) => {
+                    self.state.ensure_file_cache_loaded();
+                    if self.state.is_negatively_cached_canvas(&file_id, now_sec)
+                        || self
+                            .state
+                            .file_contents
+                            .get(&file_id)
+                            .and_then(|c| c.content_markdown.as_deref())
+                            .is_some_and(|md| !md.trim().is_empty())
+                    {
+                        continue;
+                    }
+                    report.http_calls += 1;
+                    let mut download_url = self.state.persisted.files.get(&file_id).and_then(|f| {
+                        f.url_private_download
+                            .clone()
+                            .or_else(|| f.url_private.clone())
+                    });
+                    if download_url.is_none()
+                        && let Ok(fresh) = slack_api::fetch_file_info(
+                            effective_host.as_deref(),
+                            &file_id,
+                            &self.state.persisted.users,
+                        )
+                    {
+                        download_url = fresh
+                            .url_private_download
+                            .clone()
+                            .or_else(|| fresh.url_private.clone());
+                        self.state.upsert_files(vec![fresh]);
+                        users_updated = true;
+                    }
+                    let Some(url) = download_url else {
+                        self.state.failed_canvas_lookups.insert(file_id, now_sec);
+                        report.negative_cached += 1;
+                        continue;
+                    };
+                    match slack_api::download_private_file(&url) {
+                        Ok((bytes, _)) => {
+                            let raw = String::from_utf8_lossy(&bytes);
+                            let clean_html = slack_files::sanitize_canvas_html(&raw);
+                            let md = slack_files::canvas_html_to_markdown(&raw);
+                            if !md.trim().is_empty() {
+                                let mins = slack_files::estimate_read_time_min(&md);
+                                if let Some(stored) = self.state.persisted.files.get_mut(&file_id) {
+                                    stored.read_time_min = Some(mins);
+                                }
+                                let mut entry = self
+                                    .state
+                                    .file_contents
+                                    .get(&file_id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                entry.loaded = true;
+                                entry.last_error = None;
+                                if !clean_html.is_empty() {
+                                    entry.content_html = Some(clean_html);
+                                }
+                                entry.content_markdown = Some(md);
+                                self.state.file_contents.insert(file_id, entry);
+                                canvas_updated = true;
+                                report.resolved += 1;
+                            } else {
+                                self.state.failed_canvas_lookups.insert(file_id, now_sec);
+                                report.negative_cached += 1;
+                            }
+                        }
+                        Err(err) if err.is_auth_expired() => {
+                            self.handle_api_error_for_bucket(
+                                crate::rate_limit::RateBucket::Metadata,
+                                err,
+                            );
+                            break;
+                        }
+                        Err(SlackApiError::RateLimited { retry_after_sec }) => {
+                            self.handle_api_error_for_bucket(
+                                crate::rate_limit::RateBucket::Metadata,
+                                SlackApiError::RateLimited { retry_after_sec },
+                            );
+                            break;
+                        }
+                        Err(_) => {
+                            self.state.failed_canvas_lookups.insert(file_id, now_sec);
+                            report.negative_cached += 1;
+                        }
+                    }
+                }
             }
         }
 
         if users_updated {
             self.state.save();
+        }
+        if canvas_updated {
+            self.state.save_file_cache();
         }
         if avatars_updated {
             self.state.save_avatar_cache();
@@ -4444,6 +4561,7 @@ impl SlackPlugin {
         match cmd {
             TabCommand::Ready => {
                 self.state.ensure_media_caches_loaded();
+                self.state.ensure_file_cache_loaded();
                 self.state.open_tabs.insert(key_str.clone());
                 // Cache-first: ALWAYS push the cached snapshot IMMEDIATELY so the tab renders
                 // locally cached messages in <10ms instead of blocking on "Loading conversation…".
@@ -4490,6 +4608,10 @@ impl SlackPlugin {
                         .unwrap_or_default();
                     if self.hydrate_conversation_topic_and_mentions(&key.channel_id, &cached_msgs) {
                         updated = true;
+                    }
+                    self.enqueue_canvas_previews_for_messages(key, &cached_msgs);
+                    if !self.state.enrich_queue.is_empty() {
+                        let _ = host::schedule(TIMER_ENRICH_DRAIN, ENRICH_DRAIN_INTERVAL_MS);
                     }
 
                     // Upgrade missing provider link previews at most once per conversation per session,

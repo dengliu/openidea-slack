@@ -2395,7 +2395,23 @@ function MessageRow({
             text={msg.text}
             users={users}
             customEmojis={customEmojis}
+            fileLinks={(() => {
+              const map: Record<string, { title: string; url?: string; isCanvas?: boolean }> = {};
+              for (const att of msg.attachments ?? []) {
+                if (att.fileId && att.title) {
+                  map[att.fileId] = {
+                    title: att.title,
+                    url: att.url || undefined,
+                    isCanvas: att.badge === "Canvas" || att.siteName === "Canvas",
+                  };
+                }
+              }
+              return Object.keys(map).length > 0 ? map : undefined;
+            })()}
             onOpenUrl={onOpenUrl}
+            onOpenFile={(fileId, u) =>
+              send({ op: "openFile", fileId, url: u ?? null, split: true })
+            }
           />
         )}
 

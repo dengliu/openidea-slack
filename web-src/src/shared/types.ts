@@ -84,6 +84,7 @@ export interface LinkPreview {
   imageDataUrl?: string | null;
   isFile?: boolean;
   fileId?: string | null;
+  canvasPreviewMarkdown?: string | null;
   isSlackQuote?: boolean;
   quoteChannelId?: string | null;
   quoteChannelName?: string | null;
