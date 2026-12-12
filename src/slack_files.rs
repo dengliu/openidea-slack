@@ -180,12 +180,13 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
     let mode = v["mode"].as_str().unwrap_or_default();
     let kind = classify_file_kind(&filetype, &mimetype, mode);
     let is_canvas = kind == SlackFileKind::Canvas;
-    let name = decode_html_entities(v["name"].as_str().unwrap_or_default());
+    let name = decode_html_entities(v["name"].as_str().unwrap_or_default())
+        .replace(['\u{e000}', '\u{e001}'], "");
     let title = v["title"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(decode_html_entities)
+        .map(|s| decode_html_entities(s).replace(['\u{e000}', '\u{e001}'], ""))
         .or_else(|| (!name.is_empty()).then(|| name.clone()))
         .unwrap_or_else(|| {
             if is_canvas {
@@ -274,13 +275,14 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
     let is_starred = v["is_starred"].as_bool().unwrap_or(false);
     let read_time_min = if is_canvas {
         v["canvas_readtime"]
-            .as_u64()
-            .filter(|&m| m > 0)
-            .map(|m| m.clamp(1, 99) as u32)
+            .as_f64()
+            .filter(|&m| m > 0.0)
+            .map(|m| m.ceil().clamp(1.0, 99.0) as u32)
             .or_else(|| preview_text.as_deref().map(estimate_read_time_min))
     } else {
         None
     };
+    let last_viewed_at = v["last_read"].as_i64().filter(|&ts| ts > 0);
     let editable = v["editable"].as_bool();
     let non_owner_editable = v["non_owner_editable"].as_bool();
     let access = v["access"]
@@ -347,7 +349,7 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
         is_starred,
         is_canvas,
         read_time_min,
-        last_viewed_at: None,
+        last_viewed_at,
         header_image_url,
         editable,
         non_owner_editable,

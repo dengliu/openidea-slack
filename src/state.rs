@@ -92,6 +92,9 @@ pub struct PersistedState {
     /// Slack Canvases & Files indexed by file ID (`F...`).
     #[serde(default)]
     pub files: BTreeMap<String, SlackFile>,
+    /// Total accessible files/Canvases reported by Slack (`pagination.total_count`).
+    #[serde(default)]
+    pub files_total_count: Option<u64>,
     /// Locally starred Slack File / Canvas IDs.
     #[serde(default)]
     pub starred_file_ids: BTreeSet<String>,
@@ -164,6 +167,8 @@ pub struct SlackState {
     pub sync_mode: SyncMode,
     pub open_tabs: BTreeSet<String>,
     pub open_file_tabs: BTreeSet<String>,
+    pub files_loaded_page: u32,
+    pub files_has_more: bool,
     pub file_contents: BTreeMap<String, CachedFileContent>,
     pub custom_emoji_urls: BTreeMap<String, String>,
     pub custom_emoji_data_urls: BTreeMap<String, String>,
@@ -1714,6 +1719,12 @@ impl SlackState {
             threads,
             dms,
             files: self.sorted_files(),
+            files_total_count: self.persisted.files_total_count,
+            files_has_more: self.files_has_more
+                || self
+                    .persisted
+                    .files_total_count
+                    .is_some_and(|tot| tot > self.persisted.files.len() as u64),
             recent_file_ids: self.persisted.recent_file_ids.clone(),
             files_missing_scope: self.persisted.files_missing_scope.clone(),
             custom_emojis: self.custom_emoji_data_urls.clone(),

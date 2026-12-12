@@ -1511,7 +1511,8 @@ pub fn search_messages_sorted(
     Ok(out)
 }
 
-/// Searches Slack messages (`search.messages`).
+/// Searches Slack messages (`search.messages`, with automatic `assistant.search.context` fallback
+/// for PKCE `v2_user` tokens bearing `search:read.public/private/im/mpim`).
 #[allow(clippy::too_many_arguments)]
 pub fn search_messages(
     workspace_host: Option<&str>,
@@ -1522,7 +1523,7 @@ pub fn search_messages(
     current_user_id: &str,
     team_url: &str,
 ) -> Result<Vec<Message>, SlackApiError> {
-    Ok(search_messages_sorted(
+    match search_messages_sorted(
         workspace_host,
         query,
         limit,
@@ -1530,10 +1531,38 @@ pub fn search_messages(
         users,
         current_user_id,
         team_url,
-    )?
-    .into_iter()
-    .map(|h| h.message)
-    .collect())
+    ) {
+        Ok(hits) if !hits.is_empty() => Ok(hits.into_iter().map(|h| h.message).collect()),
+        Ok(_) => {
+            if let Ok(rt_hits) = assistant_search_messages(
+                workspace_host,
+                query,
+                limit,
+                "score",
+                users,
+                current_user_id,
+                team_url,
+            ) && !rt_hits.is_empty()
+            {
+                return Ok(rt_hits.into_iter().map(|h| h.message).collect());
+            }
+            Ok(Vec::new())
+        }
+        Err(err) => {
+            if let Ok(rt_hits) = assistant_search_messages(
+                workspace_host,
+                query,
+                limit,
+                "score",
+                users,
+                current_user_id,
+                team_url,
+            ) {
+                return Ok(rt_hits.into_iter().map(|h| h.message).collect());
+            }
+            Err(err)
+        }
+    }
 }
 
 /// Lists Slack Files & Canvases (`files.list`; use `types = "spaces"` for Canvases or `"all"` for all files).
@@ -1560,7 +1589,7 @@ pub fn list_files(
     Ok(out)
 }
 
-/// Searches Slack Files & Canvases (`search.files`).
+/// Searches Slack Files & Canvases (`search.files`) sorted by relevance (`score`) or recency (`timestamp`).
 pub fn search_files(
     workspace_host: Option<&str>,
     query: &str,
@@ -1568,12 +1597,42 @@ pub fn search_files(
     team_id: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
 ) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    search_files_sorted(workspace_host, query, count, 1, "score", team_id, users)
+        .map(|(files, _)| files)
+}
+
+pub fn search_files_sorted(
+    workspace_host: Option<&str>,
+    query: &str,
+    count: u32,
+    page: u32,
+    sort: &str,
+    team_id: Option<&str>,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<(Vec<crate::model::SlackFile>, Option<u64>), SlackApiError> {
     let count_str = count.clamp(1, 100).to_string();
-    let mut params = vec![("query", query), ("count", count_str.as_str())];
+    let page_str = page.clamp(1, 100).to_string();
+    let mut params = vec![
+        ("query", query),
+        ("count", count_str.as_str()),
+        ("page", page_str.as_str()),
+        ("sort", sort),
+        ("sort_dir", "desc"),
+    ];
     if let Some(tid) = team_id.filter(|t| t.starts_with('T')) {
         params.push(("team_id", tid));
     }
-    let v = get_query(workspace_host, "search.files", SECRET_USER_TOKEN, &params)?;
+    let v = get_query_timeout(
+        workspace_host,
+        "search.files",
+        SECRET_USER_TOKEN,
+        &params,
+        8_000,
+    )?;
+    let total = v["files"]["pagination"]["total_count"]
+        .as_u64()
+        .or_else(|| v["files"]["paging"]["total"].as_u64())
+        .or_else(|| v["files"]["total"].as_u64());
     let matches = v["files"]["matches"]
         .as_array()
         .cloned()
@@ -1584,7 +1643,343 @@ pub fn search_files(
             out.push(parsed);
         }
     }
+    Ok((out, total))
+}
+
+fn desktop_search_secret() -> Option<&'static str> {
+    if is_desktop_api_preferred() && host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+        Some(SECRET_DESKTOP_TOKEN)
+    } else if host::secret_is_set(SECRET_COOKIE_D) && !host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+        Some(SECRET_USER_TOKEN)
+    } else {
+        None
+    }
+}
+
+/// Calls Slack Desktop's first-party `search.modules.files` endpoint (captured directly from
+/// Slack Desktop's Files rail & All Files / Canvases browser: `module=files`, `sort=last_engaged`
+/// or `score`, `search_context=desktop_files_browser`). Canvases use `type:quip` in `query`.
+pub fn search_modules_files(
+    workspace_host: Option<&str>,
+    query: &str,
+    page: u32,
+    count: u32,
+    sort: &str,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<(Vec<crate::model::SlackFile>, Option<u64>), SlackApiError> {
+    let Some(secret_name) = desktop_search_secret() else {
+        return Err(SlackApiError::Api("not_allowed_token_type".into()));
+    };
+    let count_str = count.clamp(1, 50).to_string();
+    let page_str = page.clamp(1, 100).to_string();
+    let params = vec![
+        ("module", "files"),
+        ("query", query),
+        ("page", page_str.as_str()),
+        ("count", count_str.as_str()),
+        ("sort", sort),
+        ("sort_dir", "desc"),
+        ("search_context", "desktop_files_browser"),
+        ("file_title_only", "false"),
+        ("include_files_shares", "1"),
+        ("highlight", "0"),
+        ("extracts", "0"),
+    ];
+    let v = post_form_with_secret_timeout(
+        workspace_host,
+        "search.modules.files",
+        secret_name,
+        &params,
+        8_000,
+    )?;
+    let total = v["pagination"]["total_count"]
+        .as_u64()
+        .or_else(|| v["paging"]["total"].as_u64())
+        .or_else(|| v["total"].as_u64());
+    let items = v["items"]
+        .as_array()
+        .or_else(|| v["files"]["matches"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        if let Some(parsed) = crate::slack_files::parse_slack_file(item, users) {
+            out.push(parsed);
+        }
+    }
+    Ok((out, total))
+}
+
+/// Calls Slack Desktop's fast `search.autocomplete.files` endpoint (used by Slack Desktop's
+/// typeahead dropdown when typing in the Files search box).
+pub fn autocomplete_files(
+    workspace_host: Option<&str>,
+    query: &str,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    let Some(secret_name) = desktop_search_secret() else {
+        return Err(SlackApiError::Api("not_allowed_token_type".into()));
+    };
+    let v = post_form_with_secret_timeout(
+        workspace_host,
+        "search.autocomplete.files",
+        secret_name,
+        &[("query", query), ("include_shares", "true")],
+        5_000,
+    )?;
+    let items = v["files"]
+        .as_array()
+        .or_else(|| v["items"].as_array())
+        .or_else(|| v["results"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        if let Some(parsed) = crate::slack_files::parse_slack_file(item, users) {
+            out.push(parsed);
+        }
+    }
     Ok(out)
+}
+
+/// Calls Slack's official Real-Time Search API (`POST /api/assistant.search.context`) with
+/// `content_types: ["files"]` (supported by PKCE `v2_user` tokens with `search:read.files`).
+pub fn assistant_search_files(
+    workspace_host: Option<&str>,
+    query: &str,
+    limit: u32,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    let body = serde_json::json!({
+        "query": query,
+        "content_types": ["files"],
+        "channel_types": ["public_channel", "private_channel", "mpim", "im"],
+        "limit": limit.clamp(1, 20),
+        "sort": "score",
+        "sort_dir": "desc",
+    });
+    let payload = serde_json::to_vec(&body).map_err(|e| SlackApiError::Transport(e.to_string()))?;
+    let v = execute_with_fallback(workspace_host, SECRET_USER_TOKEN, |base| HttpRequest {
+        method: "POST".into(),
+        url: format!("{base}/assistant.search.context"),
+        headers: build_headers(SECRET_USER_TOKEN, Some("application/json; charset=utf-8")),
+        body: Some(payload.clone()),
+        timeout_ms: Some(8_000),
+    })?;
+    let files = v["results"]["files"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(files.len());
+    for item in &files {
+        let Some(id) = item["file_id"].as_str().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let mime = item["file_type"].as_str().unwrap_or_default();
+        let permalink = item["permalink"].as_str().unwrap_or_default();
+        let is_canvas = mime.contains("slack-docs")
+            || permalink.contains("/docs/")
+            || permalink.contains("/canvas/");
+        let synthetic = serde_json::json!({
+            "id": id,
+            "title": item["title"].as_str().unwrap_or(id),
+            "name": item["title"].as_str().unwrap_or(id),
+            "filetype": if is_canvas { "quip" } else { "" },
+            "mimetype": mime,
+            "mode": if is_canvas { "quip" } else { "hosted" },
+            "user": item["author_user_id"].as_str().or_else(|| item["uploader_user_id"].as_str()).unwrap_or_default(),
+            "username": item["author_name"].as_str().unwrap_or_default(),
+            "created": item["date_created"].as_i64().unwrap_or(0),
+            "updated": item["date_updated"].as_i64().unwrap_or(0),
+            "permalink": permalink,
+            "preview": item["content"].as_str().unwrap_or_default(),
+        });
+        if let Some(parsed) = crate::slack_files::parse_slack_file(&synthetic, users) {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
+/// Calls Slack's official Real-Time Search API (`POST /api/assistant.search.context`) with
+/// `content_types: ["messages"]` (works with PKCE `v2_user` tokens bearing `search:read.public/private/im/mpim`).
+#[allow(clippy::too_many_arguments)]
+pub fn assistant_search_messages(
+    workspace_host: Option<&str>,
+    query: &str,
+    limit: u32,
+    sort: &str,
+    users: &BTreeMap<String, UserProfile>,
+    current_user_id: &str,
+    team_url: &str,
+) -> Result<Vec<SearchHit>, SlackApiError> {
+    let body = serde_json::json!({
+        "query": query,
+        "content_types": ["messages"],
+        "channel_types": ["public_channel", "private_channel", "mpim", "im"],
+        "limit": limit.clamp(1, 20),
+        "sort": sort,
+        "sort_dir": "desc",
+        "include_context_messages": false,
+    });
+    let payload = serde_json::to_vec(&body).map_err(|e| SlackApiError::Transport(e.to_string()))?;
+    let v = execute_with_fallback(workspace_host, SECRET_USER_TOKEN, |base| HttpRequest {
+        method: "POST".into(),
+        url: format!("{base}/assistant.search.context"),
+        headers: build_headers(SECRET_USER_TOKEN, Some("application/json; charset=utf-8")),
+        body: Some(payload.clone()),
+        timeout_ms: Some(6_000),
+    })?;
+    let msgs = v["results"]["messages"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(msgs.len());
+    for m in &msgs {
+        let ch_id = m["channel_id"].as_str().unwrap_or_default();
+        let ts = m["message_ts"].as_str().unwrap_or_default();
+        if ch_id.is_empty() || ts.is_empty() {
+            continue;
+        }
+        let text = m["content"]
+            .as_str()
+            .unwrap_or_default()
+            .replace(['\u{e000}', '\u{e001}'], "");
+        let synthetic = serde_json::json!({
+            "ts": ts,
+            "user": m["author_user_id"].as_str().unwrap_or_default(),
+            "text": text,
+        });
+        let mut msg = parse_one_message(ch_id, &synthetic, users, current_user_id, team_url);
+        if let Some(p) = m["permalink"].as_str().filter(|s| !s.is_empty()) {
+            msg.permalink = Some(p.to_owned());
+            if msg.thread_ts.is_none()
+                && let Some(parsed) = crate::code_links::parse_permalink(p)
+                && let Some(th) = parsed.thread_ts
+                && th != msg.ts
+            {
+                msg.thread_ts = Some(th);
+            }
+        }
+        if (msg.author_name == msg.user_id || msg.author_name == "unknown")
+            && let Some(name) = m["author_name"].as_str().filter(|s| !s.is_empty())
+        {
+            msg.author_name = name.to_owned();
+        }
+        let ch_name = m["channel_name"].as_str().unwrap_or_default().to_owned();
+        out.push(SearchHit {
+            message: msg,
+            channel_name: ch_name,
+            is_im: ch_id.starts_with('D'),
+            is_mpim: false,
+            is_private: ch_id.starts_with('G'),
+        });
+    }
+    Ok(out)
+}
+
+/// Workspace-wide Slack File & Canvas search matching native Slack Desktop across all auth tiers:
+/// 1) Desktop `xoxc-`: `search.autocomplete.files` (instant title/Canvas prefix hits) +
+///    `search.modules.files` (`module=files`, `sort=score`, `type:quip` for Canvases).
+/// 2) Legacy OAuth (`search:read`): `search.files` (`type:quip` for Canvases + `team_id` on Enterprise Grid).
+/// 3) PKCE OAuth (`search:read.files`): `assistant.search.context` (`content_types: ["files"]`).
+pub fn search_files_workspace(
+    workspace_host: Option<&str>,
+    query: &str,
+    filter: &str,
+    team_id: Option<&str>,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    fn push_unique(
+        merged: &mut Vec<crate::model::SlackFile>,
+        seen: &mut std::collections::BTreeSet<String>,
+        items: Vec<crate::model::SlackFile>,
+    ) {
+        for f in items {
+            if seen.insert(f.id.clone()) {
+                merged.push(f);
+            }
+        }
+    }
+
+    let mut merged: Vec<crate::model::SlackFile> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut last_err: Option<SlackApiError> = None;
+
+    let effective_query = if filter == "canvas" && !q.contains("type:") {
+        format!("type:quip {q}")
+    } else {
+        q.to_owned()
+    };
+
+    // 1. Native Slack Desktop fast path (`search.autocomplete.files` + `search.modules.files`).
+    if desktop_search_secret().is_some() {
+        if let Ok(auto_hits) = autocomplete_files(workspace_host, q, users) {
+            push_unique(&mut merged, &mut seen, auto_hits);
+        }
+        match search_modules_files(workspace_host, &effective_query, 1, 50, "score", users) {
+            Ok((items, _)) => push_unique(&mut merged, &mut seen, items),
+            Err(e) => last_err = Some(e),
+        }
+    }
+
+    // 2. Standard Slack Web API `search.files` (Classic OAuth `search:read`, or fallback if desktop returned empty).
+    if merged.is_empty() {
+        match search_files_sorted(
+            workspace_host,
+            &effective_query,
+            40,
+            1,
+            "score",
+            team_id,
+            users,
+        ) {
+            Ok((items, _)) => push_unique(&mut merged, &mut seen, items),
+            Err(e) => last_err = Some(e),
+        }
+        // For "all" on OAuth, supplement with `type:quip <q>` if no Canvases surfaced yet.
+        if (filter == "all" || filter.is_empty())
+            && !q.contains("type:")
+            && !merged.iter().any(|f| f.is_canvas)
+            && let Ok((canvases, _)) = search_files_sorted(
+                workspace_host,
+                &format!("type:quip {q}"),
+                20,
+                1,
+                "score",
+                team_id,
+                users,
+            )
+        {
+            push_unique(&mut merged, &mut seen, canvases);
+        }
+    }
+
+    // 3. Official Slack Real-Time Search API (`assistant.search.context`, PKCE `search:read.files`).
+    if merged.is_empty()
+        && let Ok(items) = assistant_search_files(workspace_host, &effective_query, 20, users)
+    {
+        push_unique(&mut merged, &mut seen, items);
+    }
+
+    if merged.is_empty()
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
+
+    // Apply client-side filter guard so "Files" excludes Canvases and "Canvases" includes only Canvases.
+    if filter == "canvas" {
+        merged.retain(|f| f.is_canvas || f.kind == crate::model::SlackFileKind::Canvas);
+    } else if filter == "files" {
+        merged.retain(|f| !f.is_canvas && f.kind != crate::model::SlackFileKind::Canvas);
+    }
+
+    Ok(merged)
 }
 
 /// Resolves a Slack channel's display name (`conversations.info`) for `#C...` Canvas mentions.

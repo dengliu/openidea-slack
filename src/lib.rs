@@ -3697,7 +3697,7 @@ impl SlackPlugin {
         let auth_url = match flow {
             OAuthFlow::Pkce => {
                 let mut scopes = String::from(
-                    "channels:read channels:history groups:read groups:history im:read im:history mpim:read mpim:history chat:write reactions:read reactions:write search:read.public search:read.private search:read.im search:read.mpim users:read emoji:read",
+                    "channels:read channels:history groups:read groups:history im:read im:history mpim:read mpim:history chat:write reactions:read reactions:write search:read.public search:read.private search:read.im search:read.mpim search:read.files users:read emoji:read",
                 );
                 for extra in extra_scopes {
                     if !scopes.split_whitespace().any(|s| s == *extra) {
@@ -4157,6 +4157,13 @@ impl SlackPlugin {
             SidebarCommand::RefreshFiles => {
                 self.sync_files();
                 self.push_sidebar_snapshot();
+            }
+            SidebarCommand::LoadMoreFiles => {
+                self.load_more_files();
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::SearchFiles { query, filter } => {
+                self.search_files_live(&query, &filter);
             }
             SidebarCommand::OpenFile { file_id, split } => {
                 self.open_file_tab(&file_id, None, true, split, ctx)?;
@@ -6025,67 +6032,151 @@ impl SlackPlugin {
             }
         }
     }
-    /// Syncs Slack Canvases (`types=spaces`) and Files (`types=all`) into the Files hub.
-    /// Falls back to `search.files` if `files.list` returns `missing_scope` and never errors globally.
+    /// Syncs Slack Canvases and Files into the Files hub inside a 60s background task
+    /// (matching Slack Desktop's `search.modules.files` `sort=last_engaged` browser when
+    /// Desktop `xoxc-` is active, falling back to `files.list` + `search.files` `type:quip`).
     pub fn sync_files(&mut self) {
         if self.state.persisted.demo_mode || !self.state.is_authenticated() {
             return;
         }
+        let _task = host::begin_task("Loading Slack files and canvases…", false);
         self.maybe_proactively_refresh_slack_oauth();
         let ws_host = self.workspace_host().map(str::to_owned);
         let mut collected: Vec<SlackFile> = Vec::new();
         let mut missing_scope: Option<String> = None;
+        let mut total_count: Option<u64> = None;
 
-        for types in ["spaces", "all"] {
-            let res =
-                slack_api::list_files(ws_host.as_deref(), types, 40, &self.state.persisted.users);
-            let res = match res {
-                Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
-                    slack_api::list_files(
-                        ws_host.as_deref(),
-                        types,
-                        40,
-                        &self.state.persisted.users,
-                    )
-                }
-                other => other,
-            };
-            match res {
-                Ok(files) => {
-                    collected.extend(files);
-                }
-                Err(SlackApiError::Api(ref code)) if code == "missing_scope" => {
-                    missing_scope = Some("files:read".into());
-                    break;
-                }
-                Err(SlackApiError::RateLimited { .. }) => {
-                    break;
-                }
-                Err(_) => {}
+        // 1. Native Slack Desktop fast path (`search.modules.files`, `sort=last_engaged`, `count=50`):
+        //    returns the user's exact All Files + Canvases across the whole Enterprise Grid org + real `total_count`!
+        let mut used_desktop_modules = false;
+        let desktop_all_q =
+            "type:lists type:quip type:documents type:spreadsheets type:presentations type:pdfs";
+        if let Ok((all_items, all_total)) = slack_api::search_modules_files(
+            ws_host.as_deref(),
+            desktop_all_q,
+            1,
+            50,
+            "last_engaged",
+            &self.state.persisted.users,
+        ) {
+            used_desktop_modules = true;
+            if let Some(t) = all_total {
+                total_count = Some(t);
+            }
+            self.state.files_loaded_page = 1;
+            self.state.files_has_more =
+                all_items.len() >= 50 || all_total.is_some_and(|t| t > all_items.len() as u64);
+            collected.extend(all_items);
+            if let Ok((canvases, _)) = slack_api::search_modules_files(
+                ws_host.as_deref(),
+                "type:quip",
+                1,
+                50,
+                "last_engaged",
+                &self.state.persisted.users,
+            ) {
+                collected.extend(canvases);
             }
         }
 
-        if collected.is_empty() && missing_scope.is_some() {
+        // 2. Standard OAuth fallback (`files.list` + `search.files` `type:quip`).
+        if !used_desktop_modules {
+            for types in ["spaces", "all"] {
+                let res = slack_api::list_files(
+                    ws_host.as_deref(),
+                    types,
+                    100,
+                    &self.state.persisted.users,
+                );
+                let res = match res {
+                    Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                        slack_api::list_files(
+                            ws_host.as_deref(),
+                            types,
+                            100,
+                            &self.state.persisted.users,
+                        )
+                    }
+                    other => other,
+                };
+                match res {
+                    Ok(files) => {
+                        collected.extend(files);
+                    }
+                    Err(SlackApiError::Api(ref code)) if code == "missing_scope" => {
+                        missing_scope = Some("files:read".into());
+                        break;
+                    }
+                    Err(SlackApiError::RateLimited { .. }) => {
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+
             let search_tid = self.resolve_search_team_id(false);
-            if let Ok(found) = slack_api::search_files(
+            if let Ok((extra_canvases, extra_total)) = slack_api::search_files_sorted(
                 ws_host.as_deref(),
-                "*",
-                40,
+                "type:quip",
+                50,
+                1,
+                "timestamp",
                 search_tid.as_deref(),
                 &self.state.persisted.users,
-            ) && !found.is_empty()
+            ) {
+                if let Some(t) = extra_total {
+                    total_count = Some(total_count.map_or(t, |cur| cur.max(t)));
+                }
+                if !extra_canvases.is_empty() {
+                    collected.extend(extra_canvases);
+                    if missing_scope.is_some() {
+                        missing_scope = None;
+                    }
+                }
+            }
+
+            if collected.is_empty()
+                && missing_scope.is_some()
+                && let Ok(found) = slack_api::search_files(
+                    ws_host.as_deref(),
+                    "*",
+                    40,
+                    search_tid.as_deref(),
+                    &self.state.persisted.users,
+                )
+                && !found.is_empty()
             {
                 collected.extend(found);
                 missing_scope = None;
             }
+            self.state.files_loaded_page = 1;
+            self.state.files_has_more = total_count
+                .is_some_and(|t| t > self.state.persisted.files.len().max(collected.len()) as u64);
         }
 
+        // Seed `recent_file_ids` from Slack's `last_read` timestamps if empty.
+        if self.state.persisted.recent_file_ids.is_empty() {
+            let mut viewed: Vec<(i64, String)> = collected
+                .iter()
+                .filter_map(|f| f.last_viewed_at.map(|ts| (ts, f.id.clone())))
+                .collect();
+            viewed.sort_by_key(|a| std::cmp::Reverse(a.0));
+            for (_, id) in viewed.into_iter().take(12) {
+                if !self.state.persisted.recent_file_ids.contains(&id) {
+                    self.state.persisted.recent_file_ids.push(id);
+                }
+            }
+        }
+
+        if let Some(t) = total_count {
+            self.state.persisted.files_total_count = Some(t);
+        }
         self.state.persisted.files_missing_scope = missing_scope;
         if !collected.is_empty() {
             self.state.upsert_files(collected);
         }
 
-        // Lazily resolve unknown file author user IDs so the Files hub shows real display names.
+        // Lazily resolve up to 8 unknown file author user IDs so the Files hub stays fast.
         let author_ids: Vec<String> = self
             .state
             .persisted
@@ -6093,15 +6184,18 @@ impl SlackPlugin {
             .values()
             .map(|f| f.user_id.clone())
             .filter(|uid| !uid.is_empty() && !self.state.persisted.users.contains_key(uid))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .take(8)
             .collect();
-        let mut resolved_authors = 0usize;
         for uid in author_ids {
-            if self.state.persisted.users.contains_key(&uid) || resolved_authors >= 15 {
-                continue;
-            }
-            resolved_authors += 1;
             if let Ok(profile) = slack_api::fetch_user_info(ws_host.as_deref(), &uid) {
                 self.state.persisted.users.insert(uid, profile);
+            }
+        }
+        for f in self.state.persisted.files.values_mut() {
+            if let Some(u) = self.state.persisted.users.get(&f.user_id) {
+                f.author_name = u.display_name.clone();
             }
         }
 
@@ -6112,9 +6206,166 @@ impl SlackPlugin {
             title_blob.push(' ');
         }
         let title_emojis = slack_files::extract_custom_emoji_names(&title_blob);
-        self.hydrate_custom_emojis(title_emojis, 16);
+        self.hydrate_custom_emojis(title_emojis, 8);
 
         self.state.save();
+    }
+
+    /// Loads the next page of workspace Files & Canvases (`page = files_loaded_page + 1`).
+    pub fn load_more_files(&mut self) {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        let _task = host::begin_task("Loading more Slack files…", false);
+        self.maybe_proactively_refresh_slack_oauth();
+        let ws_host = self.workspace_host().map(str::to_owned);
+        let next_page = self.state.files_loaded_page.max(1).saturating_add(1);
+        let desktop_all_q =
+            "type:lists type:quip type:documents type:spreadsheets type:presentations type:pdfs";
+
+        if let Ok((items, total)) = slack_api::search_modules_files(
+            ws_host.as_deref(),
+            desktop_all_q,
+            next_page,
+            50,
+            "last_engaged",
+            &self.state.persisted.users,
+        ) {
+            if let Some(t) = total {
+                self.state.persisted.files_total_count = Some(t);
+            }
+            self.state.files_loaded_page = next_page;
+            self.state.files_has_more = items.len() >= 50;
+            if !items.is_empty() {
+                self.state.upsert_files(items);
+                self.state.save();
+            }
+            return;
+        }
+
+        let search_tid = self.resolve_search_team_id(false);
+        if let Ok((items, total)) = slack_api::search_files_sorted(
+            ws_host.as_deref(),
+            "type:quip",
+            50,
+            next_page,
+            "timestamp",
+            search_tid.as_deref(),
+            &self.state.persisted.users,
+        ) {
+            if let Some(t) = total {
+                self.state.persisted.files_total_count = Some(t);
+            }
+            self.state.files_loaded_page = next_page;
+            self.state.files_has_more = items.len() >= 50;
+            if !items.is_empty() {
+                self.state.upsert_files(items);
+                self.state.save();
+            }
+        } else {
+            self.state.files_has_more = false;
+        }
+    }
+
+    /// Executes a live backend Slack Files & Canvases search inside a 60s task budget
+    /// (`search.autocomplete.files` + `search.modules.files` when Desktop `xoxc-` is active,
+    /// with automatic `search.files` + `assistant.search.context` fallback), upserts
+    /// discovered items into state, and pushes `SidebarOutbound::FileSearchResults`.
+    pub fn search_files_live(&mut self, query: &str, filter: &str) {
+        let q = query.trim();
+        let eff_filter = if filter.is_empty() { "all" } else { filter };
+        if q.is_empty() || self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            let out = SidebarOutbound::FileSearchResults {
+                query: q.to_owned(),
+                filter: eff_filter.to_owned(),
+                files: Vec::new(),
+                error: None,
+            };
+            if let Ok(json) = serde_json::to_string(&out) {
+                let _ = host::post_view_message(SIDEBAR_VIEW_ID, &json);
+            }
+            return;
+        }
+
+        let _task = host::begin_task(&format!("Searching Slack files for \"{q}\"…"), false);
+        self.maybe_proactively_refresh_slack_oauth();
+        let ws_host = self.workspace_host().map(str::to_owned);
+        let search_tid = self.resolve_search_team_id(false);
+
+        let res = slack_api::search_files_workspace(
+            ws_host.as_deref(),
+            q,
+            eff_filter,
+            search_tid.as_deref(),
+            &self.state.persisted.users,
+        );
+        let res = match res {
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                slack_api::search_files_workspace(
+                    ws_host.as_deref(),
+                    q,
+                    eff_filter,
+                    search_tid.as_deref(),
+                    &self.state.persisted.users,
+                )
+            }
+            other => other,
+        };
+
+        let (mut found, err_msg) = match res {
+            Ok(files) => (files, None),
+            Err(err) => (Vec::new(), Some(err.message())),
+        };
+
+        // Resolve up to 6 missing author display names so remote hits show real people.
+        let missing_authors: Vec<String> = found
+            .iter()
+            .map(|f| f.user_id.clone())
+            .filter(|uid| !uid.is_empty() && !self.state.persisted.users.contains_key(uid))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .take(6)
+            .collect();
+        for uid in missing_authors {
+            if let Ok(profile) = slack_api::fetch_user_info(ws_host.as_deref(), &uid) {
+                self.state
+                    .persisted
+                    .users
+                    .insert(profile.id.clone(), profile);
+            }
+        }
+        for f in &mut found {
+            if let Some(u) = self.state.persisted.users.get(&f.user_id) {
+                f.author_name = u.display_name.clone();
+            }
+            if self.state.persisted.starred_file_ids.contains(&f.id) {
+                f.is_starred = true;
+            }
+        }
+
+        if !found.is_empty() {
+            let mut title_blob = String::new();
+            for f in &found {
+                title_blob.push_str(&f.title);
+                title_blob.push(' ');
+            }
+            let title_emojis = slack_files::extract_custom_emoji_names(&title_blob);
+            self.hydrate_custom_emojis(title_emojis, 8);
+            self.state.upsert_files(found.clone());
+            self.state.save();
+            // Refresh sidebar snapshot custom emojis if any new emoji was hydrated.
+            self.push_sidebar_snapshot();
+        }
+
+        let out = SidebarOutbound::FileSearchResults {
+            query: q.to_owned(),
+            filter: eff_filter.to_owned(),
+            files: found,
+            error: err_msg,
+        };
+        if let Ok(json) = serde_json::to_string(&out) {
+            let _ = host::post_view_message(SIDEBAR_VIEW_ID, &json);
+        }
     }
 
     /// Indexes any Slack Files or Canvases attached or linked inside synced channel/DM messages.
