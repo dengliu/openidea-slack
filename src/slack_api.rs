@@ -424,6 +424,7 @@ fn parse_slack_response(resp: openidea_plugin::HttpResponse) -> Result<Value, Sl
             .as_array()
             .and_then(|arr| arr.first())
             .and_then(Value::as_str)
+            .or_else(|| json["detail"].as_str())
             .or_else(|| json["needed"].as_str());
         let formatted = match detail {
             Some(d) if !d.trim().is_empty() => format!("{err} ({})", d.trim()),
@@ -2066,10 +2067,12 @@ fn download_private_file_with_secret(
     url: &str,
     secret_name: &str,
 ) -> Result<(Vec<u8>, String), SlackApiError> {
+    let mut headers = build_headers(secret_name, None);
+    headers.push(("Cache-Control".into(), "no-cache".into()));
     let req = HttpRequest {
         method: "GET".into(),
         url: url.to_owned(),
-        headers: build_headers(secret_name, None),
+        headers,
         body: None,
         timeout_ms: Some(15_000),
     };
@@ -2260,6 +2263,51 @@ pub fn fetch_slack_asset_data_url(url: &str) -> Option<String> {
     ))
 }
 
+/// Registers this session as an active viewer of a Slack Canvas (`files.open`), subscribing
+/// the RTM WebSocket gateway to live `document_update` push events for that Canvas.
+pub fn open_canvas_viewer(
+    workspace_host: Option<&str>,
+    file_id: &str,
+    last_updated_ms: i64,
+) -> Result<(), SlackApiError> {
+    let ts = last_updated_ms.to_string();
+    let _ = post_form_with_secret_timeout(
+        workspace_host,
+        "files.open",
+        if should_prefer_desktop_for(SECRET_USER_TOKEN) {
+            SECRET_DESKTOP_TOKEN
+        } else {
+            SECRET_USER_TOKEN
+        },
+        &[
+            ("file_id", file_id),
+            ("supports_read_only_check", "true"),
+            ("last_updated", ts.as_str()),
+        ],
+        3_000,
+    )?;
+    Ok(())
+}
+
+/// Unregisters this session as an active viewer of a Slack Canvas (`files.close`).
+pub fn close_canvas_viewer(
+    workspace_host: Option<&str>,
+    file_id: &str,
+) -> Result<(), SlackApiError> {
+    let _ = post_form_with_secret_timeout(
+        workspace_host,
+        "files.close",
+        if should_prefer_desktop_for(SECRET_USER_TOKEN) {
+            SECRET_DESKTOP_TOKEN
+        } else {
+            SECRET_USER_TOKEN
+        },
+        &[("file_id", file_id)],
+        3_000,
+    )?;
+    Ok(())
+}
+
 /// Creates a new standalone Slack Canvas (`canvases.create`) from Markdown and returns its canvas ID.
 pub fn create_canvas(
     workspace_host: Option<&str>,
@@ -2281,24 +2329,74 @@ pub fn create_canvas(
         .ok_or_else(|| SlackApiError::Api("missing_canvas_id".into()))
 }
 
+/// Applies a single Slack `canvases.edit` change (`replace`, `insert_after`, `insert_before`,
+/// `delete`, `insert_at_start`, `insert_at_end`, or `rename`).
+pub fn edit_canvas_change(
+    workspace_host: Option<&str>,
+    canvas_id: &str,
+    op: &crate::protocol::CanvasEditOperation,
+) -> Result<(), SlackApiError> {
+    let mut change = serde_json::Map::new();
+    change.insert("operation".into(), Value::String(op.operation.clone()));
+    if op.operation == "rename" {
+        let title_md = op.markdown.as_deref().unwrap_or_default();
+        change.insert(
+            "title_content".into(),
+            serde_json::json!({
+                "type": "markdown",
+                "markdown": title_md,
+            }),
+        );
+    } else {
+        if let Some(sid) = op
+            .section_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            change.insert("section_id".into(), Value::String(sid.to_owned()));
+        }
+        if op.operation != "delete" {
+            let md = op.markdown.as_deref().unwrap_or_default();
+            change.insert(
+                "document_content".into(),
+                serde_json::json!({
+                    "type": "markdown",
+                    "markdown": md,
+                }),
+            );
+        }
+    }
+    let body = serde_json::json!({
+        "canvas_id": canvas_id,
+        "changes": [Value::Object(change)],
+    });
+    // Slack's `canvases.edit` rejects Desktop `xoxc-` tokens (`not_allowed_token_type`).
+    // When dual-credential OAuth `SECRET_USER_TOKEN` is present, call OAuth directly to avoid
+    // a wasted Desktop round-trip.
+    if host::secret_is_set(SECRET_USER_TOKEN) && host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+        let _ = post_json_with_secret(workspace_host, "canvases.edit", SECRET_USER_TOKEN, &body)?;
+    } else {
+        let _ = post_json(workspace_host, "canvases.edit", SECRET_USER_TOKEN, &body)?;
+    }
+    Ok(())
+}
+
 /// Replaces a Slack Canvas's document content with updated Markdown (`canvases.edit`).
 pub fn edit_canvas(
     workspace_host: Option<&str>,
     canvas_id: &str,
     markdown: &str,
 ) -> Result<(), SlackApiError> {
-    let body = serde_json::json!({
-        "canvas_id": canvas_id,
-        "changes": [{
-            "operation": "replace",
-            "document_content": {
-                "type": "markdown",
-                "markdown": markdown,
-            }
-        }]
-    });
-    let _ = post_json(workspace_host, "canvases.edit", SECRET_USER_TOKEN, &body)?;
-    Ok(())
+    edit_canvas_change(
+        workspace_host,
+        canvas_id,
+        &crate::protocol::CanvasEditOperation {
+            operation: "replace".into(),
+            section_id: None,
+            markdown: Some(markdown.to_owned()),
+        },
+    )
 }
 
 /// Requests a dynamic Socket Mode `wss://` URL via `apps.connections.open` using `slack_app_token`.

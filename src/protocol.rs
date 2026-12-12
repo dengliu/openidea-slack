@@ -216,6 +216,19 @@ pub enum TabCommand {
     },
 }
 
+/// A single Slack `canvases.edit` operation emitted by the rich in-place Canvas editor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CanvasEditOperation {
+    /// `"replace"`, `"insert_after"`, `"insert_before"`, `"delete"`, `"insert_at_start"`,
+    /// `"insert_at_end"`, or `"rename"`.
+    pub operation: String,
+    #[serde(default)]
+    pub section_id: Option<String>,
+    #[serde(default)]
+    pub markdown: Option<String>,
+}
+
 /// Messages sent from a Slack Canvas / File editor tab (`web/file.html`) to Rust Wasm.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -225,6 +238,10 @@ pub enum FileTabCommand {
     ToggleStar,
     SaveCanvas {
         markdown: String,
+        #[serde(default)]
+        operations: Vec<CanvasEditOperation>,
+        #[serde(default)]
+        title: Option<String>,
     },
     SetCanvasFontSize {
         #[serde(default)]

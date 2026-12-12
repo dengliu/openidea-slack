@@ -284,6 +284,16 @@ export function BulletListIcon(props: IconProps) {
   );
 }
 
+export function ChecklistIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M7.5 4.2h6M7.5 8h6M7.5 11.8h6" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+      <path d="M2.3 4.3l1.1 1.1 2-2.1" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" strokeLinejoin="round" />
+      <rect x="2.4" y="9.8" width="3" height="3" rx="0.6" stroke="currentColor" strokeWidth="1.2" />
+    </Svg>
+  );
+}
+
 export function QuoteIcon(props: IconProps) {
   return (
     <Svg {...props}>

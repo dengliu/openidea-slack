@@ -59,6 +59,9 @@ const TIMER_GITHUB_DEVICE_POLL: &str = "slack-github-device-poll";
 const TIMER_SOCKET_RECONNECT: &str = "slack-socket-reconnect";
 const TIMER_RTM_PING: &str = "slack-rtm-ping";
 const TIMER_RTM_RECONCILE: &str = "slack-rtm-reconcile";
+const TIMER_CANVAS_LIVE_SYNC: &str = "slack-canvas-live-sync";
+const TIMER_CANVAS_POLL: &str = "slack-canvas-poll";
+const CANVAS_LIVE_POLL_INTERVAL_MS: u32 = 4_000;
 const RTM_PING_INTERVAL_MS: u32 = 30_000;
 const RTM_RECONCILE_DELAY_MS: u32 = 250;
 /// Max enrichment HTTP calls executed synchronously inside a single conversation sync turn.
@@ -443,7 +446,7 @@ impl SlackPlugin {
             command: Some("open-sidebar".into()),
         };
         let reauth_cmd = if !self.state.settings.oauth_client_id.is_empty()
-            && !host::secret_is_set(SECRET_COOKIE_D)
+            && !Self::is_legacy_cookie_only_mode()
         {
             "sign-in-oauth"
         } else {
@@ -536,12 +539,20 @@ impl SlackPlugin {
             .map(|s| Self::now_epoch_sec().saturating_add(s as i64));
     }
 
+    /// Returns `true` only in legacy single-credential session mode (where `slack_user_token`
+    /// itself holds an `xoxc-` token paired with `slack_cookie_d` and no separate `slack_desktop_token`).
+    /// In dual-credential Instant Push mode (`slack_desktop_token` + `slack_cookie_d` alongside
+    /// PKCE OAuth `slack_user_token`), this returns `false` so OAuth auto-refresh stays active.
+    fn is_legacy_cookie_only_mode() -> bool {
+        host::secret_is_set(SECRET_COOKIE_D) && !host::secret_is_set(SECRET_DESKTOP_TOKEN)
+    }
+
     /// Attempts a silent OAuth refresh using `{{secret:slack_refresh_token}}` stored in OS Keychain.
     /// Keeps `slack_refresh_token` intact on failure so an older host without body-secret expansion
     /// never discards a still-valid refresh token before the user upgrades.
     pub fn try_refresh_slack_oauth(&mut self) -> bool {
         if self.state.persisted.demo_mode
-            || host::secret_is_set(SECRET_COOKIE_D)
+            || Self::is_legacy_cookie_only_mode()
             || !host::secret_is_set(SECRET_REFRESH_TOKEN)
         {
             return false;
@@ -1892,7 +1903,7 @@ impl SlackPlugin {
 
     fn notify_auth_expired(&self) {
         let cmd = if !self.state.settings.oauth_client_id.is_empty()
-            && !host::secret_is_set(SECRET_COOKIE_D)
+            && !Self::is_legacy_cookie_only_mode()
         {
             "sign-in-oauth"
         } else {
@@ -2670,6 +2681,25 @@ impl SlackPlugin {
                     "presence_change" => {
                         if self.apply_rtm_presence_change(&env) {
                             any_change = true;
+                        }
+                    }
+                    "document_update"
+                    | "file_change"
+                    | "file_shared"
+                    | "file_channel_canvas_reset"
+                    | "channel_canvas_updated"
+                    | "tabbed_canvas_updated" => {
+                        if let Some(fid) = env["file_id"]
+                            .as_str()
+                            .or_else(|| env["file"]["id"].as_str())
+                            .or_else(|| env["file"].as_str())
+                            .or_else(|| env["files"][0]["id"].as_str())
+                            .or_else(|| env["canvas_id"].as_str())
+                            .filter(|s| !s.is_empty())
+                            && self.state.open_file_tabs.contains(fid)
+                        {
+                            self.state.pending_canvas_sync_ids.insert(fid.to_owned());
+                            let _ = host::schedule(TIMER_CANVAS_LIVE_SYNC, 600);
                         }
                     }
                     _ => {
@@ -3629,7 +3659,12 @@ impl SlackPlugin {
         self.state.last_activity_sec.clear();
         self.state.promoted_threads.clear();
         self.state.clear_enrichment_state();
+        self.state.visible_file_tabs.clear();
+        self.state.subscribed_canvas_files.clear();
+        self.state.pending_canvas_sync_ids.clear();
         host::cancel_schedule(TIMER_ENRICH_DRAIN);
+        host::cancel_schedule(TIMER_CANVAS_LIVE_SYNC);
+        host::cancel_schedule(TIMER_CANVAS_POLL);
         self.state.save_emoji_cache();
         self.state.save_file_cache();
         self.state.sync_mode = SyncMode::Disconnected;
@@ -3799,7 +3834,9 @@ impl SlackPlugin {
             Error::Failed(msg)
         })?;
 
-        let _ = host::secret_delete(SECRET_COOKIE_D);
+        if !host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+            let _ = host::secret_delete(SECRET_COOKIE_D);
+        }
         host::secret_set(SECRET_USER_TOKEN, &token.access_token)?;
         if let Some(refresh) = &token.refresh_token {
             let _ = host::secret_set(SECRET_REFRESH_TOKEN, refresh);
@@ -4580,7 +4617,7 @@ impl SlackPlugin {
             }
             TabCommand::ReauthorizeSlack => {
                 let res = if !self.state.settings.oauth_client_id.is_empty()
-                    && !host::secret_is_set(SECRET_COOKIE_D)
+                    && !Self::is_legacy_cookie_only_mode()
                 {
                     self.sign_in_oauth(None)
                 } else {
@@ -6010,6 +6047,31 @@ impl SlackPlugin {
                     let _ = host::schedule(TIMER_RTM_PING, RTM_PING_INTERVAL_MS);
                 }
             }
+        } else if id == TIMER_CANVAS_LIVE_SYNC {
+            let ids: Vec<String> = std::mem::take(&mut self.state.pending_canvas_sync_ids)
+                .into_iter()
+                .collect();
+            for fid in ids {
+                if self.state.open_file_tabs.contains(&fid) {
+                    self.refresh_open_canvas_live(&fid);
+                }
+            }
+        } else if id == TIMER_CANVAS_POLL {
+            let ids: Vec<String> = self.state.visible_file_tabs.iter().cloned().collect();
+            for fid in ids {
+                if self
+                    .state
+                    .persisted
+                    .files
+                    .get(&fid)
+                    .is_none_or(|f| f.is_canvas)
+                {
+                    self.refresh_open_canvas_live(&fid);
+                }
+            }
+            if !self.state.visible_file_tabs.is_empty() && !self.state.auth_expired {
+                let _ = host::schedule(TIMER_CANVAS_POLL, CANVAS_LIVE_POLL_INTERVAL_MS);
+            }
         } else if id == TIMER_UNFURL_REFRESH {
             if let Some(key_str) = self.state.pending_unfurl_key.take()
                 && let Some(key) = ConversationKey::parse(&key_str)
@@ -6620,6 +6682,8 @@ impl SlackPlugin {
         };
         host::open_web_tab(&tab)?;
         self.state.open_file_tabs.insert(fid.to_owned());
+        self.state.visible_file_tabs.insert(fid.to_owned());
+        self.register_canvas_live_watch(fid);
 
         // Cache-first: immediately push whatever is already cached in memory / `files_cache.json`
         // so reopening a previously viewed Canvas renders in <10ms with zero loading screen.
@@ -6659,6 +6723,90 @@ impl SlackPlugin {
         }) {
             let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
         }
+    }
+
+    /// Registers a live Canvas viewer (`files.open`) when Desktop `xoxc-` is active and arms
+    /// the lightweight 4-second visible-Canvas sync timer so edits made in native Slack on
+    /// another laptop sync automatically into open OpenIDEA Canvas tabs.
+    fn register_canvas_live_watch(&mut self, file_id: &str) {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        let is_canvas = self
+            .state
+            .persisted
+            .files
+            .get(file_id)
+            .is_none_or(|f| f.is_canvas);
+        if !is_canvas {
+            return;
+        }
+        if slack_api::is_desktop_api_preferred()
+            && self
+                .state
+                .subscribed_canvas_files
+                .insert(file_id.to_owned())
+        {
+            let ws_host = self.workspace_host().map(str::to_owned);
+            let now_ms = Self::now_epoch_sec().saturating_mul(1_000);
+            let _ = slack_api::open_canvas_viewer(ws_host.as_deref(), file_id, now_ms);
+        }
+        let _ = host::schedule(TIMER_CANVAS_POLL, CANVAS_LIVE_POLL_INTERVAL_MS);
+    }
+
+    /// Lightweight background refresh for an open Canvas tab triggered by RTM `document_update`
+    /// / `file_change`: re-downloads fresh Canvas HTML (`url_private_download`) and pushes updated
+    /// state to the open tab without wiping existing linked-file/image metadata.
+    pub fn refresh_open_canvas_live(&mut self, file_id: &str) {
+        self.state.ensure_file_cache_loaded();
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        let Some(download_url) = self.state.persisted.files.get(file_id).and_then(|f| {
+            f.url_private_download
+                .clone()
+                .or_else(|| f.url_private.clone())
+        }) else {
+            return;
+        };
+        let _task = host::begin_task("Syncing live Canvas update…", false);
+        let Ok((bytes, _)) = slack_api::download_private_file(&download_url) else {
+            return;
+        };
+        let raw = String::from_utf8_lossy(&bytes);
+        let clean_html = slack_files::sanitize_canvas_html(&raw);
+        let md = slack_files::canvas_html_to_markdown(&raw);
+        if clean_html.is_empty() && md.is_empty() {
+            return;
+        }
+        let mut entry = self
+            .state
+            .file_contents
+            .get(file_id)
+            .cloned()
+            .unwrap_or_default();
+        if entry.content_html.as_deref() == Some(clean_html.as_str())
+            && entry.content_markdown.as_deref() == Some(md.as_str())
+        {
+            return;
+        }
+        entry.loaded = true;
+        entry.last_error = None;
+        if !clean_html.is_empty() {
+            entry.content_html = Some(clean_html);
+        }
+        if !md.is_empty() {
+            let mins = slack_files::estimate_read_time_min(&md);
+            if let Some(f) = self.state.persisted.files.get_mut(file_id) {
+                f.updated = Self::now_epoch_sec();
+                f.read_time_min = Some(mins);
+            }
+            entry.content_markdown = Some(md);
+        }
+        self.state.file_contents.insert(file_id.to_owned(), entry);
+        self.state.save_file_cache();
+        self.state.save();
+        self.push_file_tab_snapshot(file_id);
     }
 
     pub fn load_file_content(&mut self, file_id: &str, force: bool) {
@@ -7089,6 +7237,7 @@ impl SlackPlugin {
         match cmd {
             FileTabCommand::Ready => {
                 self.state.open_file_tabs.insert(file_id.to_owned());
+                self.state.visible_file_tabs.insert(file_id.to_owned());
                 // Cache-first: ALWAYS push the cached snapshot immediately (instant open from
                 // `files_cache.json` or memory, zero blocking on "Loading Slack Canvas / File…").
                 self.push_file_tab_snapshot(file_id);
@@ -7101,6 +7250,7 @@ impl SlackPlugin {
                     self.load_file_content(file_id, false);
                     self.push_file_tab_snapshot(file_id);
                 }
+                self.register_canvas_live_watch(file_id);
             }
             FileTabCommand::Refresh => {
                 self.load_file_content(file_id, true);
@@ -7129,20 +7279,100 @@ impl SlackPlugin {
                 self.push_file_tab_snapshot(file_id);
                 self.push_sidebar_snapshot();
             }
-            FileTabCommand::SaveCanvas { markdown } => {
+            FileTabCommand::SaveCanvas {
+                markdown,
+                operations,
+                title,
+            } => {
+                let _task = host::begin_task("Saving Slack Canvas…", false);
+                let prev_title = self
+                    .state
+                    .persisted
+                    .files
+                    .get(file_id)
+                    .map(|f| f.title.clone())
+                    .unwrap_or_default();
+                let next_title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let body_markdown = strip_duplicate_canvas_title_heading(
+                    &markdown,
+                    next_title.as_deref().or(Some(&prev_title)),
+                );
+
                 if !self.state.persisted.demo_mode && self.state.is_authenticated() {
                     self.maybe_proactively_refresh_slack_oauth();
                     let ws_host = self.workspace_host().map(str::to_owned);
-                    let res = slack_api::edit_canvas(ws_host.as_deref(), file_id, &markdown);
-                    let res = match res {
-                        Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
-                            slack_api::edit_canvas(ws_host.as_deref(), file_id, &markdown)
+
+                    let run_op = |this: &mut Self, op: &crate::protocol::CanvasEditOperation| {
+                        let res = slack_api::edit_canvas_change(ws_host.as_deref(), file_id, op);
+                        match res {
+                            Err(err) if err.is_auth_expired() && this.try_refresh_slack_oauth() => {
+                                slack_api::edit_canvas_change(ws_host.as_deref(), file_id, op)
+                            }
+                            other => other,
                         }
-                        other => other,
                     };
+
+                    let mut res: Result<(), SlackApiError> = Ok(());
+                    let mut used_surgical = false;
+                    if !operations.is_empty() {
+                        used_surgical = true;
+                        for op in &operations {
+                            if let Err(err) = run_op(self, op) {
+                                res = Err(err);
+                                break;
+                            }
+                        }
+                    }
+
+                    // If no surgical ops were supplied, OR a section-level edit failed because
+                    // a section ID moved concurrently, fall back cleanly to full-document replace.
+                    let needs_full_fallback = !used_surgical
+                        || matches!(
+                            &res,
+                            Err(err)
+                                if matches!(
+                                    err.api_code(),
+                                    Some("canvas_editing_failed" | "section_not_found")
+                                )
+                        );
+                    if needs_full_fallback {
+                        if let Some(ref nt) = next_title
+                            && nt != &prev_title
+                        {
+                            let rename_op = crate::protocol::CanvasEditOperation {
+                                operation: "rename".into(),
+                                section_id: None,
+                                markdown: Some(nt.clone()),
+                            };
+                            let _ = run_op(self, &rename_op);
+                        }
+                        let replace_op = crate::protocol::CanvasEditOperation {
+                            operation: "replace".into(),
+                            section_id: None,
+                            markdown: Some(body_markdown.clone()),
+                        };
+                        res = run_op(self, &replace_op);
+                    }
+
                     if let Err(err) = res {
-                        let msg = if matches!(&err, SlackApiError::Api(c) if c == "missing_scope") {
-                            "Missing `canvases:write` scope — click Grant Files & Canvases access to edit Canvases."
+                        if matches!(err.api_code(), Some("missing_scope")) {
+                            let entry = self
+                                .state
+                                .file_contents
+                                .entry(file_id.to_owned())
+                                .or_default();
+                            entry.missing_scope = Some("canvases:write".into());
+                            self.push_file_tab_snapshot(file_id);
+                        }
+                        let msg = if matches!(err.api_code(), Some("missing_scope")) {
+                            "Missing `canvases:write` scope — click Grant Files & Canvases Access to save edits."
+                                .to_owned()
+                        } else if err.is_auth_expired() {
+                            "Slack OAuth token expired (needed for canvases.edit) — click Re-sign In to refresh."
                                 .to_owned()
                         } else {
                             err.message()
@@ -7156,19 +7386,67 @@ impl SlackPlugin {
                         return Ok(());
                     }
                 }
+
                 let mins = slack_files::estimate_read_time_min(&markdown);
+                let mut title_changed = false;
                 if let Some(f) = self.state.persisted.files.get_mut(file_id) {
                     f.updated = Self::now_epoch_sec();
                     f.read_time_min = Some(mins);
+                    if let Some(ref nt) = next_title
+                        && nt != &f.title
+                    {
+                        f.title = nt.clone();
+                        title_changed = true;
+                    }
                 }
-                self.state.file_contents.insert(
-                    file_id.to_owned(),
-                    CachedFileContent {
-                        content_markdown: Some(markdown),
-                        loaded: true,
-                        ..CachedFileContent::default()
-                    },
-                );
+                if title_changed && let Some(ref nt) = next_title {
+                    let _ = host::update_web_tab(
+                        FILE_TAB_ID,
+                        &tab_key,
+                        &WebTabPatch {
+                            title: Some(slack_files::format_tab_title(nt)),
+                            ..WebTabPatch::default()
+                        },
+                    );
+                }
+
+                // Preserve existing rich metadata (linked files, inline images, resolved channels,
+                // custom emojis) while updating cached Markdown & refreshing fresh Canvas HTML/section IDs
+                // only if Slack's CDN already reflects the updated HTML (never clobbering freshly saved
+                // Markdown with a stale pre-edit CDN snapshot).
+                let mut updated_cache = self
+                    .state
+                    .file_contents
+                    .get(file_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let prev_html = updated_cache.content_html.clone();
+                updated_cache.loaded = true;
+                updated_cache.last_error = None;
+                updated_cache.missing_scope = None;
+                updated_cache.content_markdown = Some(markdown);
+                if !self.state.persisted.demo_mode
+                    && let Some(download_url) =
+                        self.state.persisted.files.get(file_id).and_then(|f| {
+                            f.url_private_download
+                                .clone()
+                                .or_else(|| f.url_private.clone())
+                        })
+                    && let Ok((bytes, _)) = slack_api::download_private_file(&download_url)
+                {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let clean_html = slack_files::sanitize_canvas_html(&raw);
+                    if !clean_html.is_empty() && prev_html.as_deref() != Some(clean_html.as_str()) {
+                        updated_cache.content_html = Some(clean_html);
+                    } else if operations.is_empty() {
+                        updated_cache.content_html = None;
+                    }
+                } else if operations.is_empty() {
+                    updated_cache.content_html = None;
+                }
+                self.state
+                    .file_contents
+                    .insert(file_id.to_owned(), updated_cache);
                 self.state.save_file_cache();
                 self.state.save();
                 let _ = host::post_tab_message(
@@ -7215,11 +7493,25 @@ impl SlackPlugin {
                 }
             }
             FileTabCommand::AuthorizeFilesScopes => {
-                let extra = ["files:read", "canvases:read", "canvases:write"];
+                let needs_files_read = self
+                    .state
+                    .file_contents
+                    .get(file_id)
+                    .and_then(|c| c.missing_scope.as_deref())
+                    == Some("files:read");
+                let extra: &[&str] = if needs_files_read {
+                    &["files:read", "canvases:read", "canvases:write"]
+                } else {
+                    &["canvases:read", "canvases:write"]
+                };
                 if self
-                    .sign_in_oauth_with_extra_scopes(None, &extra, PkceChallenge::generate())
+                    .sign_in_oauth_with_extra_scopes(None, extra, PkceChallenge::generate())
                     .is_ok()
                 {
+                    if let Some(c) = self.state.file_contents.get_mut(file_id) {
+                        c.missing_scope = None;
+                        c.last_error = None;
+                    }
                     self.load_file_content(file_id, true);
                     self.push_file_tab_snapshot(file_id);
                     self.push_sidebar_snapshot();
@@ -7228,6 +7520,28 @@ impl SlackPlugin {
         }
         Ok(())
     }
+}
+
+/// Strips a leading `# <title>` heading when performing a full-document `canvases.edit` `replace`
+/// (without `section_id`) so Slack does not duplicate the Canvas title above the body.
+fn strip_duplicate_canvas_title_heading(markdown: &str, title: Option<&str>) -> String {
+    let trimmed = markdown.trim();
+    let Some(expected) = title.map(str::trim).filter(|s| !s.is_empty()) else {
+        return trimmed.to_owned();
+    };
+    let mut lines = trimmed.lines();
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    if let Some(h1) = first.trim().strip_prefix("# ")
+        && h1.trim().eq_ignore_ascii_case(expected)
+    {
+        let rest: String = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    trimmed.to_owned()
 }
 
 impl Plugin for SlackPlugin {
@@ -7493,13 +7807,31 @@ impl Views for SlackPlugin {
                 if vis.visible {
                     self.state.ensure_file_cache_loaded();
                     self.state.open_file_tabs.insert(file_id.to_owned());
+                    self.state.visible_file_tabs.insert(file_id.to_owned());
                     self.push_file_tab_snapshot(file_id);
+                    self.register_canvas_live_watch(file_id);
+                } else {
+                    self.state.visible_file_tabs.remove(file_id);
+                    if self.state.visible_file_tabs.is_empty() {
+                        host::cancel_schedule(TIMER_CANVAS_POLL);
+                    }
                 }
                 return Ok(());
             }
             if let Some(closed_key) = event.tab_closed() {
                 let file_id = closed_key.strip_prefix("file:").unwrap_or(&closed_key);
                 self.state.open_file_tabs.remove(file_id);
+                self.state.visible_file_tabs.remove(file_id);
+                if self.state.subscribed_canvas_files.remove(file_id)
+                    && !self.state.persisted.demo_mode
+                    && slack_api::is_desktop_api_preferred()
+                {
+                    let ws_host = self.workspace_host().map(str::to_owned);
+                    let _ = slack_api::close_canvas_viewer(ws_host.as_deref(), file_id);
+                }
+                if self.state.visible_file_tabs.is_empty() {
+                    host::cancel_schedule(TIMER_CANVAS_POLL);
+                }
                 return Ok(());
             }
             return Ok(());

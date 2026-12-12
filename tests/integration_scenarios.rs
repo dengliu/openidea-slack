@@ -7678,3 +7678,318 @@ fn scenario_41_private_canvas_download_uses_desktop_session_and_rejects_login_ht
         png_snap.media_data_url
     );
 }
+
+#[test]
+fn scenario_42_surgical_canvas_section_edit_and_fallback() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-canvas-edit");
+
+    let recorded_changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let fail_section = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recorded_clone = recorded_changes.clone();
+    let fail_clone = fail_section.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "channels": []})));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_EDIT_1",
+                    "title": "HPC Storage Canvas.",
+                    "name": "hpc.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "size": 2048,
+                    "user": "U_ME",
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_EDIT_1/download/canvas",
+                    "editable": true,
+                    "access": "write"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T1-F_EDIT_1/") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: b"<div class=\"quip-canvas-content\"><h1 id=\"temp:C:h1\">HPC Storage Canvas.</h1><p id=\"temp:C:p1\">Updated paragraph</p></div>".to_vec(),
+            });
+        }
+        if req.url.contains("/canvases.edit") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+            let change = body["changes"][0].clone();
+            recorded_clone.lock().unwrap().push(change.clone());
+            if fail_clone.load(std::sync::atomic::Ordering::SeqCst)
+                && change["section_id"].as_str().is_some()
+            {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "section_not_found"
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .open_file_tab("F_EDIT_1", None, true, false, &inv)
+        .unwrap();
+
+    // 1. Surgical `section_id` replace sends ONLY the targeted section change (preserving untouched sections)!
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_EDIT_1",
+                serde_json::json!({
+                    "op": "saveCanvas",
+                    "markdown": "# HPC Storage Canvas.\n\nUpdated paragraph",
+                    "operations": [{
+                        "operation": "replace",
+                        "sectionId": "temp:C:p1",
+                        "markdown": "Updated paragraph"
+                    }]
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    {
+        let calls = recorded_changes.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["operation"], "replace");
+        assert_eq!(calls[0]["section_id"], "temp:C:p1");
+        assert_eq!(
+            calls[0]["document_content"]["markdown"],
+            "Updated paragraph"
+        );
+    }
+
+    // 2. If Slack reports `section_not_found` (concurrent edit), backend falls back cleanly to
+    //    full-document `replace` with the duplicate leading `# Title` heading stripped!
+    recorded_changes.lock().unwrap().clear();
+    fail_section.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_EDIT_1",
+                serde_json::json!({
+                    "op": "saveCanvas",
+                    "markdown": "# HPC Storage Canvas.\n\nBody after fallback",
+                    "title": "HPC Storage Canvas.",
+                    "operations": [{
+                        "operation": "replace",
+                        "sectionId": "temp:C:stale",
+                        "markdown": "Body after fallback"
+                    }]
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    {
+        let calls = recorded_changes.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["section_id"], "temp:C:stale");
+        assert!(calls[1]["section_id"].is_null());
+        assert_eq!(calls[1]["operation"], "replace");
+        assert_eq!(
+            calls[1]["document_content"]["markdown"],
+            "Body after fallback"
+        );
+    }
+
+    // 3. Dual-credential Instant Push (`slack_desktop_token` + `slack_cookie_d`) alongside expired
+    //    PKCE OAuth (`slack_user_token` + `slack_refresh_token`): `SaveCanvas` must STILL auto-refresh
+    //    OAuth via `oauth.v2.user.access` (not get blocked by `slack_cookie_d`) and keep `slack_cookie_d`!
+    let host2 = slack_host();
+    host2.set_setting("oauthClientId", r#""10234547377239.10949980627175""#);
+    host2.set_setting("oauthFlow", r#""pkce""#);
+    host2.set_secret("slack_user_token", "xoxe.xoxp-expired");
+    host2.set_secret("slack_refresh_token", "xoxe-1-valid-refresh");
+    host2.set_secret("slack_desktop_token", "xoxc-desktop-live");
+    host2.set_secret("slack_cookie_d", "xoxd-desktop-cookie");
+
+    let refreshed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refreshed_clone = refreshed.clone();
+    host2.on_fetch(move |req| {
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        if req.url.ends_with("/oauth.v2.user.access") {
+            refreshed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "access_token": "xoxe.xoxp-fresh-token",
+                "refresh_token": "xoxe-1-rotated-refresh",
+                "expires_in": 43200
+            })));
+        }
+        if req.url.contains("/canvases.edit") {
+            if auth.contains("xoxe.xoxp-expired") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "token_expired"
+                })));
+            }
+            assert!(
+                auth.contains("xoxe.xoxp-fresh-token"),
+                "expected refreshed OAuth token on retry, got {auth}"
+            );
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin2 = SlackPlugin::default();
+    plugin2.activate(&Context::default()).unwrap();
+    let inv2 = host2.invocation();
+    plugin2
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_EDIT_2",
+                serde_json::json!({
+                    "op": "saveCanvas",
+                    "markdown": "Freshly saved body",
+                    "operations": [{
+                        "operation": "replace",
+                        "sectionId": "temp:C:p2",
+                        "markdown": "Freshly saved body"
+                    }]
+                })
+                .to_string(),
+            ),
+            &inv2,
+        )
+        .unwrap();
+    assert!(refreshed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        openidea_plugin::host::secret_is_set("slack_cookie_d"),
+        "Desktop d cookie must remain intact after OAuth refresh"
+    );
+    assert!(host2.tab_messages().iter().any(|(tid, k, payload)| {
+        tid == "file" && k == "file:F_EDIT_2" && payload.contains("\"type\":\"saved\"")
+    }));
+
+    // 4. Live remote Canvas sync: `files.open` registers viewer when Desktop push is active,
+    //    and `slack-canvas-poll` refreshes updated HTML from `url_private_download` and pushes
+    //    the remote edit to the open tab!
+    let host3 = slack_host();
+    host3.set_secret("slack_user_token", "xoxp-live-sync");
+    host3.set_secret("slack_desktop_token", "xoxc-live-sync");
+    host3.set_secret("slack_cookie_d", "xoxd-live-sync");
+    openidea_plugin_dengliu_slack::slack_api::set_desktop_api_preferred(true);
+
+    let files_open_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let remote_edited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fo_clone = files_open_called.clone();
+    let re_clone = remote_edited.clone();
+    host3.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "channels": []})));
+        }
+        if req.url.contains("/files.open") {
+            fo_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({"ok": true, "viewers": []})));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_LIVE_1",
+                    "title": "On-call",
+                    "name": "oncall.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "size": 1024,
+                    "user": "U_ME",
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_LIVE_1/download/canvas",
+                    "editable": true,
+                    "access": "write"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T1-F_LIVE_1/") {
+            let body = if re_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                "<div class=\"quip-canvas-content\"><p id=\"temp:C:p1\">post in the thread+.</p></div>"
+            } else {
+                "<div class=\"quip-canvas-content\"><p id=\"temp:C:p1\">post in the thread~.</p></div>"
+            };
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: body.as_bytes().to_vec(),
+            });
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin3 = SlackPlugin::default();
+    plugin3.activate(&Context::default()).unwrap();
+    let inv3 = host3.invocation();
+    plugin3
+        .open_file_tab("F_LIVE_1", None, true, false, &inv3)
+        .unwrap();
+    assert!(files_open_called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        plugin3
+            .state
+            .file_tab_snapshot("F_LIVE_1")
+            .content_html
+            .as_deref()
+            .is_some_and(|h| h.contains("thread~."))
+    );
+
+    // Simulate another user editing the Canvas in native Slack and the 4s live poll firing!
+    remote_edited.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin3.handle_events(&[Event::Timer("slack-canvas-poll".into())], &inv3);
+    assert!(
+        plugin3
+            .state
+            .file_tab_snapshot("F_LIVE_1")
+            .content_html
+            .as_deref()
+            .is_some_and(|h| h.contains("thread+."))
+    );
+    openidea_plugin_dengliu_slack::slack_api::set_desktop_api_preferred(false);
+}

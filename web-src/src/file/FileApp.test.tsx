@@ -81,10 +81,14 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     delete window.openidea;
   });
 
-  it("renders Canvas Markdown with left heading outline, Star, Copy link, and inline Canvas editor", async () => {
+  it("renders editable Canvas directly in place without an Edit Canvas button, supports interactive checklist & Markdown source fallback, Star, and Copy link", async () => {
     const user = userEvent.setup();
     const { posted } = installBridge();
     render(<FileApp initialSnapshot={demoCanvasSnapshot()} />);
+
+    // Editable Canvases open directly in place with NO explicit "Edit Canvas" button!
+    expect(screen.queryByRole("button", { name: "Edit Canvas" })).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Slack Canvas document editor" })).toBeInTheDocument();
 
     // Renders heading outline + document body + read time metadata.
     expect(screen.getByRole("navigation", { name: "Document outline" })).toBeInTheDocument();
@@ -103,8 +107,8 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
       text: "https://microsoft-ai.enterprise.slack.com/docs/T1/F_RFC_1",
     });
 
-    // Edit Canvas -> modify Markdown -> Save sends `saveCanvas`.
-    await user.click(screen.getByRole("button", { name: "Edit Canvas" }));
+    // Optional Markdown source editor still works for power users.
+    await user.click(screen.getByRole("button", { name: "Edit Markdown source" }));
     const editor = screen.getByLabelText("Edit Canvas Markdown");
     await user.clear(editor);
     await user.type(editor, "# Updated RFC\n\nLooks great.");
@@ -112,7 +116,46 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     expect(posted).toContainEqual({
       op: "saveCanvas",
       markdown: "# Updated RFC\n\nLooks great.",
+      operations: [],
     });
+  });
+
+  it("toggles checklist checkboxes in place and saves via surgical section_id operation on Save click", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <FileApp
+        initialSnapshot={demoCanvasSnapshot({
+          contentHtml: `
+            <div class="quip-canvas-content">
+              <h1 id="temp:C:h1">Checklist Canvas</h1>
+              <div data-section-style="7">
+                <ul class="checklist">
+                  <li id="temp:C:item1" class="unchecked">Ship rich editor</li>
+                </ul>
+              </div>
+            </div>
+          `,
+        })}
+      />,
+    );
+
+    const checkbox = screen.getByRole("checkbox", { name: "Toggle checklist item" });
+    expect(checkbox).not.toBeChecked();
+    await user.click(checkbox);
+    expect(checkbox).toBeChecked();
+
+    // Clicking the compact header Save button flushes immediately with surgical `section_id` op!
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    const saveMsg = posted.find((m) => m.op === "saveCanvas");
+    expect(saveMsg).toBeDefined();
+    expect(saveMsg?.operations).toEqual([
+      {
+        operation: "replace",
+        sectionId: "temp:C:item1",
+        markdown: "- [x] Ship rich editor",
+      },
+    ]);
   });
 
   it("shows Grant Files & Canvases Access banner when missing_scope is reported", async () => {

@@ -876,7 +876,21 @@ export function CanvasHtmlView({
       }
       const children = renderChildren(el, key, inChecklist);
       if (children.length === 0) return null;
-      return <div key={key}>{children}</div>;
+      const parentCls = (el.parentElement?.getAttribute("class") ?? "").toLowerCase();
+      const parentTag = el.parentElement?.tagName.toLowerCase() ?? "";
+      const firstChildTag = el.firstElementChild?.tagName.toLowerCase() ?? "";
+      const isCalloutBox =
+        tag === "div" &&
+        !cls.trim() &&
+        !sectionStyle &&
+        (parentCls.includes("quip-canvas-content") || parentTag === "body") &&
+        firstChildTag !== "" &&
+        !["h1", "h2", "h3", "h4"].includes(firstChildTag);
+      return (
+        <div key={key} className={isCalloutBox ? "canvas-callout" : undefined}>
+          {children}
+        </div>
+      );
     }
 
     // Inline span — check for date spans or channel/user mention classes.

@@ -9,7 +9,6 @@ import {
   ImageFileIcon,
   LinkIcon,
   LockIcon,
-  PencilIcon,
   RefreshIcon,
   StarFilledIcon,
   StarIcon,
@@ -17,6 +16,8 @@ import {
 import { SlackMarkdown } from "../shared/markdown";
 import type { FileTabSnapshot, SlackFile } from "../shared/types";
 import { CanvasHtmlView, EmojiText, extractHtmlOutline } from "./CanvasHtmlView";
+import { CanvasRichEditor } from "./CanvasRichEditor";
+import type { CanvasEditPlan, LiveOutlineItem } from "./canvasCodec";
 
 function send(msg: Record<string, unknown>) {
   window.openidea?.postMessage(JSON.stringify(msg));
@@ -99,16 +100,47 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   const [fontZoomBadgeVisible, setFontZoomBadgeVisible] = useState(false);
   const fontZoomTimerRef = useRef<number | null>(null);
   const tabVisibleRef = useRef(true);
-  const [editing, setEditing] = useState(false);
+  const [sourceEditing, setSourceEditing] = useState(false);
   const [draftMd, setDraftMd] = useState("");
   const [saving, setSaving] = useState(false);
+  const [dirtyPlan, setDirtyPlan] = useState<CanvasEditPlan | null>(null);
+  const [savedNonce, setSavedNonce] = useState(0);
+  const [reloadNonce, setReloadNonce] = useState(0);
+  const [liveOutline, setLiveOutline] = useState<LiveOutlineItem[] | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeOutlineIdx, setActiveOutlineIdx] = useState(0);
   const [outlineExpanded, setOutlineExpanded] = useState(false);
+  const autoSaveTimerRef = useRef<number | null>(null);
+  const savingRef = useRef(false);
+  const dirtyPlanRef = useRef<CanvasEditPlan | null>(null);
+  const queuedPlanRef = useRef<CanvasEditPlan | null>(null);
   const scrollBodyRef = useRef<HTMLDivElement>(null);
   const docBodyRef = useRef<HTMLDivElement>(null);
   const outlinePopoverRef = useRef<HTMLDivElement>(null);
+
+  const dispatchSavePlan = useCallback((plan: CanvasEditPlan) => {
+    if (!plan.markdown.trim() && plan.operations.length === 0) return;
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    dirtyPlanRef.current = null;
+    if (savingRef.current) {
+      queuedPlanRef.current = plan;
+      return;
+    }
+    savingRef.current = true;
+    setSaving(true);
+    setDirtyPlan(null);
+    setErrorMsg(null);
+    send({
+      op: "saveCanvas",
+      markdown: plan.markdown,
+      operations: plan.operations,
+      ...(plan.title ? { title: plan.title } : {}),
+    });
+  }, []);
 
   useEffect(() => {
     window.openidea?.onMessage((raw) => {
@@ -127,11 +159,21 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
             );
           }
         } else if (msg.type === "saved") {
+          savingRef.current = false;
           setSaving(false);
-          setEditing(false);
-          setToast("Saved to Slack Canvas");
-          window.setTimeout(() => setToast(null), 2200);
+          setSourceEditing(false);
+          setSavedNonce((n) => n + 1);
+          const nextQueued = queuedPlanRef.current;
+          if (nextQueued) {
+            queuedPlanRef.current = null;
+            dispatchSavePlan(nextQueued);
+          } else {
+            setToast("Saved");
+            window.setTimeout(() => setToast(null), 1800);
+          }
         } else if (msg.type === "error" && msg.message) {
+          savingRef.current = false;
+          queuedPlanRef.current = null;
           setSaving(false);
           setErrorMsg(msg.message);
         }
@@ -142,12 +184,46 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
 
     window.openidea?.tab?.onChange((tabState) => {
       tabVisibleRef.current = tabState.visible;
-      if (tabState.visible) {
+      if (!tabState.visible && dirtyPlanRef.current) {
+        dispatchSavePlan(dirtyPlanRef.current);
+      } else if (tabState.visible) {
         send({ op: "ready" });
       }
     });
+    const onWindowBlur = () => {
+      if (dirtyPlanRef.current) {
+        dispatchSavePlan(dirtyPlanRef.current);
+      }
+    };
+    window.addEventListener("blur", onWindowBlur);
     send({ op: "ready" });
+    return () => {
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [dispatchSavePlan]);
+
+  useEffect(() => {
+    return () => {
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+      }
+    };
   }, []);
+
+  const handleRichDirtyChange = useCallback(
+    (plan: CanvasEditPlan) => {
+      dirtyPlanRef.current = plan;
+      setDirtyPlan(plan);
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+      }
+      autoSaveTimerRef.current = window.setTimeout(() => {
+        autoSaveTimerRef.current = null;
+        dispatchSavePlan(plan);
+      }, 750);
+    },
+    [dispatchSavePlan],
+  );
 
   const stepCanvasFontSize = useCallback((delta: -1 | 0 | 1) => {
     setCanvasFontSize((prev) => {
@@ -226,10 +302,20 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   }, [stepCanvasFontSize]);
 
   const outline = useMemo(() => {
+    if (liveOutline && snapshot?.canEdit && snapshot?.file.isCanvas && !sourceEditing) {
+      return liveOutline;
+    }
     if (snapshot?.contentHtml) return extractHtmlOutline(snapshot.contentHtml);
     if (snapshot?.contentMarkdown) return extractMarkdownOutline(snapshot.contentMarkdown);
     return [];
-  }, [snapshot?.contentHtml, snapshot?.contentMarkdown]);
+  }, [
+    liveOutline,
+    snapshot?.canEdit,
+    snapshot?.file.isCanvas,
+    sourceEditing,
+    snapshot?.contentHtml,
+    snapshot?.contentMarkdown,
+  ]);
 
   // Track scroll position in `.file-tab-body` so the folded minimap TOC shows live progress.
   useEffect(() => {
@@ -277,7 +363,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
       scroller.removeEventListener("scroll", onScroll);
       if (rafId !== null) window.cancelAnimationFrame(rafId);
     };
-  }, [outline, snapshot?.file.id, snapshot?.loading, editing]);
+  }, [outline, snapshot?.file.id, snapshot?.loading, sourceEditing]);
 
   // Center the active heading inside the unfolded TOC popover when hovering.
   useEffect(() => {
@@ -325,18 +411,27 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
     window.setTimeout(() => setToast(null), 1800);
   };
 
-  const handleStartEdit = () => {
-    setDraftMd(snapshot.contentMarkdown ?? `# ${file.title}\n\n`);
-    setEditing(true);
+  const handleToggleMarkdownSource = () => {
+    if (sourceEditing) {
+      setSourceEditing(false);
+      return;
+    }
+    setDraftMd(dirtyPlan?.markdown ?? snapshot.contentMarkdown ?? `# ${file.title}\n\n`);
+    setSourceEditing(true);
     setErrorMsg(null);
   };
 
-  const handleSaveCanvas = () => {
+  const handleSaveMarkdownSource = () => {
     if (!draftMd.trim()) return;
-    setSaving(true);
-    setErrorMsg(null);
-    send({ op: "saveCanvas", markdown: draftMd });
+    dispatchSavePlan({ markdown: draftMd, operations: [] });
   };
+
+  const isInlineEditableCanvas =
+    snapshot.canEdit &&
+    file.isCanvas &&
+    !snapshot.loading &&
+    !sourceEditing &&
+    Boolean(snapshot.contentHtml || snapshot.contentMarkdown);
 
   return (
     <div
@@ -389,22 +484,41 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
         </div>
 
         <div className="file-header-actions">
-          {toast && (
+          {saving ? (
+            <span className="pill canvas-save-status" role="status">
+              Saving…
+            </span>
+          ) : dirtyPlan ? (
+            <button
+              type="button"
+              className="btn primary canvas-save-now-btn"
+              title="Save changes immediately (⌘S)"
+              onClick={() => dispatchSavePlan(dirtyPlan)}
+            >
+              Save
+            </button>
+          ) : toast ? (
             <span className="msg-copied-pill" role="status">
               <CheckIcon size={11} />
               <span>{toast}</span>
             </span>
-          )}
-          {snapshot.canEdit && !editing ? (
-            <button type="button" className="btn" onClick={handleStartEdit}>
-              <PencilIcon size={13} />
-              <span>Edit Canvas</span>
-            </button>
-          ) : file.isCanvas && !editing ? (
+          ) : null}
+          {!snapshot.canEdit && file.isCanvas && (
             <span className="pill view-only-pill" title="You have view-only access to this Slack Canvas">
               View only
             </span>
-          ) : null}
+          )}
+          {snapshot.canEdit && file.isCanvas && (snapshot.contentHtml || snapshot.contentMarkdown) && (
+            <button
+              type="button"
+              className={`icon-btn ${sourceEditing ? "active" : ""}`}
+              aria-label={sourceEditing ? "Back to rich editor" : "Edit Markdown source"}
+              title={sourceEditing ? "Back to rich editor" : "Edit Markdown source"}
+              onClick={handleToggleMarkdownSource}
+            >
+              <CodeIcon size={14} />
+            </button>
+          )}
           {file.permalink && (
             <button
               type="button"
@@ -424,7 +538,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
               title="Copy content"
               onClick={() =>
                 copyWithFeedback(
-                  snapshot.contentMarkdown ?? snapshot.contentCode ?? "",
+                  dirtyPlan?.markdown ?? snapshot.contentMarkdown ?? snapshot.contentCode ?? "",
                   "Content copied",
                 )
               }
@@ -437,7 +551,15 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
             className="icon-btn"
             aria-label="Refresh file"
             title="Refresh"
-            onClick={() => send({ op: "refresh" })}
+            onClick={() => {
+              if (autoSaveTimerRef.current !== null) {
+                window.clearTimeout(autoSaveTimerRef.current);
+                autoSaveTimerRef.current = null;
+              }
+              setDirtyPlan(null);
+              setReloadNonce((n) => n + 1);
+              send({ op: "refresh" });
+            }}
           >
             <RefreshIcon size={14} />
           </button>
@@ -458,6 +580,15 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
       {errorMsg && (
         <div className="banner error" role="alert">
           <span>{errorMsg}</span>
+          {(errorMsg.includes("expired") || errorMsg.includes("Re-sign In")) && (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => send({ op: "authorizeFilesScopes" })}
+            >
+              Re-sign In
+            </button>
+          )}
         </div>
       )}
 
@@ -491,7 +622,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
       )}
 
       <div className="file-tab-stage">
-        {!snapshot.loading && !editing && (snapshot.contentHtml || snapshot.contentMarkdown) && outline.length > 1 && (
+        {!snapshot.loading && !sourceEditing && (snapshot.contentHtml || snapshot.contentMarkdown) && outline.length > 1 && (
           <nav
             className={`canvas-outline-dock ${outlineExpanded ? "expanded" : ""}`}
             aria-label="Document outline"
@@ -547,7 +678,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
       <div className="file-tab-body" ref={scrollBodyRef}>
         {snapshot.loading ? (
           <div className="empty-state">Loading {file.isCanvas ? "Canvas" : "file"} content…</div>
-        ) : editing ? (
+        ) : sourceEditing ? (
           <div className="canvas-editor-wrap">
             <textarea
               className="canvas-editor-textarea"
@@ -562,7 +693,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
                   type="button"
                   className="btn"
                   disabled={saving}
-                  onClick={() => setEditing(false)}
+                  onClick={() => setSourceEditing(false)}
                 >
                   Cancel
                 </button>
@@ -570,11 +701,49 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
                   type="button"
                   className="btn primary"
                   disabled={saving || !draftMd.trim()}
-                  onClick={handleSaveCanvas}
+                  onClick={handleSaveMarkdownSource}
                 >
                   {saving ? "Saving…" : "Save to Slack Canvas"}
                 </button>
               </div>
+            </div>
+          </div>
+        ) : isInlineEditableCanvas ? (
+          <div className="canvas-layout">
+            <div className="canvas-main-col">
+              {snapshot.coverImageDataUrl && (
+                <div className="canvas-cover-wrap">
+                  <img
+                    className="canvas-cover-banner"
+                    src={snapshot.coverImageDataUrl}
+                    alt=""
+                  />
+                </div>
+              )}
+              <article className="canvas-doc canvas-doc-editable" ref={docBodyRef}>
+                <CanvasRichEditor
+                  fileId={file.id}
+                  contentHtml={snapshot.contentHtml}
+                  contentMarkdown={snapshot.contentMarkdown}
+                  reloadNonce={reloadNonce}
+                  editable={snapshot.canEdit}
+                  users={snapshot.users}
+                  channels={snapshot.channels}
+                  linkedFiles={snapshot.linkedFiles}
+                  inlineImages={snapshot.inlineImages}
+                  customEmojis={snapshot.customEmojis}
+                  workspaceHost={snapshot.workspaceHost}
+                  onOpenUrl={(url) => send({ op: "openExternal", url })}
+                  onOpenFile={(targetId, url) =>
+                    send({ op: "openFile", fileId: targetId, url: url ?? null, split: false })
+                  }
+                  onJumpToHeading={jumpToHeading}
+                  onOutlineChange={setLiveOutline}
+                  onDirtyChange={handleRichDirtyChange}
+                  onRequestImmediateSave={dispatchSavePlan}
+                  savedNonce={savedNonce}
+                />
+              </article>
             </div>
           </div>
         ) : snapshot.contentHtml || snapshot.contentMarkdown ? (
