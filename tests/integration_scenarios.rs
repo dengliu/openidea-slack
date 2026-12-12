@@ -8550,5 +8550,104 @@ fn scenario_45_native_files_filters_query_and_entity_search() {
         "expected FilterEntityResults with both people and channels"
     );
 
+    // 3. When `search.modules.files` answers `team_is_restricted` (Enterprise Grid team `T...` token
+    //    without an org `E...` token), `query_files_filtered` gracefully falls back to `search.files`
+    //    rewriting `creator:` -> `from:` and dropping `type:surfaces` / `type:folder_skill_set`!
+    let host_fb = slack_host();
+    host_fb.set_secret("slack_user_token", "xoxp-oauth");
+    host_fb.set_secret("slack_desktop_token", "xoxc-team-only");
+    host_fb.set_secret("slack_cookie_d", "xoxd-team-only");
+    slack_api::set_desktop_api_preferred(true);
+
+    let fallback_url = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let fb_url_clone = fallback_url.clone();
+    host_fb.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/search.modules.files") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": false,
+                "error": "team_is_restricted"
+            })));
+        }
+        if req.url.contains("/search.files") {
+            let auth = req
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                .map(|(_, v)| v.as_str())
+                .unwrap_or("");
+            if auth.contains("xoxc-team-only") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "team_is_restricted"
+                })));
+            }
+            *fb_url_clone.lock().unwrap() = req.url.clone();
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "files": {
+                    "total": 1,
+                    "matches": [{
+                        "id": "F_OAUTH_1",
+                        "title": "My Created Canvas",
+                        "name": "mine.canvas",
+                        "filetype": "quip",
+                        "pretty_type": "Canvas",
+                        "mimetype": "application/vnd.slack-docs",
+                        "user": "U_ME",
+                        "created": 1765900000,
+                        "updated": 1765905000
+                    }]
+                }
+            })));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin_fb = SlackPlugin::default();
+    plugin_fb.activate(&Context::default()).unwrap();
+    let inv_fb = host_fb.invocation();
+    plugin_fb.state.desktop_org_token_checked = true;
+    let fb_before = host_fb.view_messages().len();
+    plugin_fb
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "queryFiles",
+                    "query": "",
+                    "scope": "createdByYou",
+                    "types": ["quip", "surfaces", "folder_skill_set"],
+                    "sort": "timestamp",
+                    "page": 1,
+                    "requestId": 9
+                })
+                .to_string(),
+            ),
+            &inv_fb,
+        )
+        .unwrap();
+    let url = fallback_url.lock().unwrap().clone();
+    assert!(url.contains("from%3A%3C%40U_ME%3E"), "expected from:<@U_ME> in {url}");
+    assert!(!url.contains("surfaces") && !url.contains("folder_skill_set"), "unexpected enterprise types in {url}");
+    assert!(
+        host_fb.view_messages()[fb_before..].iter().any(|(_, p)| {
+            p.contains("\"type\":\"fileSearchResults\"")
+                && p.contains("\"requestId\":9")
+                && p.contains("\"id\":\"F_OAUTH_1\"")
+                && !p.contains("team_is_restricted")
+        }),
+        "expected OAuth search.files fallback to succeed seamlessly without team_is_restricted error"
+    );
+
     slack_api::set_desktop_api_preferred(false);
 }

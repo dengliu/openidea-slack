@@ -237,6 +237,8 @@ pub struct SlackState {
     pub socket_manually_disconnected: bool,
     pub socket_reconnect_attempts: u32,
     pub desktop_push_manually_disconnected: bool,
+    /// True once we have checked local Slack Desktop LevelDB for an Enterprise Grid `E...` org token this session.
+    pub desktop_org_token_checked: bool,
     pub desktop_push_paused_reason: Option<String>,
     pub desktop_token_auto_detected: bool,
     pub desktop_leveldb_roots_override: Option<Vec<String>>,

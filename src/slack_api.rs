@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 
 pub const SECRET_USER_TOKEN: &str = "slack_user_token";
 pub const SECRET_DESKTOP_TOKEN: &str = "slack_desktop_token";
+pub const SECRET_DESKTOP_ORG_TOKEN: &str = "slack_desktop_org_token";
 pub const SECRET_REFRESH_TOKEN: &str = "slack_refresh_token";
 pub const SECRET_COOKIE_D: &str = "slack_cookie_d";
 pub const SECRET_APP_TOKEN: &str = "slack_app_token";
@@ -39,7 +40,7 @@ fn uses_cookie_for_secret(secret_name: &str) -> bool {
     if !host::secret_is_set(SECRET_COOKIE_D) {
         return false;
     }
-    if secret_name == SECRET_DESKTOP_TOKEN {
+    if secret_name == SECRET_DESKTOP_TOKEN || secret_name == SECRET_DESKTOP_ORG_TOKEN {
         return true;
     }
     // Preserve legacy single-credential `xoxc-` mode (where `slack_user_token` itself holds `xoxc-`),
@@ -141,7 +142,12 @@ impl SlackApiError {
         self.is_auth_expired()
             || matches!(
                 self.api_code(),
-                Some("not_allowed_token_type" | "missing_scope" | "enterprise_is_restricted")
+                Some(
+                    "not_allowed_token_type"
+                        | "missing_scope"
+                        | "enterprise_is_restricted"
+                        | "team_is_restricted"
+                )
             )
     }
 
@@ -1648,12 +1654,49 @@ pub fn search_files_sorted(
 }
 
 fn desktop_search_secret() -> Option<&'static str> {
-    if is_desktop_api_preferred() && host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+    if is_desktop_api_preferred() && host::secret_is_set(SECRET_DESKTOP_ORG_TOKEN) {
+        Some(SECRET_DESKTOP_ORG_TOKEN)
+    } else if is_desktop_api_preferred() && host::secret_is_set(SECRET_DESKTOP_TOKEN) {
         Some(SECRET_DESKTOP_TOKEN)
     } else if host::secret_is_set(SECRET_COOKIE_D) && !host::secret_is_set(SECRET_DESKTOP_TOKEN) {
         Some(SECRET_USER_TOKEN)
     } else {
         None
+    }
+}
+
+/// Calls a Slack Desktop org-scoped search endpoint (`search.modules.*`, `search.autocomplete.files`),
+/// preferring `SECRET_DESKTOP_ORG_TOKEN` (`E...` on Enterprise Grid, since `T...` workspace tokens
+/// answer `team_is_restricted`) and failing over between org/team desktop secrets when appropriate.
+fn post_desktop_search_form(
+    workspace_host: Option<&str>,
+    method: &str,
+    params: &[(&str, &str)],
+    timeout_ms: u32,
+) -> Result<Value, SlackApiError> {
+    let Some(primary_secret) = desktop_search_secret() else {
+        return Err(SlackApiError::Api("not_allowed_token_type".into()));
+    };
+    match post_form_with_secret_timeout(workspace_host, method, primary_secret, params, timeout_ms)
+    {
+        Ok(v) => Ok(v),
+        Err(err)
+            if primary_secret == SECRET_DESKTOP_ORG_TOKEN
+                && host::secret_is_set(SECRET_DESKTOP_TOKEN)
+                && matches!(
+                    err.api_code(),
+                    Some("enterprise_is_restricted" | "not_allowed_token_type" | "invalid_auth" | "token_expired")
+                ) =>
+        {
+            post_form_with_secret_timeout(
+                workspace_host,
+                method,
+                SECRET_DESKTOP_TOKEN,
+                params,
+                timeout_ms,
+            )
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -1766,9 +1809,9 @@ pub fn search_modules_files_filtered(
     shared_with_you: bool,
     users: &BTreeMap<String, UserProfile>,
 ) -> Result<(Vec<crate::model::SlackFile>, Option<u64>, bool), SlackApiError> {
-    let Some(secret_name) = desktop_search_secret() else {
+    if desktop_search_secret().is_none() {
         return Err(SlackApiError::Api("not_allowed_token_type".into()));
-    };
+    }
     let count_clamped = count.clamp(1, 50);
     let page_clamped = page.clamp(1, 100);
     let count_str = count_clamped.to_string();
@@ -1799,13 +1842,7 @@ pub fn search_modules_files_filtered(
     if eff_sort != "last_engaged" {
         params.push(("sort_dir", "desc"));
     }
-    let v = post_form_with_secret_timeout(
-        workspace_host,
-        "search.modules.files",
-        secret_name,
-        &params,
-        8_000,
-    )?;
+    let v = post_desktop_search_form(workspace_host, "search.modules.files", &params, 8_000)?;
     let total = v["pagination"]["total_count"]
         .as_u64()
         .or_else(|| v["paging"]["total"].as_u64())
@@ -1871,8 +1908,9 @@ where
         _ => "last_engaged",
     };
 
+    let mut desktop_err: Option<SlackApiError> = None;
     if desktop_search_secret().is_some() {
-        return search_modules_files_filtered(
+        match search_modules_files_filtered(
             workspace_host,
             &built_query,
             page,
@@ -1880,13 +1918,32 @@ where
             eff_sort,
             shared_with_you,
             users,
-        );
+        ) {
+            Ok(res) => return Ok(res),
+            Err(err) if err.should_fallback_from_desktop() => {
+                desktop_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
     }
 
-    let oauth_query = if built_query.is_empty() {
+    // Standard Slack Web API `search.files` fallback (rewrites `creator:` -> `from:` and drops
+    // Enterprise-only `type:surfaces` / `type:folder_skill_set` modifiers unsupported by `search.files`).
+    let mut fallback_parts: Vec<String> = Vec::new();
+    for tok in built_query.split_whitespace() {
+        if tok == "type:surfaces" || tok == "type:folder_skill_set" {
+            continue;
+        }
+        if let Some(uid) = tok.strip_prefix("creator:") {
+            fallback_parts.push(format!("from:{uid}"));
+        } else {
+            fallback_parts.push(tok.to_owned());
+        }
+    }
+    let oauth_query = if fallback_parts.is_empty() {
         "*".to_owned()
     } else {
-        built_query
+        fallback_parts.join(" ")
     };
     let oauth_sort = if eff_sort == "score" {
         "score"
@@ -1914,7 +1971,7 @@ where
             {
                 return Ok((items, None, false));
             }
-            Err(err)
+            Err(desktop_err.unwrap_or(err))
         }
     }
 }
@@ -1926,13 +1983,12 @@ pub fn autocomplete_files(
     query: &str,
     users: &BTreeMap<String, UserProfile>,
 ) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
-    let Some(secret_name) = desktop_search_secret() else {
+    if desktop_search_secret().is_none() {
         return Err(SlackApiError::Api("not_allowed_token_type".into()));
-    };
-    let v = post_form_with_secret_timeout(
+    }
+    let v = post_desktop_search_form(
         workspace_host,
         "search.autocomplete.files",
-        secret_name,
         &[("query", query), ("include_shares", "true")],
         5_000,
     )?;
@@ -2381,14 +2437,13 @@ pub fn search_modules_people(
     query: &str,
     count: u32,
 ) -> Result<Vec<UserProfile>, SlackApiError> {
-    if !should_prefer_desktop_for(SECRET_USER_TOKEN) {
+    if desktop_search_secret().is_none() {
         return Err(SlackApiError::Api("desktop_session_required".into()));
     }
     let count_str = count.clamp(1, 20).to_string();
-    let v = post_form_with_secret_timeout(
+    let v = post_desktop_search_form(
         workspace_host,
         "search.modules.people",
-        SECRET_DESKTOP_TOKEN,
         &[
             ("module", "people"),
             ("query", query),
@@ -2473,14 +2528,13 @@ pub fn search_modules_channels(
     query: &str,
     count: u32,
 ) -> Result<Vec<crate::model::CanvasChannelOption>, SlackApiError> {
-    if !should_prefer_desktop_for(SECRET_USER_TOKEN) {
+    if desktop_search_secret().is_none() {
         return Err(SlackApiError::Api("desktop_session_required".into()));
     }
     let count_str = count.clamp(1, 20).to_string();
-    let v = post_form_with_secret_timeout(
+    let v = post_desktop_search_form(
         workspace_host,
         "search.modules.channels",
-        SECRET_DESKTOP_TOKEN,
         &[
             ("module", "channels"),
             ("query", query),

@@ -34,8 +34,8 @@ use crate::provider_auth::{
 };
 use crate::redaction::scan_and_redact;
 use crate::slack_api::{
-    SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_DESKTOP_TOKEN, SECRET_REFRESH_TOKEN,
-    SECRET_USER_TOKEN, SlackApiError,
+    SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_DESKTOP_ORG_TOKEN, SECRET_DESKTOP_TOKEN,
+    SECRET_REFRESH_TOKEN, SECRET_USER_TOKEN, SlackApiError,
 };
 use crate::state::{CachedFileContent, SlackState};
 use openidea_plugin::host::{WebSocket, WebSocketRequest};
@@ -510,6 +510,36 @@ impl SlackPlugin {
             .and_then(|w| w.team_url.strip_prefix("https://"))
             .and_then(|rest| rest.split('/').next())
             .filter(|h| !h.is_empty() && *h != "slack.com")
+    }
+
+    /// Returns the Enterprise Grid org host (`*.enterprise.slack.com`) when known, falling back
+    /// to `workspace_host()`. Slack Desktop's org-level `search.modules.*` endpoints require the
+    /// enterprise host + `E...` org token on Enterprise Grid (`team_is_restricted` on team hosts).
+    pub fn enterprise_search_host(&self) -> Option<String> {
+        if let Some(pref) = self
+            .state
+            .persisted
+            .preferred_workspace_host
+            .as_deref()
+            .filter(|h| h.ends_with(".enterprise.slack.com"))
+        {
+            return Some(pref.to_owned());
+        }
+        self.workspace_host().map(str::to_owned)
+    }
+
+    /// Lazily ensures the Enterprise Grid `E...` org `xoxc-` token (`slack_desktop_org_token`)
+    /// is populated from local Slack Desktop LevelDB once per session when Desktop API is active.
+    fn ensure_desktop_org_token_probed(&mut self) {
+        if self.state.desktop_org_token_checked
+            || !slack_api::is_desktop_api_preferred()
+            || !host::secret_is_set(SECRET_DESKTOP_TOKEN)
+            || host::secret_is_set(SECRET_DESKTOP_ORG_TOKEN)
+        {
+            return;
+        }
+        self.state.desktop_org_token_checked = true;
+        let _ = self.try_refresh_desktop_token_from_leveldb();
     }
 
     fn mark_conversation_read(&mut self, key: &ConversationKey) {
@@ -2056,33 +2086,45 @@ impl SlackPlugin {
         let enterprise_id = ws.and_then(|w| w.enterprise_id.as_deref());
         let team_url = ws.map(|w| w.team_url.as_str());
         let search_tid = self.state.persisted.search_team_id.as_deref();
-        match desktop_session::discover_slack_desktop_token_in(
+        match desktop_session::discover_slack_desktop_tokens_in(
             roots,
             team_id,
             search_tid,
             enterprise_id,
             team_url,
         ) {
-            Ok(Some(found)) => {
-                if host::secret_set(SECRET_DESKTOP_TOKEN, &found.token).is_ok() {
-                    self.state.desktop_token_auto_detected = true;
-                    // Remember preferred Enterprise/workspace host if not set yet.
-                    if self.state.persisted.preferred_workspace_host.is_none()
-                        && let Some(url) = found.url.as_deref()
+            Ok((primary, org)) => {
+                self.state.desktop_org_token_checked = true;
+                if let Some(org_team) = org {
+                    let _ = host::secret_set(SECRET_DESKTOP_ORG_TOKEN, &org_team.token);
+                    if let Some(url) = org_team.url.as_deref()
                         && let Some(host) = slack_api::normalize_workspace_host(url)
-                        && host != "slack.com"
+                        && host.ends_with(".enterprise.slack.com")
                     {
                         self.state.persisted.preferred_workspace_host = Some(host);
                         self.state.save();
                     }
-                    Ok(true)
+                }
+                if let Some(found) = primary {
+                    if host::secret_set(SECRET_DESKTOP_TOKEN, &found.token).is_ok() {
+                        self.state.desktop_token_auto_detected = true;
+                        // Remember preferred Enterprise/workspace host if not set yet.
+                        if self.state.persisted.preferred_workspace_host.is_none()
+                            && let Some(url) = found.url.as_deref()
+                            && let Some(host) = slack_api::normalize_workspace_host(url)
+                            && host != "slack.com"
+                        {
+                            self.state.persisted.preferred_workspace_host = Some(host);
+                            self.state.save();
+                        }
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
                 } else {
+                    self.state.desktop_token_auto_detected = false;
                     Ok(false)
                 }
-            }
-            Ok(None) => {
-                self.state.desktop_token_auto_detected = false;
-                Ok(false)
             }
             Err(e) => Err(e),
         }
@@ -3656,9 +3698,11 @@ impl SlackPlugin {
         self.disconnect_desktop_push();
         let _ = host::secret_delete(SECRET_USER_TOKEN);
         let _ = host::secret_delete(SECRET_DESKTOP_TOKEN);
+        let _ = host::secret_delete(SECRET_DESKTOP_ORG_TOKEN);
         let _ = host::secret_delete(SECRET_REFRESH_TOKEN);
         let _ = host::secret_delete(SECRET_COOKIE_D);
         slack_api::set_desktop_api_preferred(false);
+        self.state.desktop_org_token_checked = false;
         self.state.desktop_push_paused_reason = None;
         self.state.desktop_push_manually_disconnected = false;
         self.state.auth_expired = false;
@@ -6149,7 +6193,9 @@ impl SlackPlugin {
         self.state.files_exhausted = false;
         let _task = host::begin_task("Loading Slack files and canvases…", false);
         self.maybe_proactively_refresh_slack_oauth();
+        self.ensure_desktop_org_token_probed();
         let ws_host = self.workspace_host().map(str::to_owned);
+        let search_host = self.enterprise_search_host();
         let mut collected: Vec<SlackFile> = Vec::new();
         let mut missing_scope: Option<String> = None;
         let mut total_count: Option<u64> = None;
@@ -6159,7 +6205,7 @@ impl SlackPlugin {
         let mut used_desktop_modules = false;
         let desktop_all_q = slack_api::DEFAULT_DESKTOP_FILES_TYPES_QUERY;
         if let Ok((all_items, all_total)) = slack_api::search_modules_files(
-            ws_host.as_deref(),
+            search_host.as_deref(),
             desktop_all_q,
             1,
             50,
@@ -6175,7 +6221,7 @@ impl SlackPlugin {
                 all_items.len() >= 50 || all_total.is_some_and(|t| t > all_items.len() as u64);
             collected.extend(all_items);
             if let Ok((canvases, _)) = slack_api::search_modules_files(
-                ws_host.as_deref(),
+                search_host.as_deref(),
                 "type:quip",
                 1,
                 50,
@@ -6377,7 +6423,9 @@ impl SlackPlugin {
         }
         let _task = host::begin_task("Loading more Slack files…", false);
         self.maybe_proactively_refresh_slack_oauth();
+        self.ensure_desktop_org_token_probed();
         let ws_host = self.workspace_host().map(str::to_owned);
+        let search_host = self.enterprise_search_host();
         let next_page = self.state.files_loaded_page.max(1).saturating_add(1);
         let desktop_all_q = slack_api::DEFAULT_DESKTOP_FILES_TYPES_QUERY;
 
@@ -6403,7 +6451,7 @@ impl SlackPlugin {
         };
 
         if let Ok((items, total)) = slack_api::search_modules_files(
-            ws_host.as_deref(),
+            search_host.as_deref(),
             desktop_all_q,
             next_page,
             50,
@@ -6574,7 +6622,8 @@ impl SlackPlugin {
         };
         let _task = host::begin_task(&label, false);
         self.maybe_proactively_refresh_slack_oauth();
-        let ws_host = self.workspace_host().map(str::to_owned);
+        self.ensure_desktop_org_token_probed();
+        let ws_host = self.enterprise_search_host();
         let search_tid = self.resolve_search_team_id(false);
         let self_uid = self
             .state
@@ -6694,7 +6743,8 @@ impl SlackPlugin {
 
         // 1. Live Slack workspace search when typing 1+ chars on Desktop `xoxc-`.
         if !q.is_empty() && !self.state.persisted.demo_mode && self.state.is_authenticated() {
-            let ws_host = self.workspace_host().map(str::to_owned);
+            self.ensure_desktop_org_token_probed();
+            let ws_host = self.enterprise_search_host();
             if let Ok(profiles) = slack_api::search_modules_people(ws_host.as_deref(), q, 10) {
                 let mut avatar_uids = Vec::new();
                 for p in profiles {
@@ -7898,7 +7948,8 @@ impl SlackPlugin {
                 let mut found_channels = Vec::new();
                 if !q.is_empty() && !self.state.persisted.demo_mode && self.state.is_authenticated()
                 {
-                    let ws_host = self.workspace_host().map(str::to_owned);
+                    self.ensure_desktop_org_token_probed();
+                    let ws_host = self.enterprise_search_host();
                     if kind == "user" {
                         if let Ok(profiles) =
                             slack_api::search_modules_people(ws_host.as_deref(), q, 12)
