@@ -3,6 +3,7 @@
 //! with each conversation opening as a keyed, splittable editor tab (`[[contributes.webTabs]]`, API 1.23).
 pub mod code_links;
 pub mod datadog_chart;
+pub mod desktop_session;
 pub mod link_preview;
 pub mod mcp;
 pub mod model;
@@ -32,7 +33,8 @@ use crate::provider_auth::{
 };
 use crate::redaction::scan_and_redact;
 use crate::slack_api::{
-    SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_REFRESH_TOKEN, SECRET_USER_TOKEN, SlackApiError,
+    SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_DESKTOP_TOKEN, SECRET_REFRESH_TOKEN,
+    SECRET_USER_TOKEN, SlackApiError,
 };
 use crate::state::{CachedFileContent, SlackState};
 use openidea_plugin::host::{WebSocket, WebSocketRequest};
@@ -54,6 +56,8 @@ const TIMER_ENRICH_DRAIN: &str = "slack-enrich-drain";
 const TIMER_UNFURL_REFRESH: &str = "slack-unfurl-refresh";
 const TIMER_GITHUB_DEVICE_POLL: &str = "slack-github-device-poll";
 const TIMER_SOCKET_RECONNECT: &str = "slack-socket-reconnect";
+const TIMER_RTM_PING: &str = "slack-rtm-ping";
+const RTM_PING_INTERVAL_MS: u32 = 30_000;
 /// Max enrichment HTTP calls executed synchronously inside a single conversation sync turn.
 const INLINE_ENRICH_HTTP_BUDGET: usize = 6;
 /// Max enrichment HTTP calls drained per deferred `slack-enrich-drain` micro-batch timer tick.
@@ -149,10 +153,17 @@ pub fn build_batched_channel_search_query(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SocketTransport {
+    SocketMode,
+    DesktopRtm,
+}
+
 #[derive(Default)]
 pub struct SlackPlugin {
     pub state: SlackState,
     socket: Option<WebSocket>,
+    socket_transport: Option<SocketTransport>,
 }
 
 impl SlackPlugin {
@@ -415,6 +426,7 @@ impl SlackPlugin {
             "Session Expired"
         } else {
             match self.state.sync_mode {
+                SyncMode::DesktopRtm => "Live Push (Slack Desktop)",
                 SyncMode::SocketMode => "Realtime Socket Mode",
                 SyncMode::Polling => "Adaptive Polling",
                 SyncMode::Demo => "Demo Workspace",
@@ -1805,8 +1817,14 @@ impl SlackPlugin {
             host::cancel_schedule(TIMER_ACTIVE_POLL);
             host::cancel_schedule(TIMER_SEARCH_POLL);
             host::cancel_schedule(TIMER_BG_POLL);
+            if self.socket.is_some() && self.socket_transport == Some(SocketTransport::DesktopRtm) {
+                let _ = host::schedule(TIMER_RTM_PING, RTM_PING_INTERVAL_MS);
+            } else {
+                host::cancel_schedule(TIMER_RTM_PING);
+            }
             return;
         }
+        host::cancel_schedule(TIMER_RTM_PING);
         let now = Self::now_epoch_sec();
         let history_cooldown_ms = self
             .state
@@ -1920,6 +1938,17 @@ impl SlackPlugin {
         }
     }
 
+    fn should_auto_connect_desktop_push(&self) -> bool {
+        self.state.settings.enable_desktop_push
+            && !self.state.persisted.demo_mode
+            && self.state.is_authenticated()
+            && !self.state.auth_expired
+            && !self.state.desktop_push_manually_disconnected
+            && self.state.desktop_push_paused_reason.is_none()
+            && host::secret_is_set(SECRET_COOKIE_D)
+            && host::secret_is_set(SECRET_DESKTOP_TOKEN)
+    }
+
     fn should_auto_connect_socket(&self) -> bool {
         self.state.settings.enable_socket_mode
             && !self.state.persisted.demo_mode
@@ -1930,7 +1959,7 @@ impl SlackPlugin {
     }
 
     fn schedule_socket_reconnect(&mut self) {
-        if !self.should_auto_connect_socket() {
+        if !self.should_auto_connect_desktop_push() && !self.should_auto_connect_socket() {
             host::cancel_schedule(TIMER_SOCKET_RECONNECT);
             return;
         }
@@ -1941,6 +1970,22 @@ impl SlackPlugin {
         let _ = host::schedule(TIMER_SOCKET_RECONNECT, delay_ms);
     }
 
+    fn maybe_auto_connect_realtime(&mut self, preferred: Option<openidea_plugin::Project>) {
+        if self.socket.is_some() {
+            return;
+        }
+        if self.should_auto_connect_desktop_push() {
+            if self
+                .connect_desktop_push_with_project(preferred, false)
+                .is_err()
+            {
+                self.schedule_socket_reconnect();
+            }
+            return;
+        }
+        self.maybe_auto_connect_socket_mode(preferred);
+    }
+
     fn maybe_auto_connect_socket_mode(&mut self, preferred: Option<openidea_plugin::Project>) {
         if self.socket.is_some() || !self.should_auto_connect_socket() {
             return;
@@ -1948,6 +1993,416 @@ impl SlackPlugin {
         if self.connect_socket_mode_with_project(preferred).is_err() {
             self.schedule_socket_reconnect();
         }
+    }
+
+    fn effective_leveldb_roots(&self) -> Vec<String> {
+        if let Some(custom) = &self.state.desktop_leveldb_roots_override {
+            custom.clone()
+        } else {
+            desktop_session::SLACK_LEVELDB_ROOTS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect()
+        }
+    }
+
+    /// Scans Slack Desktop's local Chromium LevelDB for an `xoxc-` token matching the active
+    /// workspace and stores it in `slack_desktop_token` (Keychain, never logged).
+    pub fn try_refresh_desktop_token_from_leveldb(&mut self) -> Result<bool, String> {
+        let roots = self.effective_leveldb_roots();
+        let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        self.try_refresh_desktop_token_from_roots(&refs)
+    }
+
+    pub fn try_refresh_desktop_token_from_roots(&mut self, roots: &[&str]) -> Result<bool, String> {
+        let ws = self.state.persisted.workspace.as_ref();
+        let team_id = ws.map(|w| w.team_id.as_str());
+        let enterprise_id = ws.and_then(|w| w.enterprise_id.as_deref());
+        let team_url = ws.map(|w| w.team_url.as_str());
+        let search_tid = self.state.persisted.search_team_id.as_deref();
+        match desktop_session::discover_slack_desktop_token_in(
+            roots,
+            team_id,
+            search_tid,
+            enterprise_id,
+            team_url,
+        ) {
+            Ok(Some(found)) => {
+                if host::secret_set(SECRET_DESKTOP_TOKEN, &found.token).is_ok() {
+                    self.state.desktop_token_auto_detected = true;
+                    // Remember preferred Enterprise/workspace host if not set yet.
+                    if self.state.persisted.preferred_workspace_host.is_none()
+                        && let Some(url) = found.url.as_deref()
+                        && let Some(host) = slack_api::normalize_workspace_host(url)
+                        && host != "slack.com"
+                    {
+                        self.state.persisted.preferred_workspace_host = Some(host);
+                        self.state.save();
+                    }
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            Ok(None) => {
+                self.state.desktop_token_auto_detected = false;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn pause_desktop_push_on_rotation(&mut self, reason: impl Into<String>) {
+        if let Some(ws) = self.socket.take() {
+            let _ = ws.close();
+        }
+        self.socket_transport = None;
+        slack_api::set_desktop_api_preferred(false);
+        host::cancel_schedule(TIMER_RTM_PING);
+        host::cancel_schedule(TIMER_SOCKET_RECONNECT);
+        self.state.socket_reconnect_attempts = 0;
+        self.state.desktop_push_paused_reason = Some(reason.into());
+        // Keep OAuth `xoxp-` 100% intact and fall back smoothly to adaptive polling — no red banner!
+        self.state.sync_mode = if self.state.persisted.demo_mode {
+            SyncMode::Demo
+        } else if self.state.is_authenticated() {
+            SyncMode::Polling
+        } else {
+            SyncMode::Disconnected
+        };
+        self.schedule_polls();
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+    }
+
+    /// Connects Slack Desktop Instant Push (`rtm.connect` + `wss-primary.slack.com` + `client.counts`
+    /// + verified `xoxc-`-first Web API routing) layered cleanly on top of OAuth `xoxp-`.
+    pub fn connect_desktop_push(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        self.state.desktop_push_manually_disconnected = false;
+        self.state.desktop_push_paused_reason = None;
+        host::cancel_schedule(TIMER_SOCKET_RECONNECT);
+        self.connect_desktop_push_with_project(ctx.project(), true)
+    }
+
+    /// Configures Desktop Push from an explicit `d` cookie (`xoxd-...`) and optional manual `xoxc-`
+    /// token (auto-discovering `xoxc-` from Slack Desktop LevelDB when omitted), then connects RTM.
+    pub fn configure_and_connect_desktop_push(
+        &mut self,
+        cookie_d: Option<&str>,
+        token_xoxc: Option<&str>,
+        ctx: &Invocation,
+    ) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        if let Some(raw_d) = cookie_d.map(str::trim).filter(|s| !s.is_empty()) {
+            let norm = slack_api::normalize_cookie_d(raw_d);
+            if !norm.starts_with("xoxd-") {
+                return Err(Error::Invalid(
+                    "Expected a Slack 'd' cookie starting with `xoxd-`.".into(),
+                ));
+            }
+            host::secret_set(SECRET_COOKIE_D, &norm)?;
+        }
+        if let Some(raw_tok) = token_xoxc.map(str::trim).filter(|s| !s.is_empty()) {
+            if !raw_tok.starts_with("xoxc-") {
+                return Err(Error::Invalid(
+                    "Expected a Slack Desktop token starting with `xoxc-`.".into(),
+                ));
+            }
+            host::secret_set(SECRET_DESKTOP_TOKEN, raw_tok)?;
+        } else if !host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+            let _ = self.try_refresh_desktop_token_from_leveldb();
+        }
+        self.connect_desktop_push(ctx)
+    }
+
+    /// Reads the `xoxd-...` cookie from clipboard (falling back to a native input dialog if
+    /// `clipboard.read` is not granted), auto-discovers `xoxc-` from Slack Desktop LevelDB,
+    /// and connects Instant Push in one click.
+    pub fn connect_desktop_push_from_clipboard(&mut self, ctx: &Invocation) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        let clip_text = host::read_clipboard().ok().and_then(|c| c.text);
+        let raw_cookie = match clip_text
+            .as_deref()
+            .map(slack_api::normalize_cookie_d)
+            .filter(|s| s.starts_with("xoxd-"))
+        {
+            Some(valid) => valid,
+            None => {
+                let Some(pasted) = host::input(
+                    "Paste Slack Desktop 'd' cookie (xoxd-...) — run the Mac Sync Command first to copy it",
+                    None,
+                )?
+                else {
+                    return Ok(());
+                };
+                slack_api::normalize_cookie_d(&pasted)
+            }
+        };
+        if !raw_cookie.starts_with("xoxd-") {
+            return Err(Error::Invalid(
+                "Clipboard did not contain a Slack `xoxd-...` cookie. Click 'Copy Mac Sync Command', run it in Terminal, then click 'Connect from Clipboard'.".into(),
+            ));
+        }
+        // Always refresh `xoxc-` from LevelDB when connecting so we pick up the latest desktop session.
+        let leveldb_res = self.try_refresh_desktop_token_from_leveldb();
+        let mut manual_xoxc: Option<String> = None;
+        if !host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+            if let Err(msg) = leveldb_res {
+                let Some(pasted_tok) = host::input(&format!("{msg} Or paste xoxc- token:"), None)?
+                else {
+                    return Ok(());
+                };
+                manual_xoxc = Some(pasted_tok);
+            } else {
+                let Some(pasted_tok) = host::input(
+                    "Slack Desktop xoxc- token not found automatically — paste xoxc- token:",
+                    None,
+                )?
+                else {
+                    return Ok(());
+                };
+                manual_xoxc = Some(pasted_tok);
+            }
+        }
+        self.configure_and_connect_desktop_push(Some(&raw_cookie), manual_xoxc.as_deref(), ctx)
+    }
+
+    pub fn connect_desktop_push_with_project(
+        &mut self,
+        preferred: Option<openidea_plugin::Project>,
+        interactive: bool,
+    ) -> Result<(), Error> {
+        let roots = self.effective_leveldb_roots();
+        let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+        self.connect_desktop_push_with_roots(preferred, interactive, &refs)
+    }
+
+    pub fn connect_desktop_push_with_roots(
+        &mut self,
+        preferred: Option<openidea_plugin::Project>,
+        interactive: bool,
+        leveldb_roots: &[&str],
+    ) -> Result<(), Error> {
+        self.state.ensure_loaded();
+        if !host::secret_is_set(SECRET_COOKIE_D) {
+            return Err(Error::Invalid(
+                "Slack Desktop 'd' cookie (`xoxd-...`) is not configured yet.".into(),
+            ));
+        }
+
+        // Resolve token secret (`slack_desktop_token` preferred; auto-discover from LevelDB if unset).
+        let secret_name = if host::secret_is_set(SECRET_DESKTOP_TOKEN)
+            || self
+                .try_refresh_desktop_token_from_roots(leveldb_roots)
+                .unwrap_or(false)
+        {
+            SECRET_DESKTOP_TOKEN
+        } else if host::secret_is_set(SECRET_USER_TOKEN) {
+            SECRET_USER_TOKEN
+        } else {
+            return Err(Error::Invalid(
+                "Could not find a Slack Desktop `xoxc-` token. Ensure Slack Desktop is signed in or paste `xoxc-` manually."
+                    .into(),
+            ));
+        };
+
+        if self.socket.is_some() && self.socket_transport == Some(SocketTransport::DesktopRtm) {
+            self.state.sync_mode = SyncMode::DesktopRtm;
+            slack_api::set_desktop_api_preferred(secret_name == SECRET_DESKTOP_TOKEN);
+            self.schedule_polls();
+            self.push_sidebar_snapshot();
+            self.refresh_chrome();
+            return Ok(());
+        }
+        if let Some(old) = self.socket.take() {
+            let _ = old.close();
+            self.socket_transport = None;
+        }
+
+        let project = preferred
+            .or_else(|| host::projects().ok().and_then(|mut ps| ps.drain(..).next()))
+            .ok_or_else(|| {
+                Error::Invalid("Open a project window before connecting Instant Push.".into())
+            })?;
+
+        let ws_host = self.workspace_host().map(str::to_owned);
+        let rtm_info = match slack_api::open_rtm_connection(ws_host.as_deref(), secret_name) {
+            Ok(info) => info,
+            Err(ref err) if err.is_auth_expired() => {
+                // Self-healing step 1: `xoxc-` frequently rotates independently of the `d` cookie.
+                // Silently re-read the newest `xoxc-` from running Slack Desktop's LevelDB and retry once!
+                let refreshed = self
+                    .try_refresh_desktop_token_from_roots(leveldb_roots)
+                    .unwrap_or(false);
+                if refreshed {
+                    match slack_api::open_rtm_connection(ws_host.as_deref(), SECRET_DESKTOP_TOKEN) {
+                        Ok(info) => info,
+                        Err(retry_err) if retry_err.is_auth_expired() => {
+                            // Self-healing step 2: `d` cookie rotated too -> gracefully degrade to
+                            // OAuth `xoxp-` polling without breaking chat or showing a red error wall!
+                            self.pause_desktop_push_on_rotation(
+                                "Slack Desktop session rotated — click Reconnect to resume <1s push",
+                            );
+                            if interactive {
+                                return Err(Error::Failed(
+                                    "Slack Desktop 'd' cookie has expired. Run the Mac Sync Command to refresh it — OAuth polling remains active."
+                                        .into(),
+                                ));
+                            }
+                            return Ok(());
+                        }
+                        Err(retry_err) => return Err(Error::Failed(retry_err.message())),
+                    }
+                } else {
+                    self.pause_desktop_push_on_rotation(
+                        "Slack Desktop session rotated — click Reconnect to resume <1s push",
+                    );
+                    if interactive {
+                        return Err(Error::Failed(
+                            "Slack Desktop session expired. Run the Mac Sync Command to refresh it — OAuth polling remains active."
+                                .into(),
+                        ));
+                    }
+                    return Ok(());
+                }
+            }
+            Err(err) => return Err(Error::Failed(err.message())),
+        };
+
+        let _ = host::subscribe(EventKind::WebsocketReady);
+        let ws = WebSocket::connect(
+            &project,
+            &WebSocketRequest {
+                url: rtm_info.wss_url,
+                headers: vec![
+                    (
+                        "Cookie".into(),
+                        format!("d={{{{secret:{SECRET_COOKIE_D}}}}}"),
+                    ),
+                    ("Origin".into(), "https://app.slack.com".into()),
+                ],
+                subprotocol: String::new(),
+            },
+        )?;
+
+        let using_desktop_secret = host::secret_is_set(SECRET_DESKTOP_TOKEN);
+        self.socket = Some(ws);
+        self.socket_transport = Some(SocketTransport::DesktopRtm);
+        self.state.rtm_using_user_token = !using_desktop_secret;
+        self.state.desktop_push_manually_disconnected = false;
+        self.state.desktop_push_paused_reason = None;
+        self.state.socket_reconnect_attempts = 0;
+        host::cancel_schedule(TIMER_SOCKET_RECONNECT);
+        self.state.sync_mode = SyncMode::DesktopRtm;
+        self.state.last_error = None;
+        // Now that `xoxc-` + `d` is verified live, route Web API reads through it too (bypassing
+        // 3rd-party OAuth Tier-1 rate limits) with automatic failover to `xoxp-`.
+        slack_api::set_desktop_api_preferred(using_desktop_secret);
+
+        // 1-call `client.counts` catch-up aligns all unread/mention badges with Slack Desktop!
+        let _ = self.reconcile_client_counts();
+        self.schedule_polls();
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+        Ok(())
+    }
+
+    pub fn disconnect_desktop_push(&mut self) {
+        self.disconnect_desktop_push_inner(true);
+    }
+
+    fn disconnect_desktop_push_inner(&mut self, manual: bool) {
+        if let Some(ws) = self.socket.take() {
+            let _ = ws.close();
+        }
+        self.socket_transport = None;
+        slack_api::set_desktop_api_preferred(false);
+        host::cancel_schedule(TIMER_RTM_PING);
+        if manual {
+            self.state.desktop_push_manually_disconnected = true;
+            self.state.socket_reconnect_attempts = 0;
+            host::cancel_schedule(TIMER_SOCKET_RECONNECT);
+        }
+        self.state.sync_mode = if self.state.persisted.demo_mode {
+            SyncMode::Demo
+        } else if self.state.is_authenticated() {
+            SyncMode::Polling
+        } else {
+            SyncMode::Disconnected
+        };
+        self.schedule_polls();
+        self.push_sidebar_snapshot();
+        self.refresh_chrome();
+        if !manual {
+            self.schedule_socket_reconnect();
+        }
+    }
+
+    /// Reconciles unread & mention badges across all channels and DMs in 1 `client.counts` call.
+    pub fn reconcile_client_counts(&mut self) -> Result<usize, SlackApiError> {
+        if !host::secret_is_set(SECRET_COOKIE_D) {
+            return Ok(0);
+        }
+        let secret_name = if host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+            SECRET_DESKTOP_TOKEN
+        } else {
+            SECRET_USER_TOKEN
+        };
+        let ws_host = self.workspace_host().map(str::to_owned);
+        let counts = slack_api::fetch_client_counts(ws_host.as_deref(), secret_name)?;
+        let mut updated = 0usize;
+        let mut touched_keys: Vec<ConversationKey> = Vec::new();
+        for entry in counts.channels {
+            if let Some(conv) = self.state.persisted.conversations.get_mut(&entry.id) {
+                let mut changed = false;
+                if let Some(lr) = entry.last_read
+                    && conv.last_read_ts.as_deref() != Some(lr.as_str())
+                {
+                    conv.last_read_ts = Some(lr);
+                    changed = true;
+                }
+                if let Some(lt) = entry.latest
+                    && conv
+                        .latest_ts
+                        .as_deref()
+                        .is_none_or(|cur| lt.as_str() > cur)
+                {
+                    conv.latest_ts = Some(lt);
+                    changed = true;
+                }
+                let next_mentions = if !entry.has_unreads && entry.dm_count == 0 {
+                    0
+                } else {
+                    entry.mention_count
+                };
+                let next_unread = if !entry.has_unreads && entry.dm_count == 0 && next_mentions == 0
+                {
+                    0
+                } else if entry.dm_count > 0 {
+                    entry.dm_count
+                } else {
+                    conv.unread_count.max(next_mentions).max(1)
+                };
+                if conv.unread_count != next_unread || conv.mention_count != next_mentions {
+                    conv.unread_count = next_unread;
+                    conv.mention_count = next_mentions;
+                    changed = true;
+                }
+                if changed {
+                    updated += 1;
+                    touched_keys.push(conv.key());
+                }
+            }
+        }
+        for key in &touched_keys {
+            self.update_open_tab_badge(key);
+        }
+        if updated > 0 {
+            self.state.save();
+            self.push_sidebar_snapshot();
+            self.refresh_chrome();
+        }
+        Ok(updated)
     }
 
     fn connect_socket_mode_with_project(
@@ -1961,12 +2416,17 @@ impl SlackPlugin {
                     .into(),
             ));
         }
-        if self.socket.is_some() {
+        if self.socket.is_some() && self.socket_transport == Some(SocketTransport::SocketMode) {
             self.state.sync_mode = SyncMode::SocketMode;
             self.schedule_polls();
             self.push_sidebar_snapshot();
             self.refresh_chrome();
             return Ok(());
+        }
+        if let Some(old) = self.socket.take() {
+            let _ = old.close();
+            self.socket_transport = None;
+            slack_api::set_desktop_api_preferred(false);
         }
         let project = preferred
             .or_else(|| host::projects().ok().and_then(|mut ps| ps.drain(..).next()))
@@ -1985,6 +2445,7 @@ impl SlackPlugin {
             },
         )?;
         self.socket = Some(ws);
+        self.socket_transport = Some(SocketTransport::SocketMode);
         self.state.socket_manually_disconnected = false;
         self.state.socket_reconnect_attempts = 0;
         host::cancel_schedule(TIMER_SOCKET_RECONNECT);
@@ -2011,6 +2472,9 @@ impl SlackPlugin {
         if let Some(ws) = self.socket.take() {
             let _ = ws.close();
         }
+        self.socket_transport = None;
+        slack_api::set_desktop_api_preferred(false);
+        host::cancel_schedule(TIMER_RTM_PING);
         if manual {
             self.state.socket_manually_disconnected = true;
             self.state.socket_reconnect_attempts = 0;
@@ -2031,11 +2495,13 @@ impl SlackPlugin {
         }
     }
 
-    /// Drains inbound Socket Mode envelopes, sends mandatory ACKs, and routes live events.
+    /// Drains inbound Socket Mode envelopes OR Slack Desktop RTM frames, sending ACKs
+    /// when applicable and routing live messages, reactions, presence, and read-cursor updates.
     pub fn drain_socket_events(&mut self) {
         let Some(ws) = self.socket.as_ref() else {
             return;
         };
+        let transport = self.socket_transport.unwrap_or(SocketTransport::SocketMode);
         let Ok(batch) = ws.drain(32) else { return };
         let mut acks: Vec<String> = Vec::new();
         let mut envelopes: Vec<Value> = Vec::new();
@@ -2055,19 +2521,58 @@ impl SlackPlugin {
         }
         let mut any_change = false;
         for env in envelopes {
-            if env["type"].as_str() == Some("disconnect") {
-                self.disconnect_socket_mode_inner(false);
-                return;
-            }
-            if env["type"].as_str() == Some("events_api") {
-                let ev = &env["payload"]["event"];
-                if self.apply_slack_event(ev) {
-                    any_change = true;
+            match transport {
+                SocketTransport::SocketMode => {
+                    if env["type"].as_str() == Some("disconnect") {
+                        self.disconnect_socket_mode_inner(false);
+                        return;
+                    }
+                    if env["type"].as_str() == Some("events_api") {
+                        let ev = &env["payload"]["event"];
+                        if self.apply_slack_event(ev) {
+                            any_change = true;
+                        }
+                    }
                 }
+                SocketTransport::DesktopRtm => match env["type"].as_str().unwrap_or("") {
+                    "hello" => {
+                        self.state.socket_reconnect_attempts = 0;
+                        self.state.desktop_push_paused_reason = None;
+                        let _ = host::schedule(TIMER_RTM_PING, RTM_PING_INTERVAL_MS);
+                    }
+                    "pong" | "reconnect_url" => {}
+                    "goodbye" => {
+                        self.disconnect_desktop_push_inner(false);
+                        return;
+                    }
+                    "channel_marked" | "group_marked" | "im_marked" | "mpim_marked" => {
+                        if self.apply_rtm_channel_marked(&env) {
+                            any_change = true;
+                        }
+                    }
+                    "thread_marked" => {
+                        if self.apply_rtm_thread_marked(&env) {
+                            any_change = true;
+                        }
+                    }
+                    "presence_change" => {
+                        if self.apply_rtm_presence_change(&env) {
+                            any_change = true;
+                        }
+                    }
+                    _ => {
+                        if self.apply_slack_event(&env) {
+                            any_change = true;
+                        }
+                    }
+                },
             }
         }
         if batch.closed {
-            self.disconnect_socket_mode_inner(false);
+            match transport {
+                SocketTransport::DesktopRtm => self.disconnect_desktop_push_inner(false),
+                SocketTransport::SocketMode => self.disconnect_socket_mode_inner(false),
+            }
             return;
         }
         if any_change {
@@ -2075,6 +2580,104 @@ impl SlackPlugin {
             self.push_sidebar_snapshot();
             self.refresh_chrome();
         }
+    }
+
+    fn apply_rtm_channel_marked(&mut self, ev: &Value) -> bool {
+        let Some(channel_id) = ev["channel"].as_str().filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let ts = ev["ts"].as_str().filter(|s| !s.is_empty());
+        let unread_display = ev["unread_count_display"]
+            .as_u64()
+            .or_else(|| ev["unread_count"].as_u64())
+            .unwrap_or(0) as u32;
+        let mention_display = ev["mention_count_display"]
+            .as_u64()
+            .or_else(|| ev["mention_count"].as_u64())
+            .unwrap_or(0) as u32;
+        let Some(conv) = self.state.persisted.conversations.get_mut(channel_id) else {
+            return false;
+        };
+        let mut changed = false;
+        if let Some(t) = ts
+            && conv.last_read_ts.as_deref() != Some(t)
+        {
+            conv.last_read_ts = Some(t.to_owned());
+            changed = true;
+        }
+        if conv.unread_count != unread_display || conv.mention_count != mention_display {
+            conv.unread_count = unread_display;
+            conv.mention_count = mention_display;
+            changed = true;
+        }
+        let key = conv.key();
+        if changed {
+            self.update_open_tab_badge(&key);
+        }
+        changed
+    }
+
+    fn apply_rtm_thread_marked(&mut self, ev: &Value) -> bool {
+        let sub = &ev["subscription"];
+        let Some(channel_id) = sub["channel"]
+            .as_str()
+            .or_else(|| ev["channel"].as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let Some(thread_ts) = sub["thread_ts"]
+            .as_str()
+            .or_else(|| ev["thread_ts"].as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let key = ConversationKey::thread(channel_id, thread_ts);
+        let key_str = key.as_key_string();
+        if let Some(th) = self.state.persisted.threads.get_mut(&key_str)
+            && (th.unread_count > 0 || th.mention_count > 0)
+        {
+            th.unread_count = 0;
+            th.mention_count = 0;
+            self.update_open_tab_badge(&key);
+            return true;
+        }
+        false
+    }
+
+    fn apply_rtm_presence_change(&mut self, ev: &Value) -> bool {
+        let online = ev["presence"].as_str() == Some("active");
+        let mut user_ids: Vec<String> = Vec::new();
+        if let Some(uid) = ev["user"].as_str().filter(|s| !s.is_empty()) {
+            user_ids.push(uid.to_owned());
+        }
+        if let Some(arr) = ev["users"].as_array() {
+            for u in arr {
+                if let Some(uid) = u.as_str().filter(|s| !s.is_empty()) {
+                    user_ids.push(uid.to_owned());
+                }
+            }
+        }
+        let mut changed = false;
+        for uid in &user_ids {
+            if let Some(profile) = self.state.persisted.users.get_mut(uid)
+                && profile.online != online
+            {
+                profile.online = online;
+                changed = true;
+            }
+            for conv in self.state.persisted.conversations.values_mut() {
+                if conv.kind == ConversationKind::Dm
+                    && conv.peer_user_id.as_deref() == Some(uid.as_str())
+                    && conv.online != online
+                {
+                    conv.online = online;
+                    changed = true;
+                }
+            }
+        }
+        changed
     }
 
     fn apply_slack_event(&mut self, ev: &Value) -> bool {
@@ -2861,16 +3464,21 @@ impl SlackPlugin {
         self.push_all_open_tab_snapshots();
         self.push_sidebar_snapshot();
         self.refresh_chrome();
-        self.maybe_auto_connect_socket_mode(None);
+        self.maybe_auto_connect_realtime(None);
         self.schedule_polls();
         Ok(())
     }
 
     fn sign_out(&mut self) {
         self.disconnect_socket_mode();
+        self.disconnect_desktop_push();
         let _ = host::secret_delete(SECRET_USER_TOKEN);
+        let _ = host::secret_delete(SECRET_DESKTOP_TOKEN);
         let _ = host::secret_delete(SECRET_REFRESH_TOKEN);
         let _ = host::secret_delete(SECRET_COOKIE_D);
+        slack_api::set_desktop_api_preferred(false);
+        self.state.desktop_push_paused_reason = None;
+        self.state.desktop_push_manually_disconnected = false;
         self.state.auth_expired = false;
         self.state.persisted.slack_token_expires_at = None;
         self.state.persisted.demo_mode = false;
@@ -3101,7 +3709,7 @@ impl SlackPlugin {
         self.push_all_open_tab_snapshots();
         self.push_sidebar_snapshot();
         self.refresh_chrome();
-        self.maybe_auto_connect_socket_mode(None);
+        self.maybe_auto_connect_realtime(None);
         self.schedule_polls();
         Ok(())
     }
@@ -3164,7 +3772,13 @@ impl SlackPlugin {
     ) -> Result<(), Error> {
         match cmd {
             SidebarCommand::Ready => {
-                self.maybe_auto_connect_socket_mode(ctx.project());
+                if self.state.is_authenticated() && !self.state.persisted.demo_mode {
+                    let roots = self.effective_leveldb_roots();
+                    let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+                    self.state.desktop_token_auto_detected =
+                        !desktop_session::scan_leveldb_roots(&refs).teams.is_empty();
+                }
+                self.maybe_auto_connect_realtime(ctx.project());
                 self.push_sidebar_snapshot();
                 self.refresh_chrome();
                 self.schedule_polls();
@@ -3242,6 +3856,58 @@ impl SlackPlugin {
             }
             SidebarCommand::DisconnectSocket => {
                 self.disconnect_socket_mode();
+            }
+            SidebarCommand::CopyDesktopSyncCommand => {
+                if host::copy_to_clipboard(desktop_session::MACOS_COOKIE_SYNC_COMMAND).is_ok() {
+                    host::notify(
+                        NotificationLevel::Info,
+                        "Slack Desktop Sync Command Copied",
+                        "Run the copied command in Terminal, then click 'Connect from Clipboard' in the Slack sidebar.",
+                    );
+                }
+            }
+            SidebarCommand::ConnectDesktopPushFromClipboard => {
+                if let Err(err) = self.connect_desktop_push_from_clipboard(ctx) {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Slack Desktop Push",
+                        &format!("{err:?}"),
+                    );
+                    self.push_sidebar_snapshot();
+                }
+            }
+            SidebarCommand::ConnectDesktopPush {
+                cookie_d,
+                token_xoxc,
+            } => {
+                if let Err(err) = self.configure_and_connect_desktop_push(
+                    cookie_d.as_deref(),
+                    token_xoxc.as_deref(),
+                    ctx,
+                ) {
+                    host::notify(
+                        NotificationLevel::Warning,
+                        "Slack Desktop Push",
+                        &format!("{err:?}"),
+                    );
+                    self.push_sidebar_snapshot();
+                }
+            }
+            SidebarCommand::DisconnectDesktopPush => {
+                self.disconnect_desktop_push();
+            }
+            SidebarCommand::ReconcileDesktopCounts => {
+                if let Err(err) = self.reconcile_client_counts()
+                    && err.is_auth_expired()
+                {
+                    self.disconnect_desktop_push_inner(false);
+                    let _ = self.connect_desktop_push_with_project(ctx.project(), false);
+                }
+                self.push_sidebar_snapshot();
+            }
+            SidebarCommand::DismissDesktopPushPaused => {
+                self.state.desktop_push_paused_reason = None;
+                self.push_sidebar_snapshot();
             }
             SidebarCommand::ToggleDnd => {
                 self.state.persisted.dnd_enabled = !self.state.persisted.dnd_enabled;
@@ -4939,7 +5605,33 @@ impl SlackPlugin {
         } else if id == TIMER_GITHUB_DEVICE_POLL {
             self.poll_pending_github_auth();
         } else if id == TIMER_SOCKET_RECONNECT {
-            self.maybe_auto_connect_socket_mode(None);
+            self.maybe_auto_connect_realtime(None);
+        } else if id == TIMER_RTM_PING {
+            if self.socket_transport == Some(SocketTransport::DesktopRtm) {
+                // If an API fetch detected a rotated desktop session and cleared `desktop_api_preferred`,
+                // immediately self-heal via LevelDB refresh or gracefully pause to OAuth polling!
+                if !self.state.rtm_using_user_token && !slack_api::is_desktop_api_preferred() {
+                    if let Some(ws) = self.socket.take() {
+                        let _ = ws.close();
+                    }
+                    self.socket_transport = None;
+                    let _ = self.connect_desktop_push_with_project(None, false);
+                    return;
+                }
+                if let Some(ws) = self.socket.as_ref() {
+                    self.state.rtm_ping_id = self.state.rtm_ping_id.wrapping_add(1);
+                    let ping = serde_json::json!({
+                        "id": self.state.rtm_ping_id,
+                        "type": "ping"
+                    })
+                    .to_string();
+                    if ws.send(ping.as_bytes()).is_err() {
+                        self.disconnect_desktop_push_inner(false);
+                    } else {
+                        let _ = host::schedule(TIMER_RTM_PING, RTM_PING_INTERVAL_MS);
+                    }
+                }
+            }
         } else if id == TIMER_UNFURL_REFRESH {
             if let Some(key_str) = self.state.pending_unfurl_key.take()
                 && let Some(key) = ConversationKey::parse(&key_str)
@@ -5859,7 +6551,7 @@ impl Plugin for SlackPlugin {
             if self.state.persisted.conversations.is_empty() {
                 let _ = self.sync_workspace();
             }
-            self.maybe_auto_connect_socket_mode(None);
+            self.maybe_auto_connect_realtime(None);
         }
         self.refresh_chrome();
         self.schedule_polls();
@@ -5967,6 +6659,18 @@ impl Plugin for SlackPlugin {
                 self.sign_out();
                 Ok(None)
             }
+            "connect-desktop-push" => {
+                if host::secret_is_set(SECRET_COOKIE_D) {
+                    self.connect_desktop_push(ctx)?;
+                } else {
+                    self.connect_desktop_push_from_clipboard(ctx)?;
+                }
+                Ok(None)
+            }
+            "disconnect-desktop-push" => {
+                self.disconnect_desktop_push();
+                Ok(None)
+            }
             "connect-socket" => {
                 self.connect_socket_mode(ctx)?;
                 Ok(None)
@@ -6021,12 +6725,24 @@ impl Plugin for SlackPlugin {
             match event {
                 Event::Other { kind, .. } if kind == "settings-changed" => {
                     self.state.reload_settings();
-                    if self.state.settings.enable_socket_mode
+                    if self.state.settings.enable_desktop_push
+                        && self.socket.is_none()
+                        && host::secret_is_set(SECRET_COOKIE_D)
+                        && host::secret_is_set(SECRET_DESKTOP_TOKEN)
+                    {
+                        let _ = self.connect_desktop_push(ctx);
+                    } else if !self.state.settings.enable_desktop_push
+                        && self.socket_transport == Some(SocketTransport::DesktopRtm)
+                    {
+                        self.disconnect_desktop_push();
+                    } else if self.state.settings.enable_socket_mode
                         && self.socket.is_none()
                         && host::secret_is_set(SECRET_APP_TOKEN)
                     {
                         let _ = self.connect_socket_mode(ctx);
-                    } else if !self.state.settings.enable_socket_mode && self.socket.is_some() {
+                    } else if !self.state.settings.enable_socket_mode
+                        && self.socket_transport == Some(SocketTransport::SocketMode)
+                    {
                         self.disconnect_socket_mode();
                     }
                     self.refresh_all_open_tab_badges();

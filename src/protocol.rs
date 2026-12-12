@@ -26,6 +26,17 @@ pub enum SidebarCommand {
     SignOut,
     ConnectSocket,
     DisconnectSocket,
+    CopyDesktopSyncCommand,
+    ConnectDesktopPushFromClipboard,
+    ConnectDesktopPush {
+        #[serde(default)]
+        cookie_d: Option<String>,
+        #[serde(default)]
+        token_xoxc: Option<String>,
+    },
+    DisconnectDesktopPush,
+    ReconcileDesktopCounts,
+    DismissDesktopPushPaused,
     ToggleDnd,
     MarkAllRead,
     OpenConversation {

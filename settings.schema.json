@@ -30,6 +30,12 @@
       "description": "Tier 1 REST polling cadence for channels, DMs, and unread counts (default 300s to stay well under Slack Tier 2 rate limits; 15–900 seconds).",
       "default": 300
     },
+    "enableDesktopPush": {
+      "type": "boolean",
+      "title": "Prefer Instant Push via Slack Desktop Session (xoxc- + d cookie)",
+      "description": "Automatically connect to Slack Desktop RTM WebSocket (<1s push, bidirectional read-cursor sync, and high-tier API fetches) when Slack Desktop credentials are configured; falls back seamlessly to OAuth polling if the session rotates.",
+      "default": true
+    },
     "enableSocketMode": {
       "type": "boolean",
       "title": "Prefer Tier 2 Socket Mode (Realtime WebSocket)",

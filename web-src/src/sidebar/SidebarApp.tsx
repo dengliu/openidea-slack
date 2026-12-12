@@ -226,6 +226,11 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   const [renamingSectionId, setRenamingSectionId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [moveRowChannelId, setMoveRowChannelId] = useState<string | null>(null);
+  const [showDesktopPushPanel, setShowDesktopPushPanel] = useState(false);
+  const [copiedSyncCmd, setCopiedSyncCmd] = useState(false);
+  const [showManualDesktopPaste, setShowManualDesktopPaste] = useState(false);
+  const [manualCookieD, setManualCookieD] = useState("");
+  const [manualTokenXoxc, setManualTokenXoxc] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -519,14 +524,26 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   }
 
   const syncPill = snapshot.authExpired
-    ? { label: "Expired", cls: "pill warning" }
-    : snapshot.syncMode === "socketMode"
-      ? { label: "Live", cls: "pill success" }
-      : snapshot.syncMode === "demo"
-        ? { label: "Demo", cls: "pill warning" }
-        : snapshot.syncMode === "polling"
-          ? { label: "Sync", cls: "pill" }
-          : null;
+    ? { label: "Expired", cls: "pill warning", clickable: false, title: "Slack session expired" }
+    : snapshot.syncMode === "desktopRtm"
+      ? {
+          label: "Live",
+          cls: "pill success",
+          clickable: true,
+          title: "Instant Push active via Slack Desktop (<1s) — click to manage",
+        }
+      : snapshot.syncMode === "socketMode"
+        ? { label: "Live", cls: "pill success", clickable: false, title: "Socket Mode active" }
+        : snapshot.syncMode === "demo"
+          ? { label: "Demo", cls: "pill warning", clickable: false, title: "Demo workspace" }
+          : snapshot.syncMode === "polling"
+            ? {
+                label: "Sync",
+                cls: "pill",
+                clickable: true,
+                title: "Adaptive polling active — click to enable <1s Instant Push via Slack Desktop",
+              }
+            : null;
 
   const sectionGlyph = (kind: RenderedSection["sectionKind"]) => {
     switch (kind) {
@@ -548,7 +565,23 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     <div className="sidebar">
       <header className="sidebar-header">
         <span className="sidebar-title">{snapshot.workspace?.teamName ?? "Slack"}</span>
-        {syncPill && <span className={syncPill.cls}>{syncPill.label}</span>}
+        {syncPill &&
+          (syncPill.clickable && snapshot.authenticated && !snapshot.demoMode ? (
+            <button
+              type="button"
+              className={`${syncPill.cls} pill-btn`}
+              title={syncPill.title}
+              aria-expanded={showDesktopPushPanel}
+              aria-label={`Sync status: ${syncPill.label}`}
+              onClick={() => setShowDesktopPushPanel((v) => !v)}
+            >
+              {syncPill.label}
+            </button>
+          ) : (
+            <span className={syncPill.cls} title={syncPill.title}>
+              {syncPill.label}
+            </span>
+          ))}
         <div className="sidebar-actions">
           {snapshot.authenticated && !snapshot.demoMode && (
             <button
@@ -605,6 +638,153 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
           </button>
         </div>
       </header>
+
+      {snapshot.authenticated && !snapshot.demoMode && showDesktopPushPanel && (
+        <section className="desktop-push-panel" aria-label="Slack Desktop Instant Push">
+          <div className="desktop-push-panel-header">
+            <span>
+              {snapshot.syncMode === "desktopRtm"
+                ? "Live Push · Slack Desktop (<1s)"
+                : "Enable Instant Push (<1s)"}
+            </span>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Close Instant Push panel"
+              onClick={() => setShowDesktopPushPanel(false)}
+            >
+              ×
+            </button>
+          </div>
+          {snapshot.syncMode === "desktopRtm" ? (
+            <>
+              <p className="desktop-push-desc">
+                Connected to Slack Desktop RTM with bidirectional read-cursor sync
+                {snapshot.desktopApiActive ? " and high-tier API fetches" : ""}. OAuth remains ready as automatic
+                fallback.
+              </p>
+              <div className="desktop-push-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => send({ op: "reconcileDesktopCounts" })}
+                >
+                  Sync Unreads
+                </button>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    send({ op: "disconnectDesktopPush" });
+                    setShowDesktopPushPanel(false);
+                  }}
+                >
+                  Disconnect
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="desktop-push-desc">
+                Layer your running Slack Desktop session on top of OAuth for &lt;1s push, instant read-state sync, and
+                higher API rate limits. Falls back to OAuth automatically if the session rotates.
+              </p>
+              {snapshot.desktopTokenAutoDetected && (
+                <div className="desktop-push-detected">
+                  ✓ xoxc- token auto-detected from Slack Desktop
+                </div>
+              )}
+              <div className="desktop-push-actions">
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    send({ op: "copyDesktopSyncCommand" });
+                    setCopiedSyncCmd(true);
+                  }}
+                >
+                  {copiedSyncCmd ? "Copied! Run in Terminal" : "Copy Mac Sync Command"}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => send({ op: "connectDesktopPushFromClipboard" })}
+                >
+                  Connect from Clipboard
+                </button>
+              </div>
+              <button
+                type="button"
+                className="desktop-push-link"
+                onClick={() => setShowManualDesktopPaste((v) => !v)}
+              >
+                {showManualDesktopPaste ? "Hide manual paste" : "Or paste d cookie manually…"}
+              </button>
+              {showManualDesktopPaste && (
+                <div className="desktop-push-manual">
+                  <input
+                    type="password"
+                    className="onboarding-input"
+                    aria-label="Slack d cookie (xoxd-...)"
+                    placeholder="xoxd-..."
+                    value={manualCookieD}
+                    onChange={(e) => setManualCookieD(e.target.value)}
+                  />
+                  {!snapshot.desktopTokenAutoDetected && (
+                    <input
+                      type="password"
+                      className="onboarding-input"
+                      aria-label="Slack xoxc- token (optional)"
+                      placeholder="xoxc-... (optional if auto-detected)"
+                      value={manualTokenXoxc}
+                      onChange={(e) => setManualTokenXoxc(e.target.value)}
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className="btn primary"
+                    disabled={!manualCookieD.trim()}
+                    onClick={() => {
+                      send({
+                        op: "connectDesktopPush",
+                        cookieD: manualCookieD.trim(),
+                        tokenXoxc: manualTokenXoxc.trim() || null,
+                      });
+                      setManualCookieD("");
+                      setManualTokenXoxc("");
+                    }}
+                  >
+                    Connect Instant Push
+                  </button>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+      )}
+
+      {snapshot.authenticated && !snapshot.demoMode && snapshot.desktopPushPausedReason && (
+        <div className="banner info desktop-push-paused" role="status">
+          <span>{snapshot.desktopPushPausedReason}</span>
+          <div className="desktop-push-chip-actions">
+            <button
+              type="button"
+              className="btn"
+              onClick={() => setShowDesktopPushPanel(true)}
+            >
+              Reconnect
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              aria-label="Dismiss desktop push notice"
+              onClick={() => send({ op: "dismissDesktopPushPaused" })}
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
 
       {snapshot.lastError && (
         <div className="banner error" role="alert">

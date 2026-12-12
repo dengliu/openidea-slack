@@ -211,6 +211,12 @@ pub struct SlackState {
     pub active_poll_cursor: usize,
     pub socket_manually_disconnected: bool,
     pub socket_reconnect_attempts: u32,
+    pub desktop_push_manually_disconnected: bool,
+    pub desktop_push_paused_reason: Option<String>,
+    pub desktop_token_auto_detected: bool,
+    pub desktop_leveldb_roots_override: Option<Vec<String>>,
+    pub rtm_ping_id: u64,
+    pub rtm_using_user_token: bool,
     pub signing_in: bool,
     pub loaded: bool,
     pub next_demo_seq: u64,
@@ -995,6 +1001,11 @@ impl SlackState {
         {
             s.background_poll_interval_sec = v.clamp(15, 300);
         }
+        if let Some(raw) = host::setting("enableDesktopPush")
+            && let Ok(v) = serde_json::from_str::<bool>(&raw)
+        {
+            s.enable_desktop_push = v;
+        }
         if let Some(raw) = host::setting("enableSocketMode")
             && let Ok(v) = serde_json::from_str::<bool>(&raw)
         {
@@ -1640,6 +1651,13 @@ impl SlackState {
             workspace_host,
             oauth_ready: !self.settings.oauth_client_id.is_empty(),
             has_app_token: host::secret_is_set(crate::slack_api::SECRET_APP_TOKEN),
+            desktop_push_configured: host::secret_is_set(crate::slack_api::SECRET_COOKIE_D)
+                && (host::secret_is_set(crate::slack_api::SECRET_DESKTOP_TOKEN)
+                    || self.desktop_token_auto_detected),
+            desktop_api_active: crate::slack_api::is_desktop_api_preferred(),
+            desktop_token_auto_detected: self.desktop_token_auto_detected,
+            desktop_push_paused_reason: self.desktop_push_paused_reason.clone(),
+            desktop_push_sync_command: crate::desktop_session::MACOS_COOKIE_SYNC_COMMAND.to_owned(),
             sync_mode: self.sync_mode,
             dnd_enabled: self.persisted.dnd_enabled,
             rate_limited_until_hint: self.rate_limited_hint.clone(),

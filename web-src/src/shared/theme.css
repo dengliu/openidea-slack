@@ -143,6 +143,82 @@ textarea:focus-visible {
   background: color-mix(in srgb, var(--warning) 16%, transparent);
 }
 
+.pill-btn {
+  border: none;
+  cursor: pointer;
+  font-family: inherit;
+  transition: filter 0.12s ease;
+}
+
+.pill-btn:hover {
+  filter: brightness(1.08);
+}
+
+.desktop-push-panel {
+  padding: 10px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elevated, var(--bg-hover));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+}
+
+.desktop-push-panel-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-weight: 600;
+}
+
+.desktop-push-desc {
+  margin: 0;
+  color: var(--fg-muted);
+  line-height: 1.4;
+}
+
+.desktop-push-detected {
+  font-size: 11px;
+  color: var(--success);
+}
+
+.desktop-push-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.desktop-push-manual {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+
+.desktop-push-link {
+  align-self: flex-start;
+  background: none;
+  border: none;
+  padding: 0;
+  color: var(--accent);
+  font-size: 11px;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.desktop-push-link:hover {
+  text-decoration: underline;
+}
+
+.desktop-push-chip-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .dot {
   width: 7px;
   height: 7px;
