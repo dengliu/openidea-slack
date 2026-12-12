@@ -437,4 +437,70 @@ describe("SidebarApp", () => {
     await user.type(screen.getByLabelText("New Canvas title"), "Release Plan{Enter}");
     expect(posted).toContainEqual({ op: "createCanvas", title: "Release Plan" });
   });
+
+  it("manages Slack Desktop Instant Push onboarding, live status, and calm rotation recovery chip", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          demoMode: false,
+          syncMode: "polling",
+          desktopTokenAutoDetected: true,
+        })}
+      />,
+    );
+
+    // 1. Clicking the header Sync pill opens the Instant Push setup panel.
+    await user.click(screen.getByRole("button", { name: "Sync status: Sync" }));
+    expect(screen.getByText("Enable Instant Push (<1s)")).toBeInTheDocument();
+    expect(screen.getByText(/xoxc- token auto-detected from Slack Desktop/)).toBeInTheDocument();
+
+    // 2. Copy Mac Sync Command + Connect from Clipboard.
+    await user.click(screen.getByRole("button", { name: "Copy Mac Sync Command" }));
+    expect(posted).toContainEqual({ op: "copyDesktopSyncCommand" });
+    expect(screen.getByRole("button", { name: "Copied! Run in Terminal" })).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Connect from Clipboard" }));
+    expect(posted).toContainEqual({ op: "connectDesktopPushFromClipboard" });
+
+    // 3. Manual fallback paste flow.
+    await user.click(screen.getByRole("button", { name: /Or paste d cookie manually/ }));
+    await user.type(screen.getByLabelText("Slack d cookie (xoxd-...)"), "xoxd-manual-test");
+    await user.click(screen.getByRole("button", { name: "Connect Instant Push" }));
+    expect(posted).toContainEqual({
+      op: "connectDesktopPush",
+      cookieD: "xoxd-manual-test",
+      tokenXoxc: null,
+    });
+
+    // 4. Connected live Desktop RTM state shows Live pill + Sync Unreads & Disconnect actions.
+    emit({
+      type: "state",
+      snapshot: demoSnapshot({
+        demoMode: false,
+        syncMode: "desktopRtm",
+        desktopApiActive: true,
+        desktopTokenAutoDetected: true,
+      }),
+    });
+    expect(screen.getByRole("button", { name: "Sync status: Live" })).toBeInTheDocument();
+    expect(screen.getByText("Live Push · Slack Desktop (<1s)")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Sync Unreads" }));
+    expect(posted).toContainEqual({ op: "reconcileDesktopCounts" });
+
+    // 5. Session rotation shows a calm info chip (NOT a red role="alert" error wall) with Reconnect + Dismiss.
+    emit({
+      type: "state",
+      snapshot: demoSnapshot({
+        demoMode: false,
+        syncMode: "polling",
+        desktopPushPausedReason: "Slack Desktop session rotated — click Reconnect to resume <1s push",
+      }),
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(/Slack Desktop session rotated/);
+    await user.click(screen.getByRole("button", { name: "Dismiss desktop push notice" }));
+    expect(posted).toContainEqual({ op: "dismissDesktopPushPaused" });
+  });
 });

@@ -1,5 +1,5 @@
 export type ConversationKind = "channel" | "privateChannel" | "thread" | "dm" | "groupDm";
-export type SyncMode = "disconnected" | "polling" | "socketMode" | "demo";
+export type SyncMode = "disconnected" | "polling" | "socketMode" | "desktopRtm" | "demo";
 export type SectionType =
   | "stars"
   | "standard"
@@ -166,6 +166,11 @@ export interface SidebarSnapshot {
   workspaceHost?: string;
   oauthReady?: boolean;
   hasAppToken: boolean;
+  desktopPushConfigured?: boolean;
+  desktopApiActive?: boolean;
+  desktopTokenAutoDetected?: boolean;
+  desktopPushPausedReason?: string | null;
+  desktopPushSyncCommand?: string;
   syncMode: SyncMode;
   dndEnabled: boolean;
   rateLimitedUntilHint?: string | null;

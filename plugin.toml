@@ -41,8 +41,13 @@ optional = [
     "net:ask",
     "fs.read:~/Library/Application Support/Slack/IndexedDB",
     "fs.read:~/.config/Slack/IndexedDB",
+    "fs.read:~/Library/Application Support/Slack/Local Storage/leveldb",
+    "fs.read:~/.config/Slack/Local Storage/leveldb",
     "net:wss-primary.slack.com",
     "net:wss-backup.slack.com",
+    "net:*.slack-msgs.com",
+    "net:*.enterprise.slack.com",
+    "clipboard.read",
     "project.read",
     "editor.read",
     "vcs.read",
@@ -52,6 +57,11 @@ optional = [
 name = "slack_user_token"
 label = "Slack Token (xoxc- / xoxp- / xoxb-)"
 description = "Slack browser/desktop session token (xoxc-) or OAuth token (xoxp-/xoxb-) used for Slack Web API requests (injected on egress; never readable by plugin code)."
+
+[[contributes.secrets]]
+name = "slack_desktop_token"
+label = "Slack Desktop Session Token (xoxc-, for Instant Push)"
+description = "Optional Slack Desktop xoxc- session token (auto-discovered from local Slack Desktop LevelDB) layered alongside OAuth for <1s RTM push, client.counts read sync, and high-tier API fetches."
 
 [[contributes.secrets]]
 name = "slack_cookie_d"
@@ -211,6 +221,16 @@ category = "Slack"
 [[contributes.commands]]
 id = "sign-out"
 title = "Slack: Sign Out"
+category = "Slack"
+
+[[contributes.commands]]
+id = "connect-desktop-push"
+title = "Slack: Enable Instant Push (Slack Desktop Session)…"
+category = "Slack"
+
+[[contributes.commands]]
+id = "disconnect-desktop-push"
+title = "Slack: Disconnect Instant Push (Slack Desktop)"
 category = "Slack"
 
 [[contributes.commands]]

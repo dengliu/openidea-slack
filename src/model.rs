@@ -464,6 +464,7 @@ pub enum SyncMode {
     Disconnected,
     Polling,
     SocketMode,
+    DesktopRtm,
     Demo,
 }
 
@@ -511,6 +512,7 @@ pub struct PluginSettings {
     pub active_poll_interval_sec: u32,
     pub search_poll_interval_sec: u32,
     pub background_poll_interval_sec: u32,
+    pub enable_desktop_push: bool,
     pub enable_socket_mode: bool,
     pub badge_mode: BadgeMode,
     pub redact_secrets_on_share: bool,
@@ -530,6 +532,7 @@ impl Default for PluginSettings {
             active_poll_interval_sec: 60,
             search_poll_interval_sec: 15,
             background_poll_interval_sec: 300,
+            enable_desktop_push: true,
             enable_socket_mode: true,
             badge_mode: BadgeMode::Mentions,
             redact_secrets_on_share: true,
@@ -562,6 +565,16 @@ pub struct SidebarSnapshot {
     pub workspace_host: String,
     pub oauth_ready: bool,
     pub has_app_token: bool,
+    #[serde(default)]
+    pub desktop_push_configured: bool,
+    #[serde(default)]
+    pub desktop_api_active: bool,
+    #[serde(default)]
+    pub desktop_token_auto_detected: bool,
+    #[serde(default)]
+    pub desktop_push_paused_reason: Option<String>,
+    #[serde(default)]
+    pub desktop_push_sync_command: String,
     pub sync_mode: SyncMode,
     pub dnd_enabled: bool,
     pub rate_limited_until_hint: Option<String>,

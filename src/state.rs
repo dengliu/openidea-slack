@@ -180,8 +180,10 @@ pub struct SlackState {
     pub search_seen_keys: BTreeSet<String>,
     pub search_missing_scope: bool,
     pub search_poll_tick: u64,
-    /// Lazy-load guards so heavy caches (`files_cache.json`) don't block `activate()`.
+    /// Lazy-load guards so heavy caches (`files_cache.json`, `avatars.json`, `thumbs.json`) don't block `activate()`.
     pub file_cache_loaded: bool,
+    pub avatar_cache_loaded: bool,
+    pub thumb_cache_loaded: bool,
     pub emoji_cache_dirty: bool,
     /// Per-method-tier token-bucket & 429 rate-limit coordinator.
     pub rate_limiter: crate::rate_limit::RateLimiter,
@@ -211,6 +213,12 @@ pub struct SlackState {
     pub active_poll_cursor: usize,
     pub socket_manually_disconnected: bool,
     pub socket_reconnect_attempts: u32,
+    pub desktop_push_manually_disconnected: bool,
+    pub desktop_push_paused_reason: Option<String>,
+    pub desktop_token_auto_detected: bool,
+    pub desktop_leveldb_roots_override: Option<Vec<String>>,
+    pub rtm_ping_id: u64,
+    pub rtm_using_user_token: bool,
     pub signing_in: bool,
     pub loaded: bool,
     pub next_demo_seq: u64,
@@ -228,8 +236,6 @@ impl SlackState {
         {
             self.persisted = parsed;
         }
-        self.load_avatar_cache();
-        self.load_thumb_cache();
         self.load_emoji_cache();
         if self.persisted.demo_mode {
             self.sync_mode = SyncMode::Demo;
@@ -237,6 +243,27 @@ impl SlackState {
             self.sync_mode = SyncMode::Polling;
         }
         self.apply_repo_channel_flags();
+    }
+
+    pub fn ensure_avatar_cache_loaded(&mut self) {
+        if self.avatar_cache_loaded {
+            return;
+        }
+        self.avatar_cache_loaded = true;
+        self.load_avatar_cache();
+    }
+
+    pub fn ensure_thumb_cache_loaded(&mut self) {
+        if self.thumb_cache_loaded {
+            return;
+        }
+        self.thumb_cache_loaded = true;
+        self.load_thumb_cache();
+    }
+
+    pub fn ensure_media_caches_loaded(&mut self) {
+        self.ensure_avatar_cache_loaded();
+        self.ensure_thumb_cache_loaded();
     }
 
     pub fn load_emoji_cache(&mut self) {
@@ -995,6 +1022,11 @@ impl SlackState {
         {
             s.background_poll_interval_sec = v.clamp(15, 300);
         }
+        if let Some(raw) = host::setting("enableDesktopPush")
+            && let Ok(v) = serde_json::from_str::<bool>(&raw)
+        {
+            s.enable_desktop_push = v;
+        }
         if let Some(raw) = host::setting("enableSocketMode")
             && let Ok(v) = serde_json::from_str::<bool>(&raw)
         {
@@ -1451,22 +1483,34 @@ impl SlackState {
 
         self.merge_messages(key, vec![msg]);
 
-        if !is_self && !is_visible {
-            if matches!(key.kind, ConversationKind::Thread) {
-                if let Some(th) = self.persisted.threads.get_mut(&key_str) {
+        // Always keep sidebar preview & latest timestamp fresh even for self-sent or visible tabs;
+        // only increment unread/mention badges when the message is from someone else in a hidden tab.
+        if matches!(key.kind, ConversationKind::Thread) {
+            if let Some(th) = self.persisted.threads.get_mut(&key_str) {
+                if ts.as_str() > th.latest_reply_ts.as_str() {
+                    th.latest_reply_ts = ts;
+                }
+                if !is_self && !is_visible {
                     th.unread_count = th.unread_count.saturating_add(1);
                     if is_mention {
                         th.mention_count = th.mention_count.saturating_add(1);
                     }
-                    th.latest_reply_ts = ts;
                 }
-            } else if let Some(conv) = self.persisted.conversations.get_mut(&key.channel_id) {
+            }
+        } else if let Some(conv) = self.persisted.conversations.get_mut(&key.channel_id) {
+            if conv
+                .latest_ts
+                .as_deref()
+                .is_none_or(|cur| ts.as_str() >= cur)
+            {
+                conv.latest_ts = Some(ts);
+                conv.latest_preview = Some(preview);
+            }
+            if !is_self && !is_visible {
                 conv.unread_count = conv.unread_count.saturating_add(1);
                 if is_mention {
                     conv.mention_count = conv.mention_count.saturating_add(1);
                 }
-                conv.latest_ts = Some(ts);
-                conv.latest_preview = Some(preview);
             }
         }
         self.tab_badge_for(&key_str)
@@ -1640,6 +1684,13 @@ impl SlackState {
             workspace_host,
             oauth_ready: !self.settings.oauth_client_id.is_empty(),
             has_app_token: host::secret_is_set(crate::slack_api::SECRET_APP_TOKEN),
+            desktop_push_configured: host::secret_is_set(crate::slack_api::SECRET_COOKIE_D)
+                && (host::secret_is_set(crate::slack_api::SECRET_DESKTOP_TOKEN)
+                    || self.desktop_token_auto_detected),
+            desktop_api_active: crate::slack_api::is_desktop_api_preferred(),
+            desktop_token_auto_detected: self.desktop_token_auto_detected,
+            desktop_push_paused_reason: self.desktop_push_paused_reason.clone(),
+            desktop_push_sync_command: crate::desktop_session::MACOS_COOKIE_SYNC_COMMAND.to_owned(),
             sync_mode: self.sync_mode,
             dnd_enabled: self.persisted.dnd_enabled,
             rate_limited_until_hint: self.rate_limited_hint.clone(),

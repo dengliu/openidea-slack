@@ -29,18 +29,25 @@ fn slack_host() -> MockHost {
         "net:msi.datadoghq.com",
         "net:p.datadoghq.com",
         "fs.read:/mock/slack/IndexedDB",
+        "fs.read:/mock/slack/Local Storage/leveldb",
         "fs.read:~/Library/Application Support/Slack/IndexedDB",
+        "fs.read:~/Library/Application Support/Slack/Local Storage/leveldb",
+        "net:microsoft-ai.enterprise.slack.com",
         "net:wss-primary.slack.com",
         "net:wss-backup.slack.com",
+        "net:*.slack-msgs.com",
         "secrets",
         "storage",
         "events",
         "clipboard",
+        "clipboard.read",
         "project.read",
         "editor.read",
         "vcs.read",
     ]);
     host.declare_secret("slack_user_token");
+    host.declare_secret("slack_desktop_token");
+    host.declare_secret("slack_cookie_d");
     host.declare_secret("slack_refresh_token");
     host.declare_secret("slack_app_token");
     host.declare_secret("slack_oauth_client_secret");
@@ -1384,6 +1391,7 @@ fn scenario_14_avatar_fetching_presence_custom_status_and_disk_cache() {
         .count();
     let mut restored = SlackPlugin::default();
     restored.state.ensure_loaded();
+    restored.state.ensure_avatar_cache_loaded();
     assert!(restored.state.avatar_cache.contains_key("U_PRIYA"));
     let avatar_fetches_after = host
         .requests()
@@ -5705,14 +5713,20 @@ fn scenario_34_enterprise_grid_search_team_id_and_compact_cache_split() {
     )
     .unwrap();
 
-    // 2. Activate: `files_cache.json` is NOT eagerly loaded during activate(), and oversized
-    //    `thumbs.json` blobs are stripped & compacted immediately on startup!
+    // 2. Activate: heavy disk caches (`files_cache.json`, `avatars.json`, `thumbs.json`) are NOT
+    //    parsed synchronously in `activate()` so startup never hits the 5s Wasm timeout!
     let mut plugin = SlackPlugin::default();
     plugin.activate(&Context::default()).unwrap();
     assert!(
         !plugin.state.file_cache_loaded,
         "files_cache.json must be lazy-loaded, not parsed synchronously in activate()"
     );
+    assert!(
+        !plugin.state.thumb_cache_loaded,
+        "thumbs.json must be lazy-loaded, not parsed synchronously in activate()"
+    );
+    // Lazy-loading thumbs strips oversized >160 KiB blobs and compacts `thumbs.json` on disk!
+    plugin.state.ensure_thumb_cache_loaded();
     assert!(
         plugin
             .state
@@ -5796,4 +5810,674 @@ fn scenario_34_enterprise_grid_search_team_id_and_compact_cache_split() {
         "non-fatal search missing_argument must disable search poller silently without red banner"
     );
     assert!(!host.timers().contains_key("slack-poll-search"));
+}
+
+#[test]
+fn scenario_35_desktop_rtm_dual_credential_onboarding_live_push_and_read_sync() {
+    use openidea_plugin_dengliu_slack::model::SyncMode;
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    // Reset thread-local preference cleanly for this test thread.
+    slack_api::set_desktop_api_preferred(false);
+
+    let host = slack_host();
+    let oauth_tok = ["xoxp", "oauth", "primary", "999999"].join("-");
+    let desktop_xoxc = [
+        "xoxc",
+        "111111111111",
+        "222222222222",
+        "333333333333",
+        "desktopsessiontokenabcdef0123456789",
+    ]
+    .join("-");
+    let raw_xoxd = ["xoxd", "desktop+cookie/value=="].join("-");
+    let enc_xoxd = ["xoxd", "desktop%2Bcookie%2Fvalue%3D%3D"].join("-");
+
+    host.set_secret("slack_user_token", &oauth_tok);
+    host.set_setting("workspaceHost", r#""microsoft-ai.enterprise.slack.com""#);
+
+    // Seed Slack Desktop LevelDB `.log` with multi-workspace `localConfig_v2`.
+    let leveldb_cfg = serde_json::json!({
+        "teams": {
+            "E06TQF57079": {
+                "id": "E06TQF57079",
+                "name": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "token": desktop_xoxc
+            },
+            "T_OTHER": {
+                "id": "T_OTHER",
+                "name": "Other Org",
+                "url": "https://other.slack.com/",
+                "token": "xoxc-999999999999-888888888888-777777777777-otherorgtokenabcdef012345678"
+            }
+        }
+    });
+    host.add_external_file(
+        "/mock/slack/Local Storage/leveldb/004174.log",
+        &format!("_https://app.slack.com\x01localConfig_v2\x01{leveldb_cfg}"),
+    );
+
+    let history_auth_headers = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let history_auth_headers_c = history_auth_headers.clone();
+    let rtm_connect_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rtm_connect_calls_c = rtm_connect_calls.clone();
+    let client_counts_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let client_counts_calls_c = client_counts_calls.clone();
+
+    let desktop_xoxc_c = desktop_xoxc.clone();
+    let enc_xoxd_c = enc_xoxd.clone();
+    let oauth_tok_c = oauth_tok.clone();
+
+    host.on_fetch(move |req| {
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let cookie = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "E06TQF57079",
+                "enterprise_id": "E06TQF57079",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/auth.teams.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "teams": [{"id": "T0A6WG3B371", "name": "Microsoft AI Core"}]
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    {"id": "C_ENG", "name": "engineering", "is_channel": true},
+                    {"id": "D_ALEX", "user": "U_ALEX", "is_im": true}
+                ]
+            })));
+        }
+        if req.url.contains("/rtm.connect") {
+            rtm_connect_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(auth, format!("Bearer {desktop_xoxc_c}"));
+            assert_eq!(cookie, format!("d={enc_xoxd_c}"));
+            assert!(
+                req.url
+                    .starts_with("https://microsoft-ai.enterprise.slack.com/api/rtm.connect"),
+                "rtm.connect url: {}",
+                req.url
+            );
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "url": "wss://wss-primary.slack.com/link/?ticket=rtm-desktop-1",
+                "self": {"id": "U_ME"},
+                "team": {"id": "T0A6WG3B371"}
+            })));
+        }
+        if req.url.contains("/client.counts") {
+            client_counts_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(auth, format!("Bearer {desktop_xoxc_c}"));
+            assert_eq!(cookie, format!("d={enc_xoxd_c}"));
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{
+                    "id": "C_ENG",
+                    "last_read": "1766000001.000100",
+                    "latest": "1766000010.000100",
+                    "has_unreads": true,
+                    "mention_count": 2
+                }],
+                "ims": [{
+                    "id": "D_ALEX",
+                    "last_read": "1766000001.000100",
+                    "latest": "1766000009.000100",
+                    "has_unreads": true,
+                    "dm_count": 1
+                }],
+                "mpims": [],
+                "threads": {"has_unreads": false, "mention_count": 0}
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            history_auth_headers_c.lock().unwrap().push(auth.clone());
+            // Before Desktop RTM connects, OAuth xoxp- MUST NOT carry any Cookie header!
+            if auth == format!("Bearer {oauth_tok_c}") {
+                assert!(cookie.is_empty(), "OAuth xoxp- must never send Cookie: d=");
+            } else {
+                assert_eq!(auth, format!("Bearer {desktop_xoxc_c}"));
+                assert_eq!(cookie, format!("d={enc_xoxd_c}"));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": [{
+                    "ts": "1766000001.000100",
+                    "user": "U_ALEX",
+                    "text": "History message"
+                }]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ALEX", "name": "alex", "profile": {"display_name": "Alex Rivera"}}
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "online": false})));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.state.desktop_leveldb_roots_override =
+        Some(vec!["/mock/slack/Local Storage/leveldb".into()]);
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    assert_eq!(plugin.state.sync_mode, SyncMode::Polling);
+
+    // Sidebar Ready detects auto-discoverable xoxc- in Slack Desktop LevelDB.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"ready"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert!(plugin.state.sidebar_snapshot().desktop_token_auto_detected);
+
+    // 1. Click "Copy Mac Sync Command" copies zero-dependency Keychain command to clipboard.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"copyDesktopSyncCommand"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert!(
+        host.clipboard()
+            .as_deref()
+            .is_some_and(|c| c.contains("Slack Safe Storage") && c.contains("pbcopy"))
+    );
+
+    // 2. Simulate user running that command (puts raw `xoxd-...` in clipboard) and clicking "Connect from Clipboard".
+    host.set_clipboard(Some(&raw_xoxd), None);
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"connectDesktopPushFromClipboard"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+
+    assert_eq!(plugin.state.sync_mode, SyncMode::DesktopRtm);
+    assert_eq!(
+        rtm_connect_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    // `client.counts` is deferred onto a 250ms turn so connect/activate never exceed OpenIDEA's 5s timeout.
+    assert_eq!(
+        client_counts_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(host.timers().get("slack-rtm-reconcile"), Some(&250));
+    plugin.handle_events(&[Event::Timer("slack-rtm-reconcile".into())], &inv);
+    assert_eq!(
+        client_counts_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(slack_api::is_desktop_api_preferred());
+
+    // Polling timers are paused (0 wasted poll calls!) and RTM keepalive ping is scheduled at 30s.
+    assert!(!host.timers().contains_key("slack-poll-active"));
+    assert!(!host.timers().contains_key("slack-poll-search"));
+    assert!(!host.timers().contains_key("slack-poll-bg"));
+    assert_eq!(host.timers().get("slack-rtm-ping"), Some(&30_000));
+
+    // WebSocket Upgrade handshake includes `Cookie: d=xoxd-...` and `Origin: https://app.slack.com`.
+    assert_eq!(host.websockets().len(), 1);
+    let ws_req_headers = &host.websockets()[0].request.headers;
+    assert!(
+        ws_req_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v == &format!("d={enc_xoxd}")),
+        "ws headers: {ws_req_headers:?}"
+    );
+    assert!(
+        ws_req_headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("origin") && v == "https://app.slack.com")
+    );
+
+    // `client.counts` reconciliation immediately aligned #engineering (2 mentions) and @Alex (1 DM unread).
+    assert_eq!(
+        plugin.state.persisted.conversations["C_ENG"].mention_count,
+        2
+    );
+    assert_eq!(
+        plugin.state.persisted.conversations["D_ALEX"].unread_count,
+        1
+    );
+
+    // 3. Verified `xoxc-`-first Web API routing: opening #engineering routes `conversations.history`
+    //    through `Bearer xoxc-...` + `Cookie: d=...` (bypassing 3rd-party OAuth Tier-1 rate caps!).
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_ENG"))
+        .unwrap();
+    {
+        let auths = history_auth_headers.lock().unwrap();
+        assert_eq!(
+            auths.last().map(String::as_str),
+            Some(format!("Bearer {desktop_xoxc}").as_str())
+        );
+    }
+
+    // 4. Live RTM events: `hello`, 34-frame burst proving full inbox re-arming drain, `message`
+    //    (including self-sent DM `"test 2"` updating sidebar preview!), `presence_change`, and `im_marked`!
+    let ws_id = host.websockets()[0].id;
+    host.push_websocket_message(ws_id, br#"{"type":"hello"}"#)
+        .unwrap();
+    for _ in 0..34 {
+        host.push_websocket_message(ws_id, br#"{"type":"pong"}"#)
+            .unwrap();
+    }
+    host.push_websocket_message(
+        ws_id,
+        serde_json::json!({
+            "type": "message",
+            "channel": "C_ENG",
+            "user": "U_ALEX",
+            "ts": "1766000020.000100",
+            "text": "Instant <1s push from Slack Desktop RTM!"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    host.push_websocket_message(
+        ws_id,
+        serde_json::json!({
+            "type": "message",
+            "channel": "D_ALEX",
+            "user": "U_ME",
+            "ts": "1766000021.000100",
+            "text": "test 2"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    host.push_websocket_message(
+        ws_id,
+        serde_json::json!({
+            "type": "presence_change",
+            "user": "U_ALEX",
+            "presence": "active"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    // Bidirectional read-cursor sync: reading D_ALEX in native Slack Desktop clears OpenIDEA's badge instantly!
+    host.push_websocket_message(
+        ws_id,
+        serde_json::json!({
+            "type": "im_marked",
+            "channel": "D_ALEX",
+            "ts": "1766000021.000100",
+            "unread_count_display": 0,
+            "mention_count_display": 0
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "websocket-ready".into(),
+            data: "{}".into(),
+        }],
+        &inv,
+    );
+
+    let eng_snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::channel("C_ENG", false));
+    assert!(
+        eng_snap
+            .messages
+            .iter()
+            .any(|m| m.text == "Instant <1s push from Slack Desktop RTM!")
+    );
+    assert_eq!(
+        plugin.state.persisted.conversations["D_ALEX"]
+            .latest_preview
+            .as_deref(),
+        Some("test 2"),
+        "self-sent RTM DM must update sidebar latest_preview immediately"
+    );
+    assert!(plugin.state.persisted.conversations["D_ALEX"].online);
+    assert_eq!(
+        plugin.state.persisted.conversations["D_ALEX"].unread_count, 0,
+        "im_marked from native Slack Desktop must clear OpenIDEA unread badge instantly"
+    );
+
+    // 5. RTM watchdog timer drains any pending frames and reschedules cleanly without sending binary JSON pings.
+    plugin.handle_events(&[Event::Timer("slack-rtm-ping".into())], &inv);
+    assert!(host.websockets()[0].sent.is_empty());
+    assert_eq!(host.timers().get("slack-rtm-ping"), Some(&30_000));
+
+    // 6. Slack RTM `goodbye` schedules auto-reconnect and seamlessly opens a fresh socket + client.counts!
+    host.push_websocket_message(ws_id, br#"{"type":"goodbye"}"#)
+        .unwrap();
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "websocket-ready".into(),
+            data: "{}".into(),
+        }],
+        &inv,
+    );
+    assert_eq!(plugin.state.sync_mode, SyncMode::Polling);
+    assert_eq!(host.timers().get("slack-socket-reconnect"), Some(&3_000));
+
+    plugin.handle_events(&[Event::Timer("slack-socket-reconnect".into())], &inv);
+    assert_eq!(plugin.state.sync_mode, SyncMode::DesktopRtm);
+    assert_eq!(host.websockets().len(), 2);
+    assert_eq!(host.timers().get("slack-rtm-reconcile"), Some(&250));
+    plugin.handle_events(&[Event::Timer("slack-rtm-reconcile".into())], &inv);
+    assert_eq!(
+        client_counts_calls.load(std::sync::atomic::Ordering::SeqCst),
+        2
+    );
+
+    slack_api::set_desktop_api_preferred(false);
+}
+
+#[test]
+fn scenario_36_desktop_rtm_rotation_self_healing_and_graceful_oauth_fallback() {
+    use openidea_plugin_dengliu_slack::model::SyncMode;
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    slack_api::set_desktop_api_preferred(false);
+
+    let host = slack_host();
+    let oauth_tok = ["xoxp", "oauth", "durable", "123456"].join("-");
+    let xoxc_v1 = [
+        "xoxc",
+        "111111111111",
+        "222222222222",
+        "333333333333",
+        "version1tokenabcdef0123456789000001",
+    ]
+    .join("-");
+    let xoxc_v2 = [
+        "xoxc",
+        "111111111111",
+        "222222222222",
+        "333333333333",
+        "version2rotatedabcdef01234567890002",
+    ]
+    .join("-");
+    let xoxd_v1 = ["xoxd", "cookie-v1-valid"].join("-");
+    let xoxd_v2 = ["xoxd", "cookie-v2-refreshed"].join("-");
+
+    host.set_secret("slack_user_token", &oauth_tok);
+    host.set_secret("slack_desktop_token", &xoxc_v1);
+    host.set_secret("slack_cookie_d", &xoxd_v1);
+    host.set_setting("workspaceHost", r#""microsoft-ai.enterprise.slack.com""#);
+
+    // Phase: 0 = v1 valid; 1 = xoxc_v1 expired (xoxc_v2 + xoxd_v1 valid); 2 = xoxd_v1 also rotated (only xoxd_v2 valid).
+    let phase = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let phase_c = phase.clone();
+    let oauth_fallback_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let oauth_fallback_hits_c = oauth_fallback_hits.clone();
+
+    let oauth_tok_c = oauth_tok.clone();
+    let xoxc_v1_c = xoxc_v1.clone();
+    let xoxc_v2_c = xoxc_v2.clone();
+    let xoxd_v1_c = xoxd_v1.clone();
+    let xoxd_v2_c = xoxd_v2.clone();
+
+    host.on_fetch(move |req| {
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let cookie = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let p = phase_c.load(std::sync::atomic::Ordering::SeqCst);
+
+        let desktop_valid = match p {
+            0 => auth == format!("Bearer {xoxc_v1_c}") && cookie == format!("d={xoxd_v1_c}"),
+            1 => auth == format!("Bearer {xoxc_v2_c}") && cookie == format!("d={xoxd_v1_c}"),
+            _ => auth == format!("Bearer {xoxc_v2_c}") && cookie == format!("d={xoxd_v2_c}"),
+        };
+
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "E06TQF57079",
+                "enterprise_id": "E06TQF57079",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/auth.teams.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "teams": [{"id": "T0A6WG3B371", "name": "Microsoft AI Core"}]
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_ENG", "name": "engineering", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/rtm.connect") {
+            if !desktop_valid {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "invalid_auth"
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "url": format!("wss://wss-primary.slack.com/link/?ticket=phase-{p}"),
+                "self": {"id": "U_ME"},
+                "team": {"id": "T0A6WG3B371"}
+            })));
+        }
+        if req.url.contains("/client.counts") {
+            if !desktop_valid {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "invalid_auth"
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [],
+                "ims": [],
+                "mpims": []
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            if auth == format!("Bearer {oauth_tok_c}") {
+                // OAuth fallback MUST NEVER carry the stale `d` cookie!
+                assert!(
+                    cookie.is_empty(),
+                    "OAuth xoxp- fallback sent Cookie: {cookie}"
+                );
+                oauth_fallback_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "has_more": false,
+                    "messages": [{
+                        "ts": "1766000099.000100",
+                        "user": "U_ME",
+                        "text": "Fetched via seamless OAuth fallback"
+                    }]
+                })));
+            }
+            if !desktop_valid {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "invalid_auth"
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": [{
+                    "ts": "1766000050.000100",
+                    "user": "U_ME",
+                    "text": "Fetched via verified xoxc-"
+                }]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "online": true})));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    // Activate: auto-connects Desktop RTM using v1 credentials!
+    let mut plugin = SlackPlugin::default();
+    plugin.state.desktop_leveldb_roots_override =
+        Some(vec!["/mock/slack/Local Storage/leveldb".into()]);
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    assert_eq!(plugin.state.sync_mode, SyncMode::DesktopRtm);
+    assert!(slack_api::is_desktop_api_preferred());
+
+    // Case A: `xoxc_v1` rotates on Slack's side -> mid-session `conversations.history` fails with
+    // `invalid_auth` on desktop token and TRANSPARENTLY fails over to OAuth `xoxp-` (zero user error!).
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_ENG"))
+        .unwrap();
+    assert_eq!(
+        oauth_fallback_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(!slack_api::is_desktop_api_preferred());
+    assert!(plugin.state.last_error.is_none());
+    assert!(!plugin.state.auth_expired);
+
+    // Case B: Running Slack Desktop wrote the rotated `xoxc_v2` to LevelDB (`004175.log`).
+    // Next RTM keepalive ping detects `desktop_api_preferred == false`, silently re-reads `xoxc_v2`
+    // from LevelDB, reconnects RTM, and restores `xoxc-`-first API routing with ZERO user action!
+    let rotated_cfg = serde_json::json!({
+        "teams": {
+            "E06TQF57079": {
+                "id": "E06TQF57079",
+                "name": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "token": xoxc_v2
+            }
+        }
+    });
+    host.add_external_file(
+        "/mock/slack/Local Storage/leveldb/004175.log",
+        &format!("_https://app.slack.com\x01localConfig_v2\x01{rotated_cfg}"),
+    );
+    plugin.handle_events(&[Event::Timer("slack-rtm-ping".into())], &inv);
+    assert_eq!(plugin.state.sync_mode, SyncMode::DesktopRtm);
+    assert!(slack_api::is_desktop_api_preferred());
+    assert!(plugin.state.desktop_push_paused_reason.is_none());
+    assert!(plugin.state.last_error.is_none());
+
+    // Case C: Full SSO rotation invalidates `d` (`xoxd_v1`) too -> even after LevelDB refresh,
+    // `rtm.connect` returns `invalid_auth`. Plugin MUST NOT mark OAuth expired or show a red banner:
+    // it gracefully falls back to `SyncMode::Polling` with a calm paused reason!
+    phase.store(2, std::sync::atomic::Ordering::SeqCst);
+    let ws_id = host.websockets().last().unwrap().id;
+    host.push_websocket_message(ws_id, br#"{"type":"goodbye"}"#)
+        .unwrap();
+    plugin.handle_events(
+        &[Event::Other {
+            kind: "websocket-ready".into(),
+            data: "{}".into(),
+        }],
+        &inv,
+    );
+    plugin.handle_events(&[Event::Timer("slack-socket-reconnect".into())], &inv);
+
+    assert_eq!(plugin.state.sync_mode, SyncMode::Polling);
+    assert!(!slack_api::is_desktop_api_preferred());
+    assert!(!plugin.state.auth_expired);
+    assert!(plugin.state.last_error.is_none());
+    assert!(
+        plugin
+            .state
+            .desktop_push_paused_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("rotated"))
+    );
+    // Adaptive polling + search poller resumed automatically!
+    assert!(host.timers().contains_key("slack-poll-search"));
+    assert!(host.timers().contains_key("slack-poll-active"));
+
+    // Case D: User refreshes `xoxd_v2` via 1-click reconnect -> snaps straight back to `DesktopRtm`!
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "connectDesktopPush",
+                    "cookieD": xoxd_v2
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(plugin.state.sync_mode, SyncMode::DesktopRtm);
+    assert!(slack_api::is_desktop_api_preferred());
+    assert!(plugin.state.desktop_push_paused_reason.is_none());
+
+    slack_api::set_desktop_api_preferred(false);
 }
