@@ -3334,6 +3334,22 @@ textarea:focus-visible {
   caret-color: var(--accent);
 }
 
+.canvas-callout {
+  margin: 14px 0;
+  padding: 13px 16px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #8cb84e 38%, var(--border));
+  background: color-mix(in srgb, #b8e36b 18%, var(--bg-elevated));
+}
+
+.canvas-callout > :first-child {
+  margin-top: 0;
+}
+
+.canvas-callout > :last-child {
+  margin-bottom: 0;
+}
+
 .canvas-doc-editable .canvas-rich-prosemirror blockquote {
   margin: 10px 0;
   padding: 2px 0 2px 14px;

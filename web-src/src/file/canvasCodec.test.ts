@@ -189,4 +189,32 @@ describe("canvasCodec (TipTap <-> Slack Canvas HTML/Markdown & surgical section 
     expect(out).toContain("- [ ] Polish toolbar");
     expect(out).toContain("- [x] Fix Canvas auth");
   });
+
+  it("renders Slack Quip bare callout <div> boxes as editable canvasCallout containers while keeping inner section_ids surgical", () => {
+    const html = `
+      <div class="quip-canvas-content">
+        <h1 id="temp:C:title">On-call Rotation</h1>
+        <div><p id="temp:C:callout1" class="line">Shift: <b>Monday 09:00 → Monday 09:00 Pacific</b>.</p></div>
+        <div><h2 id="temp:C:collapse1">Collapsible Heading</h2></div>
+      </div>
+    `;
+    const doc = canvasHtmlToTipTapDoc(html, baseCtx);
+    const callouts = doc.content!.filter((n) => n.type === "canvasCallout");
+    expect(callouts).toHaveLength(1);
+    expect(doc.content!.some((n) => n.type === "heading" && n.attrs?.level === 2)).toBe(true);
+
+    const baseline = extractCanvasSections(doc);
+    const edited = structuredClone(doc);
+    const calloutPara = edited.content!.find((n) => n.type === "canvasCallout")!.content![0]!;
+    calloutPara.content = [{ type: "text", text: "Shift: Tuesday 09:00 Pacific." }];
+
+    const plan = computeCanvasEditPlan(baseline, edited);
+    expect(plan.operations).toEqual([
+      {
+        operation: "replace",
+        sectionId: "temp:C:callout1",
+        markdown: "Shift: Tuesday 09:00 Pacific.",
+      },
+    ]);
+  });
 });

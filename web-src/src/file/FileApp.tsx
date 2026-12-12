@@ -566,6 +566,15 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
       {errorMsg && (
         <div className="banner error" role="alert">
           <span>{errorMsg}</span>
+          {(errorMsg.includes("expired") || errorMsg.includes("Re-sign In")) && (
+            <button
+              type="button"
+              className="btn primary"
+              onClick={() => send({ op: "authorizeFilesScopes" })}
+            >
+              Re-sign In
+            </button>
+          )}
         </div>
       )}
 

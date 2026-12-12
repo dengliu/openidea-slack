@@ -7823,4 +7823,80 @@ fn scenario_42_surgical_canvas_section_edit_and_fallback() {
             "Body after fallback"
         );
     }
+
+    // 3. Dual-credential Instant Push (`slack_desktop_token` + `slack_cookie_d`) alongside expired
+    //    PKCE OAuth (`slack_user_token` + `slack_refresh_token`): `SaveCanvas` must STILL auto-refresh
+    //    OAuth via `oauth.v2.user.access` (not get blocked by `slack_cookie_d`) and keep `slack_cookie_d`!
+    let host2 = slack_host();
+    host2.set_setting("oauthClientId", r#""10234547377239.10949980627175""#);
+    host2.set_setting("oauthFlow", r#""pkce""#);
+    host2.set_secret("slack_user_token", "xoxe.xoxp-expired");
+    host2.set_secret("slack_refresh_token", "xoxe-1-valid-refresh");
+    host2.set_secret("slack_desktop_token", "xoxc-desktop-live");
+    host2.set_secret("slack_cookie_d", "xoxd-desktop-cookie");
+
+    let refreshed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let refreshed_clone = refreshed.clone();
+    host2.on_fetch(move |req| {
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        if req.url.ends_with("/oauth.v2.user.access") {
+            refreshed_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "access_token": "xoxe.xoxp-fresh-token",
+                "refresh_token": "xoxe-1-rotated-refresh",
+                "expires_in": 43200
+            })));
+        }
+        if req.url.contains("/canvases.edit") {
+            if auth.contains("xoxe.xoxp-expired") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "token_expired"
+                })));
+            }
+            assert!(
+                auth.contains("xoxe.xoxp-fresh-token"),
+                "expected refreshed OAuth token on retry, got {auth}"
+            );
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin2 = SlackPlugin::default();
+    plugin2.activate(&Context::default()).unwrap();
+    let inv2 = host2.invocation();
+    plugin2
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_EDIT_2",
+                serde_json::json!({
+                    "op": "saveCanvas",
+                    "markdown": "Freshly saved body",
+                    "operations": [{
+                        "operation": "replace",
+                        "sectionId": "temp:C:p2",
+                        "markdown": "Freshly saved body"
+                    }]
+                })
+                .to_string(),
+            ),
+            &inv2,
+        )
+        .unwrap();
+    assert!(refreshed.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        openidea_plugin::host::secret_is_set("slack_cookie_d"),
+        "Desktop d cookie must remain intact after OAuth refresh"
+    );
+    assert!(host2.tab_messages().iter().any(|(tid, k, payload)| {
+        tid == "file" && k == "file:F_EDIT_2" && payload.contains("\"type\":\"saved\"")
+    }));
 }

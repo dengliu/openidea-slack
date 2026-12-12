@@ -443,7 +443,7 @@ impl SlackPlugin {
             command: Some("open-sidebar".into()),
         };
         let reauth_cmd = if !self.state.settings.oauth_client_id.is_empty()
-            && !host::secret_is_set(SECRET_COOKIE_D)
+            && !Self::is_legacy_cookie_only_mode()
         {
             "sign-in-oauth"
         } else {
@@ -536,12 +536,20 @@ impl SlackPlugin {
             .map(|s| Self::now_epoch_sec().saturating_add(s as i64));
     }
 
+    /// Returns `true` only in legacy single-credential session mode (where `slack_user_token`
+    /// itself holds an `xoxc-` token paired with `slack_cookie_d` and no separate `slack_desktop_token`).
+    /// In dual-credential Instant Push mode (`slack_desktop_token` + `slack_cookie_d` alongside
+    /// PKCE OAuth `slack_user_token`), this returns `false` so OAuth auto-refresh stays active.
+    fn is_legacy_cookie_only_mode() -> bool {
+        host::secret_is_set(SECRET_COOKIE_D) && !host::secret_is_set(SECRET_DESKTOP_TOKEN)
+    }
+
     /// Attempts a silent OAuth refresh using `{{secret:slack_refresh_token}}` stored in OS Keychain.
     /// Keeps `slack_refresh_token` intact on failure so an older host without body-secret expansion
     /// never discards a still-valid refresh token before the user upgrades.
     pub fn try_refresh_slack_oauth(&mut self) -> bool {
         if self.state.persisted.demo_mode
-            || host::secret_is_set(SECRET_COOKIE_D)
+            || Self::is_legacy_cookie_only_mode()
             || !host::secret_is_set(SECRET_REFRESH_TOKEN)
         {
             return false;
@@ -1892,7 +1900,7 @@ impl SlackPlugin {
 
     fn notify_auth_expired(&self) {
         let cmd = if !self.state.settings.oauth_client_id.is_empty()
-            && !host::secret_is_set(SECRET_COOKIE_D)
+            && !Self::is_legacy_cookie_only_mode()
         {
             "sign-in-oauth"
         } else {
@@ -3799,7 +3807,9 @@ impl SlackPlugin {
             Error::Failed(msg)
         })?;
 
-        let _ = host::secret_delete(SECRET_COOKIE_D);
+        if !host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+            let _ = host::secret_delete(SECRET_COOKIE_D);
+        }
         host::secret_set(SECRET_USER_TOKEN, &token.access_token)?;
         if let Some(refresh) = &token.refresh_token {
             let _ = host::secret_set(SECRET_REFRESH_TOKEN, refresh);
@@ -4580,7 +4590,7 @@ impl SlackPlugin {
             }
             TabCommand::ReauthorizeSlack => {
                 let res = if !self.state.settings.oauth_client_id.is_empty()
-                    && !host::secret_is_set(SECRET_COOKIE_D)
+                    && !Self::is_legacy_cookie_only_mode()
                 {
                     self.sign_in_oauth(None)
                 } else {
@@ -7209,8 +7219,20 @@ impl SlackPlugin {
                     }
 
                     if let Err(err) = res {
+                        if matches!(err.api_code(), Some("missing_scope")) {
+                            let entry = self
+                                .state
+                                .file_contents
+                                .entry(file_id.to_owned())
+                                .or_default();
+                            entry.missing_scope = Some("canvases:write".into());
+                            self.push_file_tab_snapshot(file_id);
+                        }
                         let msg = if matches!(err.api_code(), Some("missing_scope")) {
-                            "Missing `canvases:write` scope — click Grant Files & Canvases access to edit Canvases."
+                            "Missing `canvases:write` scope — click Grant Files & Canvases Access to save edits."
+                                .to_owned()
+                        } else if err.is_auth_expired() {
+                            "Slack OAuth token expired (needed for canvases.edit) — click Re-sign In to refresh."
                                 .to_owned()
                         } else {
                             err.message()
@@ -7331,11 +7353,25 @@ impl SlackPlugin {
                 }
             }
             FileTabCommand::AuthorizeFilesScopes => {
-                let extra = ["files:read", "canvases:read", "canvases:write"];
+                let needs_files_read = self
+                    .state
+                    .file_contents
+                    .get(file_id)
+                    .and_then(|c| c.missing_scope.as_deref())
+                    == Some("files:read");
+                let extra: &[&str] = if needs_files_read {
+                    &["files:read", "canvases:read", "canvases:write"]
+                } else {
+                    &["canvases:read", "canvases:write"]
+                };
                 if self
-                    .sign_in_oauth_with_extra_scopes(None, &extra, PkceChallenge::generate())
+                    .sign_in_oauth_with_extra_scopes(None, extra, PkceChallenge::generate())
                     .is_ok()
                 {
+                    if let Some(c) = self.state.file_contents.get_mut(file_id) {
+                        c.missing_scope = None;
+                        c.last_error = None;
+                    }
                     self.load_file_content(file_id, true);
                     self.push_file_tab_snapshot(file_id);
                     self.push_sidebar_snapshot();

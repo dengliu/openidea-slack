@@ -2324,7 +2324,14 @@ pub fn edit_canvas_change(
         "canvas_id": canvas_id,
         "changes": [Value::Object(change)],
     });
-    let _ = post_json(workspace_host, "canvases.edit", SECRET_USER_TOKEN, &body)?;
+    // Slack's `canvases.edit` rejects Desktop `xoxc-` tokens (`not_allowed_token_type`).
+    // When dual-credential OAuth `SECRET_USER_TOKEN` is present, call OAuth directly to avoid
+    // a wasted Desktop round-trip.
+    if host::secret_is_set(SECRET_USER_TOKEN) && host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+        let _ = post_json_with_secret(workspace_host, "canvases.edit", SECRET_USER_TOKEN, &body)?;
+    } else {
+        let _ = post_json(workspace_host, "canvases.edit", SECRET_USER_TOKEN, &body)?;
+    }
     Ok(())
 }
 

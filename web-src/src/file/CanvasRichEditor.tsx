@@ -32,6 +32,7 @@ import {
 } from "../shared/icons";
 import type { LinkedFileRef } from "../shared/types";
 import {
+  CanvasCallout,
   CanvasDatePillNode,
   CanvasEmojiNode,
   CanvasFileChipNode,
@@ -334,6 +335,7 @@ export function CanvasRichEditor({
         },
       }),
       CanvasSectionIdExtension,
+      CanvasCallout,
       CanvasFlexbox,
       CanvasFlexboxColumn,
       CanvasTable,

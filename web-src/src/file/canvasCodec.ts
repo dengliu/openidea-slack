@@ -99,6 +99,32 @@ export const CanvasSectionIdExtension = Extension.create({
 });
 
 // ---------------------------------------------------------------------------
+// Slack Canvas Callout container (`canvasCallout`)
+// ---------------------------------------------------------------------------
+
+export const CanvasCallout = TiptapNode.create({
+  name: "canvasCallout",
+  group: "block",
+  content: "block+",
+  defining: true,
+
+  parseHTML() {
+    return [{ tag: "div.canvas-callout" }, { tag: "div[data-canvas-callout]" }];
+  },
+
+  renderHTML({ HTMLAttributes }) {
+    return [
+      "div",
+      mergeAttributes(HTMLAttributes, {
+        class: "canvas-callout",
+        "data-canvas-callout": "true",
+      }),
+      0,
+    ];
+  },
+});
+
+// ---------------------------------------------------------------------------
 // Side-by-side Flexbox column layout nodes (`canvasFlexbox` / `canvasFlexboxColumn`)
 // ---------------------------------------------------------------------------
 
@@ -1347,6 +1373,22 @@ export function canvasHtmlToTipTapDoc(
           return [{ type: "canvasFlexbox", content: cols }];
         }
       }
+      // Slack's Quip HTML export emits callout boxes as bare `<div>` containers (no class or
+      // `data-section-style`) directly inside `.quip-canvas-content` / `<body>` whose first child
+      // is body content (`<p>`, `<ul>`, etc.) rather than a collapsible heading (`<h1>`/`<h2>`).
+      const parentCls = (el.parentElement?.getAttribute("class") ?? "").toLowerCase();
+      const parentTag = el.parentElement?.tagName.toLowerCase() ?? "";
+      const isTopLevelBareDiv =
+        tag === "div" &&
+        !cls.trim() &&
+        !el.hasAttribute("data-section-style") &&
+        (parentCls.includes("quip-canvas-content") || parentTag === "body");
+      const firstChildTag = el.firstElementChild?.tagName.toLowerCase() ?? "";
+      const isCalloutBox =
+        isTopLevelBareDiv &&
+        firstChildTag !== "" &&
+        !["h1", "h2", "h3", "h4"].includes(firstChildTag);
+
       // Quip checklist wrapper `<div data-section-style="7"><ul>...`
       const out: JSONContent[] = [];
       let inlineBuf: JSONContent[] = [];
@@ -1390,6 +1432,9 @@ export function canvasHtmlToTipTapDoc(
         }
       }
       flushDivInline();
+      if (isCalloutBox && out.length > 0) {
+        return [{ type: "canvasCallout", content: out }];
+      }
       return out;
     }
 
@@ -1841,6 +1886,12 @@ export function serializeCanvasBlock(node: JSONContent, indent = 0): string {
       return serializeListItem(node, "- ", indent);
     case "canvasTaskItem":
       return serializeListItem(node, node.attrs?.checked ? "- [x] " : "- [ ] ", indent);
+    case "canvasCallout": {
+      return (node.content ?? [])
+        .map((b) => serializeCanvasBlock(b, 0).trimEnd())
+        .filter((s) => s.trim().length > 0)
+        .join("\n\n");
+    }
     case "canvasFlexbox": {
       return (node.content ?? [])
         .map((col) =>
@@ -2067,6 +2118,24 @@ export function extractCanvasSections(doc: JSONContent): CanvasSectionSnapshot[]
       continue;
     }
 
+    if (block.type === "canvasCallout") {
+      for (const cb of block.content ?? []) {
+        if (
+          cb.type === "bulletList" ||
+          cb.type === "orderedList" ||
+          cb.type === "canvasTaskList"
+        ) {
+          walkList(cb);
+        } else {
+          const csid = cb.attrs?.sectionId ? String(cb.attrs.sectionId) : null;
+          if (csid) {
+            push(csid, "block", serializeCanvasBlock(cb, 0).trim());
+          }
+        }
+      }
+      continue;
+    }
+
     if (block.type === "canvasFlexbox") {
       for (const col of block.content ?? []) {
         for (const cb of col.content ?? []) {
@@ -2189,6 +2258,13 @@ export function computeCanvasEditPlan(
             }
           }
         }
+      }
+      return;
+    }
+
+    if (block.type === "canvasCallout") {
+      for (const cb of block.content ?? []) {
+        walkForInserts(cb);
       }
       return;
     }
