@@ -89,3 +89,26 @@ Under Slack's 2025+ rate-limit rules for non-Marketplace OAuth apps:
 | **#3 Two-phase micro-batch enrichment** | HTTP calls before first `TabSnapshot` render (busy channel) | 61 blocking calls | **1** (`conversations.history`) | **61× faster time-to-first-render** |
 | **#3 Two-phase micro-batch enrichment** | Max blocking HTTP calls in single Wasm turn (59 uncached assets) | 61 calls (risks 5s timeout) | **7 calls** (+ 14 deferred 4-call ticks) | **-88.5% blocking calls/turn** |
 | **#3 Negative caching** | Repeat HTTP calls for missing users/emojis on subsequent sync | 1 per sync (unbounded retries) | **0** (1-hour TTL) | **-100% repeat miss calls** |
+
+---
+
+## 5. Push-Notification & Socket Transport Options to Revisit
+
+### Why Native Slack Desktop Gets Socket Push While OAuth (`xoxp-`) Cannot
+
+The native Slack Desktop app is an Electron wrapper around Slack's web client and authenticates under the hood with an internal **`xoxc-` session token + `xoxd-` (`d`) cookie** stored in its local Chromium profile. That session pair unlocks Slack's private first-party WebSocket (`rtm.connect` → `wss-primary.slack.com`) and bulk read-state APIs (`client.counts`, `subscriptions.thread.getView`).
+
+By contrast, Slack retired `rtm.connect` for standard OAuth user/bot apps (`not_allowed_token_type`), leaving three viable push-notification architectures to revisit:
+
+| Option | Mechanism | Latency | Credentials / Admin Needs | Pros & Trade-Offs |
+| --- | --- | --- | --- | --- |
+| **Option 1 — Slack Desktop Session (`xoxc-` + `d` cookie) + `rtm.connect`** | Open outbound RTM WebSocket (`rtm.connect`) + reconcile with `client.counts` & `subscriptions.thread.getView` *(same pattern as `wee-slack`, `slackdump`, `slack-mirror`)* | **< 1s true push** (messages, edits, reactions, channel & thread read cursors) | User pastes (or extracts) `xoxc-` + `xoxd-` cookie; **zero admin approval** | Closest to native Slack Desktop parity; trade-off is reliance on undocumented internal endpoints and periodic session rotation on sign-out/expiry |
+| **Option 2 — BYO Personal Slack App with Socket Mode (`xapp-`)** | Official `apps.connections.open` outbound WebSocket (`wss-primary.slack.com`) with Events API subscriptions *(already wired as Tier 2 in `openidea-slack`)* | **< 1s true push** (`message.*`, `reaction_*`, `app_mention`) | App-Level Token (`xapp-`, `connections:write`) + workspace-installed app | Official, documented, works behind NAT without a public URL; trade-off is workspace admin approval on locked-down Enterprise Grid orgs and no user read-cursor events |
+| **Option 3 — Passive Local "Wake-Up Hint" from Slack Desktop Disk Cache** | Watch Slack Desktop's local Chromium IndexedDB / LevelDB writes (`~/Library/Application Support/Slack/IndexedDB`, read-only `fs.read:` already declared for section sync) as an event-driven trigger to immediately run a targeted OAuth delta fetch | **~2–5s event-driven** (limited by Electron LevelDB flush cadence) | **Zero extra tokens or admin approval** (reuses existing OAuth `xoxp-` token + local read-only watch) | No undocumented Slack network APIs and no `xoxc-` extraction; trade-off is lazy disk flush delay, dependence on having Slack Desktop running locally, and coarse change granularity (wake-up signal rather than raw event payloads) |
+
+### Suggested Evaluation Order Later
+
+1. **First check Option 2 (`xapp-` Socket Mode):** Zero additional code needed — if a workspace permits installing a personal Socket Mode app, pasting `slack_app_token` enables `< 1s` push immediately and cancels all polling timers.
+2. **If admin app installs are restricted and `< 1s` push is required:** Implement **Option 1** as an automatic fast path when `slack_cookie_d` (`xoxd-`) is configured (`rtm.connect` + `client.counts`), keeping the OAuth `xoxp-` path (Phases #1–#3) as the clean default.
+3. **If strict OAuth-only credentials are desired with Slack Desktop already running:** Prototype **Option 3** using OpenIDEA's `events.watch-paths` on Slack Desktop's IndexedDB directory to trigger immediate `poll_search_delta()` / visible-tab syncs on file writes while stretching idle polling even further.
+
