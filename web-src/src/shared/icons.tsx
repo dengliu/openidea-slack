@@ -522,3 +522,24 @@ export function MailIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function CloudDownloadIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path
+        d="M4.6 12.6H3.8a2.3 2.3 0 0 1-.4-4.56A3.6 3.6 0 0 1 10.4 6a2.8 2.8 0 0 1 2.1 5.45c-.3.1-.62.15-.95.15h-.35"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <path
+        d="M8 7.6v5.2M5.8 10.8L8 13l2.2-2.2"
+        stroke="currentColor"
+        strokeWidth="1.35"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </Svg>
+  );
+}

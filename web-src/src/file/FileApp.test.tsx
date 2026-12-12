@@ -558,5 +558,19 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     expect(pdfWrap).toBeInTheDocument();
     expect(document.querySelector("iframe")).toBeNull();
     expect(screen.getByRole("toolbar", { name: "PDF viewer controls" })).toBeInTheDocument();
+
+    // Cloud-download button dispatches `downloadFile` and shows saved toast on `downloaded` event.
+    const downloadBtn = screen.getByRole("button", { name: "Download file" });
+    fireEvent.click(downloadBtn);
+    act(() => {
+      emit({
+        type: "downloaded",
+        path: "~/Downloads/many-clusters-one-gpu-pool-kubecon-cloudnativecon.pdf",
+        filename: "many-clusters-one-gpu-pool-kubecon-cloudnativecon.pdf",
+      });
+    });
+    expect(
+      screen.getByText("Saved many-clusters-one-gpu-pool-kubecon-cloudnativecon.pdf"),
+    ).toBeInTheDocument();
   });
 });

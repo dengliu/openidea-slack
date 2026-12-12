@@ -157,6 +157,9 @@ pub enum SidebarCommand {
         #[serde(default)]
         split: bool,
     },
+    DownloadFile {
+        file_id: String,
+    },
     ToggleStarFile {
         file_id: String,
     },
@@ -272,6 +275,12 @@ pub enum TabCommand {
         #[serde(default)]
         split: bool,
     },
+    DownloadFile {
+        #[serde(default)]
+        file_id: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+    },
     OpenInSlack {
         url: Option<String>,
     },
@@ -322,6 +331,7 @@ pub enum FileTabCommand {
         #[serde(default)]
         split: bool,
     },
+    DownloadFile,
     SearchMentions {
         /// `"user"` for `@` mentions or `"channel"` for `#` mentions.
         kind: String,
@@ -355,6 +365,10 @@ pub enum FileTabOutbound {
         channels: Vec<crate::model::CanvasChannelOption>,
     },
     Saved,
+    Downloaded {
+        path: String,
+        filename: String,
+    },
     Error {
         message: String,
     },

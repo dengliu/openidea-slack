@@ -2443,6 +2443,9 @@ function MessageRow({
                 onOpenFile={(fileId, u) =>
                   send({ op: "openFile", fileId, url: u ?? null, split: true })
                 }
+                onDownloadFile={(fileId, u) =>
+                  send({ op: "downloadFile", fileId, url: u ?? null })
+                }
                 onConnectProvider={(provider, u) =>
                   send({ op: "connectProvider", provider, url: u, messageTs: msg.ts })
                 }

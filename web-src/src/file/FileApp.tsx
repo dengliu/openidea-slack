@@ -11,6 +11,7 @@ import {
 import {
   CanvasIcon,
   CheckIcon,
+  CloudDownloadIcon,
   CodeIcon,
   CopyTextIcon,
   ExternalLinkIcon,
@@ -120,6 +121,7 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   const [liveOutline, setLiveOutline] = useState<LiveOutlineItem[] | null>(null);
   const [remoteMentionResults, setRemoteMentionResults] = useState<RemoteMentionResults | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [downloading, setDownloading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [assembledMedia, setAssembledMedia] = useState<{
     transferId: string;
@@ -184,6 +186,8 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
           chunkIndex?: number;
           totalChunks?: number;
           data?: string;
+          filename?: string;
+          path?: string;
         };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
@@ -262,10 +266,15 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
             setToast("Saved");
             window.setTimeout(() => setToast(null), 1800);
           }
+        } else if (msg.type === "downloaded") {
+          setDownloading(false);
+          setToast(msg.filename ? `Saved ${msg.filename}` : "Downloaded");
+          window.setTimeout(() => setToast(null), 2600);
         } else if (msg.type === "error" && msg.message) {
           savingRef.current = false;
           queuedPlanRef.current = null;
           setSaving(false);
+          setDownloading(false);
           setErrorMsg(msg.message);
         }
       } catch {
@@ -651,6 +660,20 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
           <button
             type="button"
             className="icon-btn"
+            aria-label="Download file"
+            title={file.isCanvas ? "Download as Markdown to ~/Downloads" : "Download to ~/Downloads"}
+            disabled={downloading}
+            onClick={() => {
+              setDownloading(true);
+              setErrorMsg(null);
+              send({ op: "downloadFile" });
+            }}
+          >
+            <CloudDownloadIcon size={14} />
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
             aria-label="Refresh file"
             title="Refresh"
             onClick={() => {
@@ -936,16 +959,31 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
               {file.previewText ||
                 `Preview is not available inline for ${file.prettyType} files (${sizeLabel || "external"}).`}
             </p>
-            {file.permalink && (
+            <div className="file-fallback-actions">
               <button
                 type="button"
                 className="btn primary"
-                onClick={() => send({ op: "openExternal", url: file.permalink })}
+                disabled={downloading}
+                onClick={() => {
+                  setDownloading(true);
+                  setErrorMsg(null);
+                  send({ op: "downloadFile" });
+                }}
               >
-                <ExternalLinkIcon size={13} />
-                <span>Open in Slack</span>
+                <CloudDownloadIcon size={14} />
+                <span>{downloading ? "Downloading…" : "Download"}</span>
               </button>
-            )}
+              {file.permalink && (
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => send({ op: "openExternal", url: file.permalink })}
+                >
+                  <ExternalLinkIcon size={13} />
+                  <span>Open in Slack</span>
+                </button>
+              )}
+            </div>
           </div>
         )}
       </div>

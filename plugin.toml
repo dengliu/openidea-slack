@@ -45,6 +45,8 @@ optional = [
     "fs.read:~/.config/Slack/Local Storage/leveldb",
     "fs.read:~/Library/Application Support/Slack/Cookies",
     "fs.read:~/.config/Slack/Cookies",
+    "fs.read:~/Downloads",
+    "fs.write:~/Downloads",
     "process:security",
     "net:wss-primary.slack.com",
     "net:wss-backup.slack.com",
