@@ -185,6 +185,8 @@ pub struct SlackState {
     pub files_loaded_page: u32,
     pub files_has_more: bool,
     pub files_exhausted: bool,
+    /// Last epoch second `files.favorites.list` was synced from Slack (throttles background sync).
+    pub last_favorites_sync_sec: i64,
     pub file_contents: BTreeMap<String, CachedFileContent>,
     pub custom_emoji_urls: BTreeMap<String, String>,
     pub custom_emoji_data_urls: BTreeMap<String, String>,
@@ -1826,17 +1828,41 @@ impl SlackState {
         }
     }
 
-    pub fn toggle_file_star(&mut self, file_id: &str) -> bool {
-        let starred = if self.persisted.starred_file_ids.remove(file_id) {
-            false
+    pub fn set_file_starred(&mut self, file_id: &str, starred: bool) -> bool {
+        let changed = if starred {
+            self.persisted.starred_file_ids.insert(file_id.to_owned())
         } else {
-            self.persisted.starred_file_ids.insert(file_id.to_owned());
-            true
+            self.persisted.starred_file_ids.remove(file_id)
         };
-        if let Some(f) = self.persisted.files.get_mut(file_id) {
+        let mut file_changed = false;
+        if let Some(f) = self.persisted.files.get_mut(file_id)
+            && f.is_starred != starred
+        {
             f.is_starred = starred;
+            file_changed = true;
         }
-        starred
+        changed || file_changed
+    }
+
+    pub fn toggle_file_star(&mut self, file_id: &str) -> bool {
+        let next = !self.persisted.starred_file_ids.contains(file_id);
+        self.set_file_starred(file_id, next);
+        next
+    }
+
+    /// Replaces `starred_file_ids` with the authoritative favorite set from Slack's
+    /// `files.favorites.list` and updates `is_starred` on all cached files.
+    pub fn apply_remote_file_favorites(&mut self, starred_ids: BTreeSet<String>) -> bool {
+        let mut changed = self.persisted.starred_file_ids != starred_ids;
+        self.persisted.starred_file_ids = starred_ids;
+        for f in self.persisted.files.values_mut() {
+            let should_star = self.persisted.starred_file_ids.contains(&f.id);
+            if f.is_starred != should_star {
+                f.is_starred = should_star;
+                changed = true;
+            }
+        }
+        changed
     }
 
     pub fn sorted_files(&self) -> Vec<SlackFile> {

@@ -2404,6 +2404,72 @@ pub fn fetch_slack_asset_data_url(url: &str) -> Option<String> {
     ))
 }
 
+/// Fetches the authenticated user's starred/favorited File & Canvas IDs via Slack Desktop's
+/// `files.favorites.list` (`type=all`) so OpenIDEA stays in sync with native Slack stars.
+pub fn list_file_favorites(
+    workspace_host: Option<&str>,
+) -> Result<std::collections::BTreeSet<String>, SlackApiError> {
+    if !should_prefer_desktop_for(SECRET_USER_TOKEN) {
+        return Err(SlackApiError::Api("desktop_session_required".into()));
+    }
+    let v = post_form_with_secret_timeout(
+        workspace_host,
+        "files.favorites.list",
+        SECRET_DESKTOP_TOKEN,
+        &[("type", "all")],
+        4_000,
+    )?;
+    let mut ids = std::collections::BTreeSet::new();
+    if let Some(arr) = v["file_ids"].as_array() {
+        for item in arr {
+            if let Some(fid) = item.as_str().filter(|s| !s.is_empty()) {
+                ids.insert(fid.to_owned());
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// Stars (`starred = true`) or unstars (`starred = false`) a Slack File or Canvas via native
+/// Slack Desktop's `files.favorites.add` / `files.favorites.remove` (`file_id=F...`).
+/// Keeps local starring working silently when no Desktop `xoxc-` session is active (since Slack
+/// retired public OAuth file starring).
+pub fn set_file_favorite(
+    workspace_host: Option<&str>,
+    file_id: &str,
+    starred: bool,
+) -> Result<(), SlackApiError> {
+    if !should_prefer_desktop_for(SECRET_USER_TOKEN) {
+        return Ok(());
+    }
+    let method = if starred {
+        "files.favorites.add"
+    } else {
+        "files.favorites.remove"
+    };
+    let res = post_form_with_secret_timeout(
+        workspace_host,
+        method,
+        SECRET_DESKTOP_TOKEN,
+        &[("file_id", file_id)],
+        5_000,
+    );
+    match res {
+        Ok(_) => Ok(()),
+        Err(ref err)
+            if matches!(
+                err.api_code(),
+                Some(
+                    "already_starred" | "not_starred" | "already_in_favorites" | "not_in_favorites"
+                )
+            ) =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Registers this session as an active viewer of a Slack Canvas (`files.open`), subscribing
 /// the RTM WebSocket gateway to live `document_update` push events for that Canvas.
 pub fn open_canvas_viewer(
