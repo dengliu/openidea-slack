@@ -184,6 +184,7 @@ pub struct SlackState {
     pub pending_canvas_sync_ids: BTreeSet<String>,
     pub files_loaded_page: u32,
     pub files_has_more: bool,
+    pub files_exhausted: bool,
     pub file_contents: BTreeMap<String, CachedFileContent>,
     pub custom_emoji_urls: BTreeMap<String, String>,
     pub custom_emoji_data_urls: BTreeMap<String, String>,
@@ -1736,11 +1737,12 @@ impl SlackState {
             dms,
             files: self.sorted_files(),
             files_total_count: self.persisted.files_total_count,
-            files_has_more: self.files_has_more
-                || self
-                    .persisted
-                    .files_total_count
-                    .is_some_and(|tot| tot > self.persisted.files.len() as u64),
+            files_has_more: !self.files_exhausted
+                && (self.files_has_more
+                    || self
+                        .persisted
+                        .files_total_count
+                        .is_some_and(|tot| tot > self.persisted.files.len() as u64)),
             recent_file_ids: self.persisted.recent_file_ids.clone(),
             files_missing_scope: self.persisted.files_missing_scope.clone(),
             custom_emojis: self.custom_emoji_data_urls.clone(),
@@ -1794,9 +1796,9 @@ impl SlackState {
             }
             self.persisted.files.insert(f.id.clone(), f);
         }
-        // Cap catalog to 300 newest/starred files so persisted state stays compact
-        // while keeping paged "Load more files" batches intact.
-        if self.persisted.files.len() > 300 {
+        // Cap catalog to 600 newest/starred files so infinite-scroll pages stay intact
+        // while keeping persisted state bounded.
+        if self.persisted.files.len() > 600 {
             let mut ranked: Vec<(String, bool, i64)> = self
                 .persisted
                 .files
@@ -1810,7 +1812,7 @@ impl SlackState {
                 })
                 .collect();
             ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-            let keep: BTreeSet<String> = ranked.into_iter().take(300).map(|x| x.0).collect();
+            let keep: BTreeSet<String> = ranked.into_iter().take(600).map(|x| x.0).collect();
             self.persisted.files.retain(|k, _| keep.contains(k));
         }
     }

@@ -686,4 +686,83 @@ describe("SidebarApp", () => {
       split: false,
     });
   });
+
+  it("uses infinite scroll in Files hub without a Load more files button and deduplicates in-flight loads", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          demoMode: false,
+          syncMode: "desktopRtm",
+          filesTotalCount: 500,
+          filesHasMore: true,
+          files: [
+            {
+              id: "F_1",
+              title: "Storage Design",
+              name: "storage.canvas",
+              filetype: "quip",
+              prettyType: "Canvas",
+              mimetype: "application/vnd.slack-docs",
+              size: 1024,
+              userId: "U_ME",
+              authorName: "Deng Liu",
+              created: 1765900000,
+              updated: 1765905000,
+              kind: "canvas",
+              isCanvas: true,
+              isStarred: false,
+            },
+          ],
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Files/ }));
+    expect(screen.queryByRole("button", { name: "Load more files" })).not.toBeInTheDocument();
+
+    const tree = screen.getByRole("tree", { name: "Slack files and canvases" });
+    Object.defineProperty(tree, "scrollHeight", { value: 600, configurable: true });
+    Object.defineProperty(tree, "clientHeight", { value: 300, configurable: true });
+    Object.defineProperty(tree, "scrollTop", { value: 260, configurable: true });
+
+    // Scrolling near the bottom automatically dispatches `loadMoreFiles` once while in-flight.
+    fireEvent.scroll(tree);
+    fireEvent.scroll(tree);
+    expect(posted.filter((m) => (m as { op?: string }).op === "loadMoreFiles")).toHaveLength(1);
+    expect(screen.getByText("Loading more files…")).toBeInTheDocument();
+
+    // When the next state snapshot arrives with `filesHasMore: false`, loading clears and no more requests fire.
+    emit({
+      type: "state",
+      snapshot: demoSnapshot({
+        demoMode: false,
+        syncMode: "desktopRtm",
+        filesTotalCount: 500,
+        filesHasMore: false,
+        files: [
+          {
+            id: "F_1",
+            title: "Storage Design",
+            name: "storage.canvas",
+            filetype: "quip",
+            prettyType: "Canvas",
+            mimetype: "application/vnd.slack-docs",
+            size: 1024,
+            userId: "U_ME",
+            authorName: "Deng Liu",
+            created: 1765900000,
+            updated: 1765905000,
+            kind: "canvas",
+            isCanvas: true,
+            isStarred: false,
+          },
+        ],
+      }),
+    });
+    expect(screen.queryByText("Loading more files…")).not.toBeInTheDocument();
+    fireEvent.scroll(tree);
+    expect(posted.filter((m) => (m as { op?: string }).op === "loadMoreFiles")).toHaveLength(1);
+  });
 });
