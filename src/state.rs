@@ -1216,6 +1216,7 @@ impl SlackState {
             EnrichItem::UserInfo(uid) => {
                 if uid.is_empty()
                     || uid == "unknown"
+                    || uid == "USLACKBOT"
                     || self.is_negatively_cached_user(uid, now_sec)
                     || self
                         .persisted
@@ -1739,6 +1740,12 @@ impl SlackState {
                 f.is_starred = true;
             }
             if let Some(prev) = self.persisted.files.get(&f.id) {
+                if (f.author_name.is_empty() || f.author_name == f.user_id)
+                    && !prev.author_name.is_empty()
+                    && prev.author_name != prev.user_id
+                {
+                    f.author_name = prev.author_name.clone();
+                }
                 if f.last_viewed_at.is_none() {
                     f.last_viewed_at = prev.last_viewed_at;
                 }
@@ -1772,8 +1779,9 @@ impl SlackState {
             }
             self.persisted.files.insert(f.id.clone(), f);
         }
-        // Cap catalog to 150 newest/starred files so persisted state stays compact.
-        if self.persisted.files.len() > 150 {
+        // Cap catalog to 300 newest/starred files so persisted state stays compact
+        // while keeping paged "Load more files" batches intact.
+        if self.persisted.files.len() > 300 {
             let mut ranked: Vec<(String, bool, i64)> = self
                 .persisted
                 .files
@@ -1787,7 +1795,7 @@ impl SlackState {
                 })
                 .collect();
             ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
-            let keep: BTreeSet<String> = ranked.into_iter().take(150).map(|x| x.0).collect();
+            let keep: BTreeSet<String> = ranked.into_iter().take(300).map(|x| x.0).collect();
             self.persisted.files.retain(|k, _| keep.contains(k));
         }
     }

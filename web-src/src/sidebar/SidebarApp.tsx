@@ -1026,13 +1026,21 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
               remoteFileSearch.filter === fileFilter
                 ? remoteFileSearch.files.filter(matchesFilter)
                 : [];
+            const fileById = new Map(allFiles.map((f) => [f.id, f]));
             // Merge Slack backend relevance-ranked results first, followed by any local-only matches.
+            // Overlay fresher authorName/isStarred from snapshot.files so background author
+            // enrichment updates live search hits automatically without re-querying.
             const filteredFiles: SlackFile[] = [];
             const seenIds = new Set<string>();
             for (const f of remoteHits) {
               if (!seenIds.has(f.id)) {
                 seenIds.add(f.id);
-                filteredFiles.push(f);
+                const fresh = fileById.get(f.id);
+                filteredFiles.push(
+                  fresh && fresh.authorName && fresh.authorName !== fresh.userId
+                    ? { ...f, authorName: fresh.authorName, isStarred: fresh.isStarred }
+                    : f,
+                );
               }
             }
             for (const f of localFiltered) {
@@ -1042,7 +1050,6 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
               }
             }
 
-            const fileById = new Map(allFiles.map((f) => [f.id, f]));
             const recentFiles = !q && fileFilter === "all"
               ? recentIds
                   .map((id) => fileById.get(id))

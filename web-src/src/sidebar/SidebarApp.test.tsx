@@ -605,6 +605,76 @@ describe("SidebarApp", () => {
     expect(marks.length).toBeGreaterThanOrEqual(2);
     expect(marks[0]?.textContent?.toLowerCase()).toBe("storage");
 
+    // When a remote hit initially arrives with a raw user ID and a later snapshot resolves it,
+    // the visible search hit updates to the resolved display name without re-querying!
+    emit({
+      type: "fileSearchResults",
+      query: "storage",
+      filter: "all",
+      files: [
+        {
+          id: "F_REMOTE_1",
+          title: "HPC Storage Canvas.",
+          name: "hpc-storage.canvas",
+          filetype: "quip",
+          prettyType: "Canvas",
+          mimetype: "application/vnd.slack-docs",
+          size: 4096,
+          userId: "U0BPW570DK5",
+          authorName: "U0BPW570DK5",
+          created: 1765900000,
+          updated: 1765906000,
+          kind: "canvas",
+          isCanvas: true,
+          isStarred: false,
+        },
+        {
+          id: "F_REMOTE_2",
+          title: "RFC : Storage Governance",
+          name: "rfc-storage.canvas",
+          filetype: "quip",
+          prettyType: "Canvas",
+          mimetype: "application/vnd.slack-docs",
+          size: 2048,
+          userId: "U_ALEX",
+          authorName: "Alex Rivera",
+          created: 1765900000,
+          updated: 1765904000,
+          kind: "canvas",
+          isCanvas: true,
+          isStarred: false,
+        },
+      ],
+    });
+    expect(screen.getByText("U0BPW570DK5", { exact: false })).toBeInTheDocument();
+    emit({
+      type: "state",
+      snapshot: demoSnapshot({
+        demoMode: false,
+        syncMode: "desktopRtm",
+        files: [
+          {
+            id: "F_REMOTE_1",
+            title: "HPC Storage Canvas.",
+            name: "hpc-storage.canvas",
+            filetype: "quip",
+            prettyType: "Canvas",
+            mimetype: "application/vnd.slack-docs",
+            size: 4096,
+            userId: "U0BPW570DK5",
+            authorName: "Jane Doe",
+            created: 1765900000,
+            updated: 1765906000,
+            kind: "canvas",
+            isCanvas: true,
+            isStarred: false,
+          },
+        ],
+      }),
+    });
+    expect(screen.getByText("Jane Doe", { exact: false })).toBeInTheDocument();
+    expect(screen.queryByText("U0BPW570DK5", { exact: false })).not.toBeInTheDocument();
+
     // ArrowDown twice selects the second remote Canvas ("RFC : Storage Governance"), Enter opens it!
     fireEvent.keyDown(input, { key: "ArrowDown" });
     fireEvent.keyDown(input, { key: "ArrowDown" });

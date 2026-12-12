@@ -1482,6 +1482,12 @@ impl SlackPlugin {
                                     }
                                 }
                             }
+                            // Backfill display name on already-cached Files & Canvases.
+                            for f in self.state.persisted.files.values_mut() {
+                                if f.user_id == uid {
+                                    f.author_name = display_name.clone();
+                                }
+                            }
                             if has_avatar && !self.state.avatar_cache.contains_key(&uid) {
                                 let dirty_sample = self
                                     .state
@@ -6176,14 +6182,25 @@ impl SlackPlugin {
             self.state.upsert_files(collected);
         }
 
-        // Lazily resolve up to 8 unknown file author user IDs so the Files hub stays fast.
+        // Lazily resolve up to 8 unknown file author user IDs synchronously for immediate display,
+        // and enqueue all remaining unresolved file authors onto `TIMER_ENRICH_DRAIN` so no raw
+        // `U0...` IDs remain in the Files hub.
         let author_ids: Vec<String> = self
             .state
             .persisted
             .files
             .values()
             .map(|f| f.user_id.clone())
-            .filter(|uid| !uid.is_empty() && !self.state.persisted.users.contains_key(uid))
+            .filter(|uid| {
+                !uid.is_empty()
+                    && uid != "USLACKBOT"
+                    && self
+                        .state
+                        .persisted
+                        .users
+                        .get(uid)
+                        .is_none_or(|u| u.display_name.is_empty() || u.display_name == *uid)
+            })
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .take(8)
@@ -6193,11 +6210,7 @@ impl SlackPlugin {
                 self.state.persisted.users.insert(uid, profile);
             }
         }
-        for f in self.state.persisted.files.values_mut() {
-            if let Some(u) = self.state.persisted.users.get(&f.user_id) {
-                f.author_name = u.display_name.clone();
-            }
-        }
+        self.backfill_and_enqueue_file_authors();
 
         // Hydrate custom workspace emojis referenced in file titles (e.g. `:slack:`, `:linear:`, `:claude:`, `:mai:`).
         let mut title_blob = String::new();
@@ -6209,6 +6222,39 @@ impl SlackPlugin {
         self.hydrate_custom_emojis(title_emojis, 8);
 
         self.state.save();
+    }
+
+    /// Backfills already-cached user display names onto `persisted.files` and enqueues any
+    /// remaining unresolved file author `U...` IDs onto the non-blocking `TIMER_ENRICH_DRAIN`
+    /// micro-batch queue so raw user IDs resolve cleanly in the background.
+    fn backfill_and_enqueue_file_authors(&mut self) {
+        let now_sec = Self::now_epoch_sec();
+        let mut missing_uids = std::collections::BTreeSet::new();
+        for f in self.state.persisted.files.values_mut() {
+            if let Some(u) = self.state.persisted.users.get(&f.user_id)
+                && !u.display_name.is_empty()
+                && u.display_name != f.user_id
+            {
+                f.author_name = u.display_name.clone();
+            } else if !f.user_id.is_empty()
+                && f.user_id != "USLACKBOT"
+                && (f.author_name.is_empty() || f.author_name == f.user_id)
+            {
+                missing_uids.insert(f.user_id.clone());
+            }
+        }
+        let mut queued_any = false;
+        for uid in missing_uids {
+            if self
+                .state
+                .enqueue_enrich(crate::state::EnrichItem::UserInfo(uid), "", now_sec)
+            {
+                queued_any = true;
+            }
+        }
+        if queued_any && !self.state.enrich_queue.is_empty() {
+            let _ = host::schedule(TIMER_ENRICH_DRAIN, ENRICH_DRAIN_INTERVAL_MS);
+        }
     }
 
     /// Loads the next page of workspace Files & Canvases (`page = files_loaded_page + 1`).
@@ -6238,6 +6284,7 @@ impl SlackPlugin {
             self.state.files_has_more = items.len() >= 50;
             if !items.is_empty() {
                 self.state.upsert_files(items);
+                self.backfill_and_enqueue_file_authors();
                 self.state.save();
             }
             return;
@@ -6260,6 +6307,7 @@ impl SlackPlugin {
             self.state.files_has_more = items.len() >= 50;
             if !items.is_empty() {
                 self.state.upsert_files(items);
+                self.backfill_and_enqueue_file_authors();
                 self.state.save();
             }
         } else {
@@ -6352,6 +6400,7 @@ impl SlackPlugin {
             let title_emojis = slack_files::extract_custom_emoji_names(&title_blob);
             self.hydrate_custom_emojis(title_emojis, 8);
             self.state.upsert_files(found.clone());
+            self.backfill_and_enqueue_file_authors();
             self.state.save();
             // Refresh sidebar snapshot custom emojis if any new emoji was hydrated.
             self.push_sidebar_snapshot();

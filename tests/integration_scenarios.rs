@@ -7278,3 +7278,214 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
 
     slack_api::set_desktop_api_preferred(false);
 }
+
+#[test]
+fn scenario_40_file_author_background_enrichment_and_pagination_cap() {
+    use openidea_plugin_dengliu_slack::model::{SlackFile, SlackFileKind};
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-file-authors");
+    host.set_secret("slack_desktop_token", "xoxc-file-authors");
+    host.set_secret("slack_cookie_d", "xoxd-file-authors");
+    slack_api::set_desktop_api_preferred(true);
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "channels": []})));
+        }
+        if req.url.contains("/search.modules.files") {
+            let body_str = req
+                .body
+                .as_deref()
+                .map(String::from_utf8_lossy)
+                .unwrap_or_default();
+            // Return 12 distinct unknown authors + 1 item with embedded `user_profile.display_name`.
+            let mut items: Vec<Value> = (1..=12)
+                .map(|i| {
+                    serde_json::json!({
+                        "id": format!("F_AUTH_{i:02}"),
+                        "title": format!("Canvas #{i:02}"),
+                        "name": format!("canvas-{i:02}.canvas"),
+                        "filetype": "quip",
+                        "mimetype": "application/vnd.slack-docs",
+                        "pretty_type": "Canvas",
+                        "user": format!("U_AUTH_{i:02}"),
+                        "created": 1765900000 + i,
+                        "updated": 1765900000 + i
+                    })
+                })
+                .collect();
+            if !body_str.contains("query=type%3Aquip") {
+                items.push(serde_json::json!({
+                    "id": "F_EMBEDDED_PROFILE",
+                    "title": "Embedded Profile Canvas",
+                    "name": "embedded.canvas",
+                    "filetype": "quip",
+                    "mimetype": "application/vnd.slack-docs",
+                    "pretty_type": "Canvas",
+                    "user": "U_EMBEDDED",
+                    "user_profile": { "display_name": "Embedded Author" },
+                    "created": 1765900100,
+                    "updated": 1765900100
+                }));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "pagination": {"total_count": 250, "page": 1, "per_page": 50},
+                "items": items
+            })));
+        }
+        if req.url.contains("/users.info") {
+            let uid = req
+                .url
+                .split("user=")
+                .nth(1)
+                .unwrap_or("")
+                .split('&')
+                .next()
+                .unwrap_or("");
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": uid,
+                    "name": uid.to_ascii_lowercase(),
+                    "profile": {
+                        "display_name": format!("Author {uid}"),
+                        "real_name": format!("Author {uid}")
+                    }
+                }
+            })));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"refreshFiles"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+
+    // Embedded `user_profile.display_name` is used immediately without a `users.info` call.
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .files
+            .get("F_EMBEDDED_PROFILE")
+            .unwrap()
+            .author_name,
+        "Embedded Author"
+    );
+
+    // Remaining authors beyond the 8 synchronous lookups are queued for background enrichment.
+    assert!(
+        !plugin.state.enrich_queue.is_empty(),
+        "expected remaining file authors to be queued for background enrichment"
+    );
+
+    // Drain the background enrichment queue (matching `TIMER_ENRICH_DRAIN` ticks).
+    for _ in 0..4 {
+        if plugin.state.enrich_queue.is_empty() {
+            break;
+        }
+        plugin.drain_enrichment_batch(3);
+    }
+    assert!(plugin.state.enrich_queue.is_empty());
+
+    // Every single file now shows a resolved display name instead of a raw `U_AUTH_...` ID!
+    for i in 1..=12 {
+        let fid = format!("F_AUTH_{i:02}");
+        let expected = format!("Author U_AUTH_{i:02}");
+        assert_eq!(
+            plugin.state.persisted.files.get(&fid).unwrap().author_name,
+            expected,
+            "file {fid} should have its author display name resolved"
+        );
+    }
+
+    // Re-upserting with a raw user ID preserves the already-resolved author name,
+    // and `upsert_files` retains up to 300 paged files without truncating back to 150.
+    let mut batch = Vec::new();
+    for i in 1..=220 {
+        batch.push(SlackFile {
+            id: format!("F_BULK_{i:03}"),
+            title: format!("Bulk {i:03}"),
+            name: format!("bulk-{i:03}.pdf"),
+            filetype: "pdf".into(),
+            pretty_type: "PDF".into(),
+            mimetype: "application/pdf".into(),
+            size: 100,
+            user_id: "U_AUTH_01".into(),
+            author_name: "U_AUTH_01".into(),
+            created: 1765000000 + i,
+            updated: 1765000000 + i,
+            url_private: None,
+            url_private_download: None,
+            permalink: None,
+            preview_text: None,
+            channels: Vec::new(),
+            kind: SlackFileKind::Pdf,
+            is_canvas: false,
+            is_starred: false,
+            last_viewed_at: None,
+            read_time_min: None,
+            editable: None,
+            non_owner_editable: None,
+            access: None,
+            org_access: None,
+            editors: Vec::new(),
+            header_image_url: None,
+        });
+    }
+    plugin.state.upsert_files(batch);
+    assert!(
+        plugin.state.persisted.files.len() >= 220,
+        "expected paged files above 150 to be retained (got {})",
+        plugin.state.persisted.files.len()
+    );
+    let stale_update = SlackFile {
+        author_name: "U_AUTH_01".into(),
+        ..plugin
+            .state
+            .persisted
+            .files
+            .get("F_AUTH_01")
+            .unwrap()
+            .clone()
+    };
+    plugin.state.upsert_files(vec![stale_update]);
+    assert_eq!(
+        plugin
+            .state
+            .persisted
+            .files
+            .get("F_AUTH_01")
+            .unwrap()
+            .author_name,
+        "Author U_AUTH_01"
+    );
+
+    slack_api::set_desktop_api_preferred(false);
+}
