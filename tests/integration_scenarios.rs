@@ -8657,6 +8657,128 @@ fn scenario_45_native_files_filters_query_and_entity_search() {
         "expected OAuth search.files fallback to succeed seamlessly without team_is_restricted error"
     );
 
+    // 4. Snippets-only browse (`type:snippets` without `type:quip` and empty search text) must
+    //    coerce `sort=last_engaged` -> `sort=timestamp&sort_dir=desc` so Slack's `search.modules.files`
+    //    does not ignore `type:snippets` and fall back to returning recently viewed Canvases.
+    assert!(slack_api::types_require_timestamp_sort(
+        &["snippets".into()]
+    ));
+    assert!(slack_api::types_require_timestamp_sort(&[
+        "snippets".into(),
+        "images".into()
+    ]));
+    assert!(!slack_api::types_require_timestamp_sort(&[
+        "snippets".into(),
+        "quip".into(),
+        "documents".into()
+    ]));
+    assert!(!slack_api::types_require_timestamp_sort(&[
+        "lists".into(),
+        "pdfs".into()
+    ]));
+
+    let host_snip = slack_host();
+    host_snip.set_secret("slack_user_token", "xoxp-snip");
+    host_snip.set_secret("slack_desktop_token", "xoxc-snip");
+    host_snip.set_secret("slack_cookie_d", "xoxd-snip");
+    slack_api::set_desktop_api_preferred(true);
+
+    let captured_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let cb_snip = captured_bodies.clone();
+    host_snip.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/search.modules.files") {
+            let body_str = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[])).to_string();
+            cb_snip.lock().unwrap().push(body_str);
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "pagination": {"total_count": 1, "page": 1, "page_count": 1},
+                "items": [{
+                    "id": "F_SNIP_1",
+                    "title": "deploy.sh",
+                    "name": "deploy.sh",
+                    "filetype": "shell",
+                    "mode": "snippet",
+                    "pretty_type": "Shell",
+                    "mimetype": "text/plain",
+                    "user": "U_ME",
+                    "created": 1765900000,
+                    "updated": 1765905000
+                }]
+            })));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin_snip = SlackPlugin::default();
+    plugin_snip.activate(&Context::default()).unwrap();
+    let inv_snip = host_snip.invocation();
+    plugin_snip.state.desktop_org_token_checked = true;
+
+    plugin_snip
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "queryFiles",
+                    "query": "",
+                    "scope": "all",
+                    "types": ["snippets"],
+                    "sort": "last_engaged",
+                    "page": 1,
+                    "requestId": 11
+                })
+                .to_string(),
+            ),
+            &inv_snip,
+        )
+        .unwrap();
+
+    // Also verify empty query + all types (`types: []`) keeps `sort=last_engaged` and sends `browse=standard`.
+    plugin_snip
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "queryFiles",
+                    "query": "",
+                    "scope": "all",
+                    "types": [],
+                    "sort": "last_engaged",
+                    "page": 1,
+                    "requestId": 12
+                })
+                .to_string(),
+            ),
+            &inv_snip,
+        )
+        .unwrap();
+
+    let bodies = captured_bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2, "bodies={bodies:?}");
+    assert!(
+        bodies[0].contains("query=type%3Asnippets")
+            && bodies[0].contains("sort=timestamp")
+            && bodies[0].contains("sort_dir=desc")
+            && !bodies[0].contains("sort=last_engaged"),
+        "expected snippets-only browse to coerce sort to timestamp desc, got: {}",
+        bodies[0]
+    );
+    assert!(
+        bodies[1].contains("sort=last_engaged") && bodies[1].contains("browse=standard"),
+        "expected all-types empty-query browse to preserve last_engaged with browse=standard, got: {}",
+        bodies[1]
+    );
+
     slack_api::set_desktop_api_preferred(false);
 }
 

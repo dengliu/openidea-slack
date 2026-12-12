@@ -915,4 +915,88 @@ describe("SidebarApp", () => {
     await user.click(screen.getByRole("button", { name: "Filter by (2 active)" }));
     expect(screen.queryByLabelText("From")).not.toBeInTheDocument();
   });
+
+  it("auto-switches Sort to Last updated and hides Recently viewed when selecting only Snippets", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          demoMode: false,
+          syncMode: "desktopRtm",
+          files: [
+            {
+              id: "F_CANVAS",
+              title: "Onboarding guide",
+              name: "onboarding.canvas",
+              filetype: "quip",
+              prettyType: "Canvas",
+              mimetype: "application/vnd.slack-docs",
+              size: 1024,
+              userId: "U_A",
+              authorName: "Alice",
+              created: 1765900000,
+              updated: 1765905000,
+              kind: "canvas",
+              isCanvas: true,
+              isStarred: false,
+            },
+          ],
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Files/ }));
+    expect(screen.getByRole("button", { name: /Sort files: Recently viewed/ })).toBeInTheDocument();
+
+    // Open Types dropdown, enable Snippets, and uncheck all 7 default types so ONLY Snippets is checked.
+    await user.click(screen.getByRole("button", { name: /Filter by file types: 7 Types/ }));
+    await user.click(screen.getByRole("menuitemcheckbox", { name: "Snippets" }));
+    for (const lbl of [
+      "Lists",
+      "Canvases and Documents",
+      "Spreadsheets",
+      "Presentations",
+      "PDFs",
+      "Surfaces",
+      "Skill Sets",
+    ]) {
+      await user.click(screen.getByRole("menuitemcheckbox", { name: lbl }));
+    }
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Button shows Snippets, Sort auto-switched to Last updated, and Recently viewed is hidden.
+    expect(screen.getByRole("button", { name: /Filter by file types: Snippets/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Sort files: Last updated/ })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /Sort files: Last updated/ }));
+    expect(screen.queryByRole("menuitemradio", { name: "Recently viewed" })).not.toBeInTheDocument();
+    expect(screen.getByRole("menuitemradio", { name: "Last updated" })).toBeInTheDocument();
+    // Close sort dropdown by clicking Last updated.
+    await user.click(screen.getByRole("menuitemradio", { name: "Last updated" }));
+
+    // Backend queryFiles for snippets-only MUST use sort: "timestamp" (never "last_engaged").
+    const snippetsOnlyQueries = posted.filter(
+      (m): m is Record<string, unknown> =>
+        (m as { op?: string }).op === "queryFiles" &&
+        Array.isArray((m as { types?: unknown }).types) &&
+        ((m as { types: string[] }).types).length === 1 &&
+        ((m as { types: string[] }).types)[0] === "snippets",
+    );
+    expect(snippetsOnlyQueries.length).toBeGreaterThan(0);
+    for (const q of snippetsOnlyQueries) {
+      expect(q.sort).toBe("timestamp");
+    }
+
+    // Typing and clearing a search query while only Snippets is selected stays on Last updated (not Recently viewed).
+    const searchInput = screen.getByPlaceholderText(/Search files/i);
+    await user.type(searchInput, "rs");
+    expect(screen.getByRole("button", { name: /Sort files: Most relevant/ })).toBeInTheDocument();
+    await user.clear(searchInput);
+    expect(screen.getByRole("button", { name: /Sort files: Last updated/ })).toBeInTheDocument();
+
+    // Resetting back to Default (7) restores Sort to Recently viewed.
+    await user.click(screen.getByRole("button", { name: /Filter by file types: Snippets/ }));
+    await user.click(screen.getByRole("button", { name: "Default (7)" }));
+    expect(screen.getByRole("button", { name: /Sort files: Recently viewed/ })).toBeInTheDocument();
+  });
 });

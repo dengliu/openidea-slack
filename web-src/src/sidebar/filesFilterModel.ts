@@ -411,24 +411,76 @@ export function isDefaultFilesBrowseState(state: FilesFilterState): boolean {
   );
 }
 
+/**
+ * Matches native Slack Desktop's `search.modules.files` sort constraint:
+ * Slack's `sort=last_engaged` ("Recently viewed") browse backend does not support
+ * `type:snippets` when `Canvases and Documents` (`type:quip`) is not also selected —
+ * sending `query=type:snippets` with `sort=last_engaged` causes Slack to fall back to
+ * returning unrelated recently viewed Canvases. Native Slack Desktop automatically
+ * switches to `sort=timestamp` ("Last updated") and omits "Recently viewed" from the
+ * Sort menu whenever the search query is empty and `snippets` is selected without
+ * `canvasesAndDocuments`.
+ */
+export function disallowsRecentlyViewedSort(
+  selectedTypes: readonly FileTypeCategoryKey[],
+): boolean {
+  return (
+    selectedTypes.includes("snippets") &&
+    !selectedTypes.includes("canvasesAndDocuments")
+  );
+}
+
+/**
+ * Computes the next `sort` when the user updates `selectedTypes`, matching native Slack Desktop:
+ * - Entering a `disallowsRecentlyViewedSort` selection (e.g. `Snippets` without `Canvases & Docs`)
+ *   with an empty search query switches `last_engaged` -> `timestamp`.
+ * - Leaving that selection back to a selection that allows `last_engaged` (with empty query and
+ *   non-`createdByYou` scope) restores `timestamp` -> `last_engaged`.
+ */
+export function resolveSortForTypeChange(
+  prev: FilesFilterState,
+  nextTypes: readonly FileTypeCategoryKey[],
+): FilesSort {
+  if (prev.query.trim().length > 0) {
+    return prev.sort;
+  }
+  const prevDisallowed = disallowsRecentlyViewedSort(prev.selectedTypes);
+  const nextDisallowed = disallowsRecentlyViewedSort(nextTypes);
+  if (nextDisallowed && prev.sort === "last_engaged") {
+    return "timestamp";
+  }
+  if (
+    prevDisallowed &&
+    !nextDisallowed &&
+    prev.sort === "timestamp" &&
+    prev.scope !== "createdByYou"
+  ) {
+    return "last_engaged";
+  }
+  return prev.sort;
+}
+
 export function sortOptionsForState(state: FilesFilterState): { value: FilesSort; label: string }[] {
+  const hasQuery = state.query.trim().length > 0;
   const hasSearchOrAdv =
-    state.query.trim().length > 0 || countActiveAdvancedFilters(state.advanced, state.scope) > 0;
+    hasQuery || countActiveAdvancedFilters(state.advanced, state.scope) > 0;
+  const allowRecentlyViewed = hasQuery || !disallowsRecentlyViewedSort(state.selectedTypes);
+
   if (hasSearchOrAdv) {
     return [
       { value: "score", label: "Most relevant" },
-      { value: "last_engaged", label: "Recently viewed" },
+      ...(allowRecentlyViewed ? [{ value: "last_engaged" as const, label: "Recently viewed" }] : []),
       { value: "timestamp", label: "Last updated" },
     ];
   }
   if (state.scope === "createdByYou") {
     return [
       { value: "timestamp", label: "Last updated" },
-      { value: "last_engaged", label: "Recently viewed" },
+      ...(allowRecentlyViewed ? [{ value: "last_engaged" as const, label: "Recently viewed" }] : []),
     ];
   }
   return [
-    { value: "last_engaged", label: "Recently viewed" },
+    ...(allowRecentlyViewed ? [{ value: "last_engaged" as const, label: "Recently viewed" }] : []),
     { value: "timestamp", label: "Last updated" },
   ];
 }
@@ -450,31 +502,54 @@ export function classifyFileCategory(file: SlackFile): FileTypeCategoryKey {
   const mt = (file.mimetype || "").toLowerCase();
   const pt = (file.prettyType || "").toLowerCase();
 
-  if (ft === "list" || pt === "list" || pt === "slack list") return "lists";
+  if (
+    file.isCanvas ||
+    file.kind === "canvas" ||
+    ft === "quip" ||
+    ft === "canvas" ||
+    ft === "canvas_template" ||
+    ft === "space" ||
+    ft === "docs"
+  ) {
+    return "canvasesAndDocuments";
+  }
+  if (ft === "list" || ft === "list_template" || pt === "list" || pt === "slack list") return "lists";
   if (ft === "surface" || ft === "surfaces" || pt === "surface") return "surfaces";
   if (ft === "folder_skill_set" || pt.includes("skill set")) return "skillSets";
   if (ft === "pdf" || file.kind === "pdf" || mt === "application/pdf") return "pdfs";
   if (
-    ["xls", "xlsx", "xlsm", "gsheet", "numbers", "ods"].includes(ft) ||
+    ["xls", "xlsx", "xlsm", "gsheet", "numbers", "ods", "csv", "tsv"].includes(ft) ||
     mt.includes("spreadsheet") ||
     mt.includes("excel")
   ) {
     return "spreadsheets";
   }
   if (
-    ["ppt", "pptx", "key", "gpres", "odp"].includes(ft) ||
+    ["ppt", "pptx", "key", "keynote", "gpres", "zohoshow", "odp"].includes(ft) ||
     mt.includes("presentation") ||
     mt.includes("powerpoint")
   ) {
     return "presentations";
   }
-  if (mt.startsWith("audio/") || ["mp3", "m4a", "wav", "ogg", "flac", "aac"].includes(ft)) {
+  if (
+    ft === "audio" ||
+    mt.startsWith("audio/") ||
+    ["mp3", "m4a", "wav", "ogg", "flac", "aac"].includes(ft)
+  ) {
     return "audio";
   }
-  if (mt.startsWith("video/") || ["mp4", "mov", "webm", "mkv", "avi", "m4v"].includes(ft)) {
+  if (
+    ft === "video" ||
+    mt.startsWith("video/") ||
+    ["mp4", "mov", "qt", "webm", "mkv", "avi", "m4v", "3gp", "flv", "mpg", "mpeg", "wmv", "ogv"].includes(ft)
+  ) {
     return "videos";
   }
-  if (file.kind === "image" || mt.startsWith("image/")) {
+  if (
+    file.kind === "image" ||
+    mt.startsWith("image/") ||
+    ["jpg", "jpeg", "png", "gif", "webp", "tiff", "bmp", "svg", "heic", "heif", "ico"].includes(ft)
+  ) {
     return "images";
   }
   if (ft === "email" || ft === "eml" || mt === "message/rfc822" || pt === "email") {

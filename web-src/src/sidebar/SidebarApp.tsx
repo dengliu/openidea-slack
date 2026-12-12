@@ -5,9 +5,11 @@ import { FilesFilterBar, type FilterEntityPool } from "./FilesFilterBar";
 import {
   countActiveAdvancedFilters,
   createDefaultFilesFilterState,
+  disallowsRecentlyViewedSort,
   fileMatchesLocalFilter,
   isDefaultFilesBrowseState,
   resolveDateFilter,
+  resolveSortForTypeChange,
   selectedSlackTypeTokens,
   sortFilesLocally,
   type AdvancedFilesFilters,
@@ -530,11 +532,20 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     setFilesFilter((prev) => {
       const hasSearchOrAdv =
         prev.query.trim().length > 0 || countActiveAdvancedFilters(prev.advanced, scope) > 0;
+      const disallowRecent =
+        prev.query.trim().length === 0 && disallowsRecentlyViewedSort(prev.selectedTypes);
       let nextSort: FilesSort = prev.sort;
-      if (!hasSearchOrAdv) {
+      if (disallowRecent && nextSort === "last_engaged") {
+        nextSort = "timestamp";
+      } else if (!hasSearchOrAdv) {
         if (scope === "createdByYou" && prev.sort === "last_engaged") {
           nextSort = "timestamp";
-        } else if (scope !== "createdByYou" && prev.scope === "createdByYou" && prev.sort === "timestamp") {
+        } else if (
+          scope !== "createdByYou" &&
+          prev.scope === "createdByYou" &&
+          prev.sort === "timestamp" &&
+          !disallowRecent
+        ) {
           nextSort = "last_engaged";
         }
       }
@@ -543,7 +554,11 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   }, []);
 
   const handleChangeFileTypes = useCallback((selectedTypes: FileTypeCategoryKey[]) => {
-    setFilesFilter((prev) => ({ ...prev, selectedTypes }));
+    setFilesFilter((prev) => ({
+      ...prev,
+      selectedTypes,
+      sort: resolveSortForTypeChange(prev, selectedTypes),
+    }));
   }, []);
 
   const handleChangeFileSort = useCallback((sort: FilesSort) => {
@@ -554,9 +569,13 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     setFilesFilter((prev) => {
       const hasAdv = countActiveAdvancedFilters(advanced, prev.scope) > 0;
       const hasQuery = prev.query.trim().length > 0;
+      const disallowRecent = !hasQuery && disallowsRecentlyViewedSort(prev.selectedTypes);
       let nextSort = prev.sort;
       if (!hasAdv && !hasQuery && prev.sort === "score") {
-        nextSort = prev.scope === "createdByYou" ? "timestamp" : "last_engaged";
+        nextSort =
+          prev.scope === "createdByYou" || disallowRecent ? "timestamp" : "last_engaged";
+      } else if (disallowRecent && nextSort === "last_engaged") {
+        nextSort = "timestamp";
       }
       return { ...prev, advanced, sort: nextSort };
     });
@@ -566,13 +585,19 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     setFilesFilter((prev) => {
       const wasEmpty = prev.query.trim().length === 0;
       const nowEmpty = nextQuery.trim().length === 0;
+      const disallowRecent = disallowsRecentlyViewedSort(prev.selectedTypes);
       let nextSort = prev.sort;
       if (wasEmpty && !nowEmpty) {
         nextSort = "score";
-      } else if (!wasEmpty && nowEmpty && prev.sort === "score") {
-        const hasAdv = countActiveAdvancedFilters(prev.advanced, prev.scope) > 0;
-        if (!hasAdv) {
-          nextSort = prev.scope === "createdByYou" ? "timestamp" : "last_engaged";
+      } else if (!wasEmpty && nowEmpty) {
+        if (prev.sort === "score") {
+          const hasAdv = countActiveAdvancedFilters(prev.advanced, prev.scope) > 0;
+          if (!hasAdv) {
+            nextSort =
+              prev.scope === "createdByYou" || disallowRecent ? "timestamp" : "last_engaged";
+          }
+        } else if (disallowRecent && prev.sort === "last_engaged") {
+          nextSort = "timestamp";
         }
       }
       return { ...prev, query: nextQuery, sort: nextSort };
