@@ -1363,8 +1363,33 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                             className="files-infinite-sentinel"
                             role="status"
                             aria-live="polite"
+                            aria-busy={loadingMoreFiles}
                           >
-                            {loadingMoreFiles ? "Loading more files…" : ""}
+                            {loadingMoreFiles && (
+                              <>
+                                <div className="files-skeleton-list" aria-hidden="true">
+                                  {[0, 1, 2].map((i) => (
+                                    <div key={i} className="files-skeleton-row">
+                                      <span className="files-skeleton-icon" />
+                                      <div className="files-skeleton-lines">
+                                        <span
+                                          className="files-skeleton-bar title"
+                                          style={{ width: i === 0 ? "72%" : i === 1 ? "58%" : "66%" }}
+                                        />
+                                        <span
+                                          className="files-skeleton-bar meta"
+                                          style={{ width: i === 0 ? "48%" : i === 1 ? "40%" : "52%" }}
+                                        />
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                                <div className="files-loading-row">
+                                  <span className="files-spinner" aria-hidden="true" />
+                                  <span>Loading more files…</span>
+                                </div>
+                              </>
+                            )}
                           </div>
                         )}
                       </>

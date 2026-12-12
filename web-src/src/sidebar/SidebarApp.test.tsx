@@ -727,11 +727,14 @@ describe("SidebarApp", () => {
     Object.defineProperty(tree, "clientHeight", { value: 300, configurable: true });
     Object.defineProperty(tree, "scrollTop", { value: 260, configurable: true });
 
-    // Scrolling near the bottom automatically dispatches `loadMoreFiles` once while in-flight.
+    // Scrolling near the bottom automatically dispatches `loadMoreFiles` once while in-flight
+    // and shows shimmering skeleton rows + spinner progress indicator.
     fireEvent.scroll(tree);
     fireEvent.scroll(tree);
     expect(posted.filter((m) => (m as { op?: string }).op === "loadMoreFiles")).toHaveLength(1);
     expect(screen.getByText("Loading more files…")).toBeInTheDocument();
+    expect(document.querySelectorAll(".files-skeleton-row")).toHaveLength(3);
+    expect(document.querySelector(".files-spinner")).toBeInTheDocument();
 
     // When the next state snapshot arrives with `filesHasMore: false`, loading clears and no more requests fire.
     emit({
