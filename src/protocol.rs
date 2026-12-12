@@ -26,6 +26,7 @@ pub enum SidebarCommand {
     SignOut,
     ConnectSocket,
     DisconnectSocket,
+    AutoConnectDesktopPush,
     CopyDesktopSyncCommand,
     ConnectDesktopPushFromClipboard,
     ConnectDesktopPush {

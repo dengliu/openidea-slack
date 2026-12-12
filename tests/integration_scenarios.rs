@@ -30,8 +30,12 @@ fn slack_host() -> MockHost {
         "net:p.datadoghq.com",
         "fs.read:/mock/slack/IndexedDB",
         "fs.read:/mock/slack/Local Storage/leveldb",
+        "fs.read:/mock/slack/Cookies",
+        "fs.write:/mock/slack/Cookies",
         "fs.read:~/Library/Application Support/Slack/IndexedDB",
         "fs.read:~/Library/Application Support/Slack/Local Storage/leveldb",
+        "fs.read:~/Library/Application Support/Slack/Cookies",
+        "process:security",
         "net:microsoft-ai.enterprise.slack.com",
         "net:wss-primary.slack.com",
         "net:wss-backup.slack.com",
@@ -6478,6 +6482,188 @@ fn scenario_36_desktop_rtm_rotation_self_healing_and_graceful_oauth_fallback() {
     assert_eq!(plugin.state.sync_mode, SyncMode::DesktopRtm);
     assert!(slack_api::is_desktop_api_preferred());
     assert!(plugin.state.desktop_push_paused_reason.is_none());
+
+    slack_api::set_desktop_api_preferred(false);
+}
+
+#[test]
+fn scenario_37_one_click_native_keychain_cookie_decryption_and_permission_handling() {
+    use openidea_plugin::{ProcessOutput, host};
+    use openidea_plugin_dengliu_slack::desktop_cookies::{
+        CookieRow, build_test_cookies_sqlite, encrypt_chromium_v10_cookie_for_test,
+    };
+    use openidea_plugin_dengliu_slack::model::SyncMode;
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    slack_api::set_desktop_api_preferred(false);
+
+    let host = slack_host();
+    let oauth_tok = ["xoxp", "oauth", "base", "oneclick"].join("-");
+    let desktop_xoxc = [
+        "xoxc",
+        "111111111111",
+        "222222222222",
+        "333333333333",
+        "oneclickleveldbtokenabcdef0123456789",
+    ]
+    .join("-");
+    let raw_xoxd = ["xoxd", "oneclick+decrypted/cookie=="].join("-");
+    let enc_xoxd = ["xoxd", "oneclick%2Bdecrypted%2Fcookie%3D%3D"].join("-");
+    let keychain_pw = "super-secret-slack-safe-storage-pw";
+
+    host.set_secret("slack_user_token", &oauth_tok);
+    host.set_setting("workspaceHost", r#""microsoft-ai.enterprise.slack.com""#);
+
+    // Seed LevelDB with xoxc- and SQLite3 Cookies DB with Chromium 130+ v10 AES-128-CBC encrypted `d` cookie.
+    let leveldb_cfg = serde_json::json!({
+        "teams": {
+            "E06TQF57079": {
+                "id": "E06TQF57079",
+                "name": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "token": desktop_xoxc
+            }
+        }
+    });
+    host.add_external_file(
+        "/mock/slack/Local Storage/leveldb/004200.log",
+        &format!("_https://app.slack.com\x01localConfig_v2\x01{leveldb_cfg}"),
+    );
+
+    let mut pt = vec![0x42u8; 32]; // Chromium 130+ 32-byte SHA-256 host_key prefix
+    pt.extend_from_slice(raw_xoxd.as_bytes());
+    let encrypted_blob = encrypt_chromium_v10_cookie_for_test(&pt, keychain_pw.as_bytes(), 1003);
+    let sqlite_bytes = build_test_cookies_sqlite(&[CookieRow {
+        host_key: ".slack.com".into(),
+        name: "d".into(),
+        value: String::new(),
+        encrypted_value: encrypted_blob,
+        last_access_utc: 13_441_520_946_216_148,
+    }]);
+    host::fs::write_bytes("/mock/slack/Cookies", &sqlite_bytes).unwrap();
+
+    // First test: user cancels macOS Keychain dialog (status 128) -> OAuth polling stays intact!
+    let keychain_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let kc_c = keychain_cancelled.clone();
+    host.on_process("security", move |args, _| {
+        assert_eq!(
+            args,
+            &["find-generic-password", "-w", "-s", "Slack Safe Storage"]
+        );
+        if kc_c.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(ProcessOutput {
+                status: Some(128),
+                stdout: String::new(),
+                stderr: "User interaction is not allowed.".into(),
+            });
+        }
+        Ok(ProcessOutput {
+            status: Some(0),
+            stdout: format!("{keychain_pw}\n"),
+            stderr: String::new(),
+        })
+    });
+
+    let desktop_xoxc_c = desktop_xoxc.clone();
+    let enc_xoxd_c = enc_xoxd.clone();
+    host.on_fetch(move |req| {
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        let cookie = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.clone())
+            .unwrap_or_default();
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "E06TQF57079",
+                "enterprise_id": "E06TQF57079",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/auth.teams.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "teams": [{"id": "T0A6WG3B371", "name": "Microsoft AI Core"}]
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_ENG", "name": "engineering", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/rtm.connect") {
+            assert_eq!(auth, format!("Bearer {desktop_xoxc_c}"));
+            assert_eq!(cookie, format!("d={enc_xoxd_c}"));
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "url": "wss://wss-primary.slack.com/link/?ticket=oneclick-rtm",
+                "self": {"id": "U_ME"},
+                "team": {"id": "T0A6WG3B371"}
+            })));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.state.desktop_leveldb_roots_override =
+        Some(vec!["/mock/slack/Local Storage/leveldb".into()]);
+    plugin.state.desktop_cookie_paths_override = Some(vec!["/mock/slack/Cookies".into()]);
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    assert_eq!(plugin.state.sync_mode, SyncMode::Polling);
+
+    // 1. User cancels Keychain sheet -> OAuth stays Polling, no auth_expired, clear warning shown.
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"autoConnectDesktopPush"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(plugin.state.sync_mode, SyncMode::Polling);
+    assert!(!plugin.state.auth_expired);
+    assert!(
+        host.notifications()
+            .iter()
+            .any(|n| n.body.contains("Keychain"))
+    );
+
+    // 2. User approves Keychain sheet -> pure-Rust SQLite + PBKDF2 + AES-128-CBC decrypts `xoxd-`
+    //    and connects RTM Live Push in 1 click (ZERO Terminal, ZERO clipboard, ZERO Python)!
+    keychain_cancelled.store(false, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"autoConnectDesktopPush"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(plugin.state.sync_mode, SyncMode::DesktopRtm);
+    assert!(slack_api::is_desktop_api_preferred());
+    assert_eq!(host.websockets().len(), 1);
+    assert!(
+        host.websockets()[0]
+            .request
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("cookie") && v == &format!("d={enc_xoxd}"))
+    );
 
     slack_api::set_desktop_api_preferred(false);
 }
