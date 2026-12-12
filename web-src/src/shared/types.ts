@@ -49,6 +49,7 @@ export interface Reaction {
   name: string;
   count: number;
   reactedByMe: boolean;
+  users?: string[];
 }
 
 export interface CodeAnchor {

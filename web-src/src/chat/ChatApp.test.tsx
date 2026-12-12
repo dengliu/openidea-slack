@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { OpenIdeaTabSnapshot, TabSnapshot } from "../shared/types";
-import { ChatApp } from "./ChatApp";
+import { ChatApp, formatReactionActorsText } from "./ChatApp";
 
 function installBridge() {
   const posted: unknown[] = [];
@@ -1271,5 +1271,99 @@ describe("ChatApp", () => {
 
     await user.click(screen.getByRole("button", { name: "View thread (4 replies)" }));
     expect(posted).toContainEqual({ op: "openInSlack", url: permalink });
+  });
+
+  it("shows native Slack dark reaction hover popover with large emoji and resolved reactor names, and lazily resolves unknown reactors", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+
+    // Verify natural Slack English formatting across counts & self-reaction positions.
+    expect(
+      formatReactionActorsText(
+        { count: 1, reactedByMe: true, users: ["U_ME"] },
+        "U_ME",
+        {},
+        {},
+      ),
+    ).toBe("You");
+    expect(
+      formatReactionActorsText(
+        { count: 4, reactedByMe: true, users: ["U_B", "U_S", "U_ME", "U_H"] },
+        "U_ME",
+        { U_B: "Bingyu Shen", U_S: "Srinath Premachandran", U_H: "Haram Kim" },
+        {},
+      ),
+    ).toBe("Bingyu Shen, Srinath Premachandran, you, and Haram Kim");
+
+    render(
+      <ChatApp
+        initialSnapshot={channelSnapshot({
+          currentUserId: "U_ME",
+          users: {
+            U_B: "Bingyu Shen",
+            U_S: "Srinath Premachandran",
+            U_H: "Haram Kim",
+          },
+          customEmojis: {
+            ty: "data:image/png;base64,TY_EMOJI",
+          },
+          messages: [
+            {
+              ts: "1765392100.000100",
+              channelId: "C_ALERTS",
+              threadTs: null,
+              userId: "U_B",
+              authorName: "Bingyu Shen",
+              text: "Thanks everyone!",
+              replyCount: 0,
+              reactions: [
+                {
+                  name: "ty",
+                  count: 4,
+                  reactedByMe: true,
+                  users: ["U_B", "U_S", "U_ME", "U_H"],
+                },
+                {
+                  name: "eyes",
+                  count: 2,
+                  reactedByMe: false,
+                  users: [],
+                },
+              ],
+              mentionsMe: false,
+              codeAnchors: [],
+              diffBlocks: [],
+            },
+          ],
+        })}
+      />,
+    );
+
+    const tyPill = screen.getByRole("button", { name: ":ty: 4" });
+    await user.hover(tyPill);
+
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip).toHaveTextContent(
+      "Bingyu Shen, Srinath Premachandran, you, and Haram Kim reacted with :ty:",
+    );
+    expect(tooltip.querySelector("img.reaction-popover-custom-img")).toHaveAttribute(
+      "src",
+      "data:image/png;base64,TY_EMOJI",
+    );
+    // All 4 reactors were already resolved, so no redundant backend call is fired.
+    expect(posted.filter((p) => (p as { op?: string }).op === "resolveReactionUsers")).toHaveLength(0);
+
+    await user.unhover(tyPill);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+
+    // Hovering a cached reaction missing reactor IDs triggers lazy `resolveReactionUsers` once!
+    const eyesPill = screen.getByRole("button", { name: ":eyes: 2" });
+    await user.hover(eyesPill);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("2 people reacted with :eyes:");
+    expect(posted).toContainEqual({
+      op: "resolveReactionUsers",
+      ts: "1765392100.000100",
+      name: "eyes",
+    });
   });
 });

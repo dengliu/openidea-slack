@@ -1438,6 +1438,56 @@ pub fn toggle_reaction(
     Ok(())
 }
 
+/// Fetches the full reaction list + reactor user IDs for a message (`reactions.get`), used to
+/// backfill reactor names on hover for messages cached before reactor IDs were persisted.
+pub fn get_message_reactions(
+    workspace_host: Option<&str>,
+    channel_id: &str,
+    ts: &str,
+    current_user_id: &str,
+) -> Result<Vec<Reaction>, SlackApiError> {
+    let v = get_query_timeout(
+        workspace_host,
+        "reactions.get",
+        SECRET_USER_TOKEN,
+        &[("channel", channel_id), ("timestamp", ts), ("full", "true")],
+        5_000,
+    )?;
+    let arr = v["message"]["reactions"]
+        .as_array()
+        .or_else(|| v["reactions"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(parse_reactions_array(&arr, current_user_id))
+}
+
+fn parse_reactions_array(rs: &[Value], current_user_id: &str) -> Vec<Reaction> {
+    rs.iter()
+        .filter_map(|r| {
+            let name = r["name"].as_str()?.to_owned();
+            let count = r["count"].as_u64().unwrap_or(1) as u32;
+            let mut users: Vec<String> = Vec::new();
+            if let Some(us) = r["users"].as_array() {
+                for u in us {
+                    if let Some(uid) = u.as_str().map(str::trim).filter(|s| !s.is_empty())
+                        && !users.iter().any(|existing| existing == uid)
+                    {
+                        users.push(uid.to_owned());
+                    }
+                }
+            }
+            let reacted_by_me =
+                !current_user_id.is_empty() && users.iter().any(|u| u == current_user_id);
+            Some(Reaction {
+                name,
+                count,
+                reacted_by_me,
+                users,
+            })
+        })
+        .collect()
+}
+
 /// A single hit returned by `search.messages` with channel metadata and permalink-resolved `thread_ts`.
 #[derive(Clone, Debug)]
 pub struct SearchHit {
@@ -3189,22 +3239,7 @@ pub fn parse_one_message(
         .unwrap_or_default();
     let reactions = m["reactions"]
         .as_array()
-        .map(|rs| {
-            rs.iter()
-                .filter_map(|r| {
-                    let name = r["name"].as_str()?.to_owned();
-                    let count = r["count"].as_u64().unwrap_or(1) as u32;
-                    let reacted_by_me = r["users"]
-                        .as_array()
-                        .is_some_and(|us| us.iter().any(|u| u.as_str() == Some(current_user_id)));
-                    Some(Reaction {
-                        name,
-                        count,
-                        reacted_by_me,
-                    })
-                })
-                .collect()
-        })
+        .map(|rs| parse_reactions_array(rs, current_user_id))
         .unwrap_or_default();
     let mentions_me = (!current_user_id.is_empty()
         && text.contains(&format!("<@{current_user_id}>")))

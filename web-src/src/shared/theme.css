@@ -1290,6 +1290,92 @@ textarea:focus-visible {
   color: var(--accent);
 }
 
+.reaction-popover {
+  position: fixed;
+  z-index: 120;
+  width: max-content;
+  max-width: 230px;
+  padding: 12px 14px 11px;
+  border-radius: 10px;
+  background: #1a1d21;
+  color: #ffffff;
+  text-align: center;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.36);
+  pointer-events: none;
+}
+
+.reaction-popover.above {
+  transform: translate(-50%, -100%);
+}
+
+.reaction-popover.below {
+  transform: translate(-50%, 0);
+}
+
+.reaction-popover-emoji {
+  width: 52px;
+  height: 52px;
+  margin: 0 auto 8px;
+  border-radius: 10px;
+  background: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.reaction-popover-custom-img {
+  width: 42px;
+  height: 42px;
+  object-fit: contain;
+  display: block;
+}
+
+.reaction-popover-unicode {
+  font-size: 32px;
+  line-height: 1;
+}
+
+.reaction-popover-code {
+  font-size: 11px;
+  font-weight: 600;
+  color: #1a1d21;
+  padding: 0 4px;
+  word-break: break-word;
+}
+
+.reaction-popover-text {
+  font-size: 12.5px;
+  line-height: 1.38;
+  word-wrap: break-word;
+}
+
+.reaction-popover-actors {
+  font-weight: 700;
+  color: #ffffff;
+}
+
+.reaction-popover-suffix {
+  color: #b8bcc2;
+  font-weight: 400;
+}
+
+.reaction-popover-caret {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  background: #1a1d21;
+  transform: translateX(-50%) rotate(45deg);
+}
+
+.reaction-popover.above .reaction-popover-caret {
+  bottom: -4px;
+}
+
+.reaction-popover.below .reaction-popover-caret {
+  top: -4px;
+}
+
 .thread-link {
   display: inline-flex;
   align-items: center;
