@@ -60,6 +60,8 @@ const TIMER_SOCKET_RECONNECT: &str = "slack-socket-reconnect";
 const TIMER_RTM_PING: &str = "slack-rtm-ping";
 const TIMER_RTM_RECONCILE: &str = "slack-rtm-reconcile";
 const TIMER_CANVAS_LIVE_SYNC: &str = "slack-canvas-live-sync";
+const TIMER_CANVAS_POLL: &str = "slack-canvas-poll";
+const CANVAS_LIVE_POLL_INTERVAL_MS: u32 = 4_000;
 const RTM_PING_INTERVAL_MS: u32 = 30_000;
 const RTM_RECONCILE_DELAY_MS: u32 = 250;
 /// Max enrichment HTTP calls executed synchronously inside a single conversation sync turn.
@@ -2683,17 +2685,21 @@ impl SlackPlugin {
                     }
                     "document_update"
                     | "file_change"
+                    | "file_shared"
+                    | "file_channel_canvas_reset"
                     | "channel_canvas_updated"
                     | "tabbed_canvas_updated" => {
                         if let Some(fid) = env["file_id"]
                             .as_str()
                             .or_else(|| env["file"]["id"].as_str())
+                            .or_else(|| env["file"].as_str())
+                            .or_else(|| env["files"][0]["id"].as_str())
                             .or_else(|| env["canvas_id"].as_str())
                             .filter(|s| !s.is_empty())
                             && self.state.open_file_tabs.contains(fid)
                         {
                             self.state.pending_canvas_sync_ids.insert(fid.to_owned());
-                            let _ = host::schedule(TIMER_CANVAS_LIVE_SYNC, 800);
+                            let _ = host::schedule(TIMER_CANVAS_LIVE_SYNC, 600);
                         }
                     }
                     _ => {
@@ -3653,7 +3659,12 @@ impl SlackPlugin {
         self.state.last_activity_sec.clear();
         self.state.promoted_threads.clear();
         self.state.clear_enrichment_state();
+        self.state.visible_file_tabs.clear();
+        self.state.subscribed_canvas_files.clear();
+        self.state.pending_canvas_sync_ids.clear();
         host::cancel_schedule(TIMER_ENRICH_DRAIN);
+        host::cancel_schedule(TIMER_CANVAS_LIVE_SYNC);
+        host::cancel_schedule(TIMER_CANVAS_POLL);
         self.state.save_emoji_cache();
         self.state.save_file_cache();
         self.state.sync_mode = SyncMode::Disconnected;
@@ -6045,6 +6056,22 @@ impl SlackPlugin {
                     self.refresh_open_canvas_live(&fid);
                 }
             }
+        } else if id == TIMER_CANVAS_POLL {
+            let ids: Vec<String> = self.state.visible_file_tabs.iter().cloned().collect();
+            for fid in ids {
+                if self
+                    .state
+                    .persisted
+                    .files
+                    .get(&fid)
+                    .is_none_or(|f| f.is_canvas)
+                {
+                    self.refresh_open_canvas_live(&fid);
+                }
+            }
+            if !self.state.visible_file_tabs.is_empty() && !self.state.auth_expired {
+                let _ = host::schedule(TIMER_CANVAS_POLL, CANVAS_LIVE_POLL_INTERVAL_MS);
+            }
         } else if id == TIMER_UNFURL_REFRESH {
             if let Some(key_str) = self.state.pending_unfurl_key.take()
                 && let Some(key) = ConversationKey::parse(&key_str)
@@ -6655,6 +6682,8 @@ impl SlackPlugin {
         };
         host::open_web_tab(&tab)?;
         self.state.open_file_tabs.insert(fid.to_owned());
+        self.state.visible_file_tabs.insert(fid.to_owned());
+        self.register_canvas_live_watch(fid);
 
         // Cache-first: immediately push whatever is already cached in memory / `files_cache.json`
         // so reopening a previously viewed Canvas renders in <10ms with zero loading screen.
@@ -6694,6 +6723,35 @@ impl SlackPlugin {
         }) {
             let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
         }
+    }
+
+    /// Registers a live Canvas viewer (`files.open`) when Desktop `xoxc-` is active and arms
+    /// the lightweight 4-second visible-Canvas sync timer so edits made in native Slack on
+    /// another laptop sync automatically into open OpenIDEA Canvas tabs.
+    fn register_canvas_live_watch(&mut self, file_id: &str) {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        let is_canvas = self
+            .state
+            .persisted
+            .files
+            .get(file_id)
+            .is_none_or(|f| f.is_canvas);
+        if !is_canvas {
+            return;
+        }
+        if slack_api::is_desktop_api_preferred()
+            && self
+                .state
+                .subscribed_canvas_files
+                .insert(file_id.to_owned())
+        {
+            let ws_host = self.workspace_host().map(str::to_owned);
+            let now_ms = Self::now_epoch_sec().saturating_mul(1_000);
+            let _ = slack_api::open_canvas_viewer(ws_host.as_deref(), file_id, now_ms);
+        }
+        let _ = host::schedule(TIMER_CANVAS_POLL, CANVAS_LIVE_POLL_INTERVAL_MS);
     }
 
     /// Lightweight background refresh for an open Canvas tab triggered by RTM `document_update`
@@ -7179,6 +7237,7 @@ impl SlackPlugin {
         match cmd {
             FileTabCommand::Ready => {
                 self.state.open_file_tabs.insert(file_id.to_owned());
+                self.state.visible_file_tabs.insert(file_id.to_owned());
                 // Cache-first: ALWAYS push the cached snapshot immediately (instant open from
                 // `files_cache.json` or memory, zero blocking on "Loading Slack Canvas / File…").
                 self.push_file_tab_snapshot(file_id);
@@ -7191,6 +7250,7 @@ impl SlackPlugin {
                     self.load_file_content(file_id, false);
                     self.push_file_tab_snapshot(file_id);
                 }
+                self.register_canvas_live_watch(file_id);
             }
             FileTabCommand::Refresh => {
                 self.load_file_content(file_id, true);
@@ -7747,13 +7807,31 @@ impl Views for SlackPlugin {
                 if vis.visible {
                     self.state.ensure_file_cache_loaded();
                     self.state.open_file_tabs.insert(file_id.to_owned());
+                    self.state.visible_file_tabs.insert(file_id.to_owned());
                     self.push_file_tab_snapshot(file_id);
+                    self.register_canvas_live_watch(file_id);
+                } else {
+                    self.state.visible_file_tabs.remove(file_id);
+                    if self.state.visible_file_tabs.is_empty() {
+                        host::cancel_schedule(TIMER_CANVAS_POLL);
+                    }
                 }
                 return Ok(());
             }
             if let Some(closed_key) = event.tab_closed() {
                 let file_id = closed_key.strip_prefix("file:").unwrap_or(&closed_key);
                 self.state.open_file_tabs.remove(file_id);
+                self.state.visible_file_tabs.remove(file_id);
+                if self.state.subscribed_canvas_files.remove(file_id)
+                    && !self.state.persisted.demo_mode
+                    && slack_api::is_desktop_api_preferred()
+                {
+                    let ws_host = self.workspace_host().map(str::to_owned);
+                    let _ = slack_api::close_canvas_viewer(ws_host.as_deref(), file_id);
+                }
+                if self.state.visible_file_tabs.is_empty() {
+                    host::cancel_schedule(TIMER_CANVAS_POLL);
+                }
                 return Ok(());
             }
             return Ok(());

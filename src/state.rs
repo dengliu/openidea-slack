@@ -176,6 +176,10 @@ pub struct SlackState {
     pub sync_mode: SyncMode,
     pub open_tabs: BTreeSet<String>,
     pub open_file_tabs: BTreeSet<String>,
+    /// Currently visible open file/Canvas tabs (drives lightweight 4s live-sync polling).
+    pub visible_file_tabs: BTreeSet<String>,
+    /// Canvas IDs for which `files.open` viewer registration was sent to Slack's RTM gateway.
+    pub subscribed_canvas_files: BTreeSet<String>,
     /// Open Canvas file IDs queued for debounced live reload after RTM `document_update` / `file_change`.
     pub pending_canvas_sync_ids: BTreeSet<String>,
     pub files_loaded_page: u32,

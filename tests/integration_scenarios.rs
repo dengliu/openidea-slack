@@ -7899,4 +7899,97 @@ fn scenario_42_surgical_canvas_section_edit_and_fallback() {
     assert!(host2.tab_messages().iter().any(|(tid, k, payload)| {
         tid == "file" && k == "file:F_EDIT_2" && payload.contains("\"type\":\"saved\"")
     }));
+
+    // 4. Live remote Canvas sync: `files.open` registers viewer when Desktop push is active,
+    //    and `slack-canvas-poll` refreshes updated HTML from `url_private_download` and pushes
+    //    the remote edit to the open tab!
+    let host3 = slack_host();
+    host3.set_secret("slack_user_token", "xoxp-live-sync");
+    host3.set_secret("slack_desktop_token", "xoxc-live-sync");
+    host3.set_secret("slack_cookie_d", "xoxd-live-sync");
+    openidea_plugin_dengliu_slack::slack_api::set_desktop_api_preferred(true);
+
+    let files_open_called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let remote_edited = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fo_clone = files_open_called.clone();
+    let re_clone = remote_edited.clone();
+    host3.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "channels": []})));
+        }
+        if req.url.contains("/files.open") {
+            fo_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({"ok": true, "viewers": []})));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_LIVE_1",
+                    "title": "On-call",
+                    "name": "oncall.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "size": 1024,
+                    "user": "U_ME",
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_LIVE_1/download/canvas",
+                    "editable": true,
+                    "access": "write"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T1-F_LIVE_1/") {
+            let body = if re_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                "<div class=\"quip-canvas-content\"><p id=\"temp:C:p1\">post in the thread+.</p></div>"
+            } else {
+                "<div class=\"quip-canvas-content\"><p id=\"temp:C:p1\">post in the thread~.</p></div>"
+            };
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: body.as_bytes().to_vec(),
+            });
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin3 = SlackPlugin::default();
+    plugin3.activate(&Context::default()).unwrap();
+    let inv3 = host3.invocation();
+    plugin3
+        .open_file_tab("F_LIVE_1", None, true, false, &inv3)
+        .unwrap();
+    assert!(files_open_called.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        plugin3
+            .state
+            .file_tab_snapshot("F_LIVE_1")
+            .content_html
+            .as_deref()
+            .is_some_and(|h| h.contains("thread~."))
+    );
+
+    // Simulate another user editing the Canvas in native Slack and the 4s live poll firing!
+    remote_edited.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin3.handle_events(&[Event::Timer("slack-canvas-poll".into())], &inv3);
+    assert!(
+        plugin3
+            .state
+            .file_tab_snapshot("F_LIVE_1")
+            .content_html
+            .as_deref()
+            .is_some_and(|h| h.contains("thread+."))
+    );
+    openidea_plugin_dengliu_slack::slack_api::set_desktop_api_preferred(false);
 }

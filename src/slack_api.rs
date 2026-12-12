@@ -2067,10 +2067,12 @@ fn download_private_file_with_secret(
     url: &str,
     secret_name: &str,
 ) -> Result<(Vec<u8>, String), SlackApiError> {
+    let mut headers = build_headers(secret_name, None);
+    headers.push(("Cache-Control".into(), "no-cache".into()));
     let req = HttpRequest {
         method: "GET".into(),
         url: url.to_owned(),
-        headers: build_headers(secret_name, None),
+        headers,
         body: None,
         timeout_ms: Some(15_000),
     };
@@ -2259,6 +2261,51 @@ pub fn fetch_slack_asset_data_url(url: &str) -> Option<String> {
         "data:{mime};base64,{}",
         base64_standard_encode(&bytes)
     ))
+}
+
+/// Registers this session as an active viewer of a Slack Canvas (`files.open`), subscribing
+/// the RTM WebSocket gateway to live `document_update` push events for that Canvas.
+pub fn open_canvas_viewer(
+    workspace_host: Option<&str>,
+    file_id: &str,
+    last_updated_ms: i64,
+) -> Result<(), SlackApiError> {
+    let ts = last_updated_ms.to_string();
+    let _ = post_form_with_secret_timeout(
+        workspace_host,
+        "files.open",
+        if should_prefer_desktop_for(SECRET_USER_TOKEN) {
+            SECRET_DESKTOP_TOKEN
+        } else {
+            SECRET_USER_TOKEN
+        },
+        &[
+            ("file_id", file_id),
+            ("supports_read_only_check", "true"),
+            ("last_updated", ts.as_str()),
+        ],
+        3_000,
+    )?;
+    Ok(())
+}
+
+/// Unregisters this session as an active viewer of a Slack Canvas (`files.close`).
+pub fn close_canvas_viewer(
+    workspace_host: Option<&str>,
+    file_id: &str,
+) -> Result<(), SlackApiError> {
+    let _ = post_form_with_secret_timeout(
+        workspace_host,
+        "files.close",
+        if should_prefer_desktop_for(SECRET_USER_TOKEN) {
+            SECRET_DESKTOP_TOKEN
+        } else {
+            SECRET_USER_TOKEN
+        },
+        &[("file_id", file_id)],
+        3_000,
+    )?;
+    Ok(())
 }
 
 /// Creates a new standalone Slack Canvas (`canvases.create`) from Markdown and returns its canvas ID.
