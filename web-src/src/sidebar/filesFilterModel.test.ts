@@ -2,12 +2,16 @@ import { describe, expect, it } from "vitest";
 import {
   DEFAULT_FILE_TYPE_KEYS,
   FILE_TYPE_OPTIONS,
+  classifyFileCategory,
   countActiveAdvancedFilters,
   createDefaultFilesFilterState,
+  disallowsRecentlyViewedSort,
   fileMatchesLocalFilter,
   formatTypesButtonLabel,
   resolveDateFilter,
+  resolveSortForTypeChange,
   selectedSlackTypeTokens,
+  sortOptionsForState,
 } from "./filesFilterModel";
 
 describe("filesFilterModel", () => {
@@ -99,5 +103,99 @@ describe("filesFilterModel", () => {
     expect(fileMatchesLocalFilter({ ...matchingFile, channels: ["C_OTHER"] }, state, "U_ME")).toBe(
       false,
     );
+  });
+
+  it("switches away from Recently viewed (last_engaged) for Snippets without Canvases and restores on reset", () => {
+    expect(disallowsRecentlyViewedSort(["snippets"])).toBe(true);
+    expect(disallowsRecentlyViewedSort(["snippets", "images"])).toBe(true);
+    expect(disallowsRecentlyViewedSort(["snippets", "canvasesAndDocuments"])).toBe(false);
+    expect(disallowsRecentlyViewedSort(DEFAULT_FILE_TYPE_KEYS)).toBe(false);
+    expect(disallowsRecentlyViewedSort(FILE_TYPE_OPTIONS.map((o) => o.key))).toBe(false);
+    expect(disallowsRecentlyViewedSort([])).toBe(false);
+
+    const def = createDefaultFilesFilterState();
+    expect(resolveSortForTypeChange(def, ["snippets"])).toBe("timestamp");
+
+    const snippetsOnly = { ...def, selectedTypes: ["snippets" as const], sort: "timestamp" as const };
+    expect(sortOptionsForState(snippetsOnly).map((o) => o.value)).toEqual(["timestamp"]);
+    expect(resolveSortForTypeChange(snippetsOnly, [...DEFAULT_FILE_TYPE_KEYS])).toBe("last_engaged");
+    expect(
+      resolveSortForTypeChange(
+        { ...snippetsOnly, scope: "createdByYou" },
+        [...DEFAULT_FILE_TYPE_KEYS],
+      ),
+    ).toBe("timestamp");
+
+    // Non-empty keyword queries keep `score` and retain all 3 sort choices.
+    const snippetsWithQuery = { ...snippetsOnly, query: "config", sort: "score" as const };
+    expect(sortOptionsForState(snippetsWithQuery).map((o) => o.value)).toEqual([
+      "score",
+      "last_engaged",
+      "timestamp",
+    ]);
+    expect(resolveSortForTypeChange(snippetsWithQuery, ["snippets", "images"])).toBe("score");
+
+    // When both Canvases & Documents and Snippets are selected, Recently viewed stays available.
+    const canvasesAndSnippets = {
+      ...def,
+      selectedTypes: ["canvasesAndDocuments" as const, "snippets" as const],
+    };
+    expect(sortOptionsForState(canvasesAndSnippets).map((o) => o.value)).toEqual([
+      "last_engaged",
+      "timestamp",
+    ]);
+
+    // Local classification never categorizes a Canvas as a Snippet and maps CSV/list_template accurately.
+    const base = {
+      id: "F_C",
+      title: "Doc",
+      name: "doc",
+      size: 100,
+      userId: "U1",
+      authorName: "Alice",
+      created: 1765900000,
+      updated: 1765905000,
+      isStarred: false,
+    };
+    expect(
+      classifyFileCategory({
+        ...base,
+        kind: "canvas",
+        isCanvas: true,
+        filetype: "quip",
+        prettyType: "Canvas",
+        mimetype: "application/vnd.slack-docs",
+      }),
+    ).toBe("canvasesAndDocuments");
+    expect(
+      classifyFileCategory({
+        ...base,
+        kind: "code",
+        isCanvas: false,
+        filetype: "rust",
+        prettyType: "Rust",
+        mimetype: "text/plain",
+      }),
+    ).toBe("snippets");
+    expect(
+      classifyFileCategory({
+        ...base,
+        kind: "code",
+        isCanvas: false,
+        filetype: "csv",
+        prettyType: "CSV",
+        mimetype: "text/csv",
+      }),
+    ).toBe("spreadsheets");
+    expect(
+      classifyFileCategory({
+        ...base,
+        kind: "document",
+        isCanvas: false,
+        filetype: "list_template",
+        prettyType: "List",
+        mimetype: "application/octet-stream",
+      }),
+    ).toBe("lists");
   });
 });

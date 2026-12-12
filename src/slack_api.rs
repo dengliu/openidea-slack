@@ -1892,9 +1892,13 @@ pub fn search_modules_files_filtered(
         ("highlight", "0"),
         ("extracts", "0"),
     ];
-    // Native Slack omits `sort_dir` for `last_engaged` and sends `desc` for `timestamp`/`score`.
+    // Native Slack omits `sort_dir` for `last_engaged` and sends `desc` for `timestamp`/`score`,
+    // and passes `browse=standard` when `query` is empty (all types, no filters).
     if eff_sort != "last_engaged" {
         params.push(("sort_dir", "desc"));
+    }
+    if query.trim().is_empty() {
+        params.push(("browse", "standard"));
     }
     let v = post_desktop_search_form(workspace_host, "search.modules.files", &params, 8_000)?;
     let total = v["pagination"]["total_count"]
@@ -1938,6 +1942,27 @@ pub fn search_modules_files(
     Ok((items, total))
 }
 
+/// Returns `true` when Slack Desktop's `search.modules.files` `sort=last_engaged`
+/// ("Recently viewed") browse path does not support the selected `type:` tokens
+/// (matching native Slack Desktop: `snippets` without `quip`, or `skill`).
+/// For these selections with an empty search query, Slack's `last_engaged` endpoint
+/// ignores the `type:` filter and falls back to returning recently viewed Canvases,
+/// so `sort=timestamp` (`sort_dir=desc`) must be used instead.
+pub fn types_require_timestamp_sort(types: &[String]) -> bool {
+    let mut has_snippets = false;
+    let mut has_quip = false;
+    let mut has_skill = false;
+    for raw in types {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "snippets" => has_snippets = true,
+            "quip" => has_quip = true,
+            "skill" => has_skill = true,
+            _ => {}
+        }
+    }
+    has_skill || (has_snippets && !has_quip)
+}
+
 /// Queries workspace Files & Canvases using native Slack Desktop's structured filter state
 /// (scope, multi-select types, sort order, From, In, Date bounds, and page).
 #[allow(clippy::too_many_arguments)]
@@ -1955,12 +1980,18 @@ where
     let page = params.page.max(1);
     let built_query = build_files_query(params, self_user_id, resolve_dm_user);
     let shared_with_you = params.scope == "sharedWithYou";
-    let eff_sort = match params.sort.as_str() {
+    let mut eff_sort = match params.sort.as_str() {
         "last_engaged" | "timestamp" | "score" => params.sort.as_str(),
         _ if !params.query.trim().is_empty() || shared_with_you => "score",
         _ if params.scope == "createdByYou" => "timestamp",
         _ => "last_engaged",
     };
+    if eff_sort == "last_engaged"
+        && params.query.trim().is_empty()
+        && types_require_timestamp_sort(&params.types)
+    {
+        eff_sort = "timestamp";
+    }
 
     let mut desktop_err: Option<SlackApiError> = None;
     if desktop_search_secret().is_some() {
