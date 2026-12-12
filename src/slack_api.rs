@@ -1685,7 +1685,12 @@ fn post_desktop_search_form(
                 && host::secret_is_set(SECRET_DESKTOP_TOKEN)
                 && matches!(
                     err.api_code(),
-                    Some("enterprise_is_restricted" | "not_allowed_token_type" | "invalid_auth" | "token_expired")
+                    Some(
+                        "enterprise_is_restricted"
+                            | "not_allowed_token_type"
+                            | "invalid_auth"
+                            | "token_expired"
+                    )
                 ) =>
         {
             post_form_with_secret_timeout(
@@ -1702,8 +1707,7 @@ fn post_desktop_search_form(
 
 /// Default 7 file categories enabled in native Slack Desktop's All Files browser
 /// (`Lists`, `Canvases and Documents`, `Spreadsheets`, `Presentations`, `PDFs`, `Surfaces`, `Skill Sets`).
-pub const DEFAULT_DESKTOP_FILES_TYPES_QUERY: &str =
-    "type:lists type:quip type:documents type:spreadsheets type:presentations type:pdfs type:surfaces type:folder_skill_set";
+pub const DEFAULT_DESKTOP_FILES_TYPES_QUERY: &str = "type:lists type:quip type:documents type:spreadsheets type:presentations type:pdfs type:surfaces type:folder_skill_set";
 
 pub fn is_valid_iso_date(raw: &str) -> bool {
     let b = raw.as_bytes();
@@ -1960,8 +1964,8 @@ where
         users,
     ) {
         Ok((items, total)) => {
-            let has_more = items.len() >= 50
-                && total.is_none_or(|t| t > (page as u64).saturating_mul(50));
+            let has_more =
+                items.len() >= 50 && total.is_none_or(|t| t > (page as u64).saturating_mul(50));
             Ok((items, total, has_more))
         }
         Err(err) => {

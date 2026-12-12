@@ -8358,9 +8358,7 @@ fn scenario_44_bidirectional_file_star_sync_and_rollback() {
         host.tab_messages()[msg_count_before..]
             .iter()
             .any(|(tid, key, payload)| {
-                tid == "file"
-                    && key == "file:F_SAW"
-                    && payload.contains("\"isStarred\":true")
+                tid == "file" && key == "file:F_SAW" && payload.contains("\"isStarred\":true")
             }),
         "expected immediate FileTabOutbound::State with isStarred:true after reload"
     );
@@ -8637,8 +8635,14 @@ fn scenario_45_native_files_filters_query_and_entity_search() {
         )
         .unwrap();
     let url = fallback_url.lock().unwrap().clone();
-    assert!(url.contains("from%3A%3C%40U_ME%3E"), "expected from:<@U_ME> in {url}");
-    assert!(!url.contains("surfaces") && !url.contains("folder_skill_set"), "unexpected enterprise types in {url}");
+    assert!(
+        url.contains("from%3A%3C%40U_ME%3E"),
+        "expected from:<@U_ME> in {url}"
+    );
+    assert!(
+        !url.contains("surfaces") && !url.contains("folder_skill_set"),
+        "unexpected enterprise types in {url}"
+    );
     assert!(
         host_fb.view_messages()[fb_before..].iter().any(|(_, p)| {
             p.contains("\"type\":\"fileSearchResults\"")
@@ -8732,16 +8736,23 @@ fn scenario_pdf_viewer_chunked_streaming_and_magic_validation() {
         .unwrap();
     let msgs = &host.tab_messages()[before..];
     assert!(
-        msgs.iter()
-            .any(|(tid, k, p)| tid == "file" && k == "file:F_PDF_38MB" && p.contains("\"mediaChunked\":true")),
+        msgs.iter().any(|(tid, k, p)| tid == "file"
+            && k == "file:F_PDF_38MB"
+            && p.contains("\"mediaChunked\":true")),
         "expected State snapshot with mediaChunked:true"
     );
     let chunks: Vec<&String> = msgs
         .iter()
-        .filter(|(tid, k, p)| tid == "file" && k == "file:F_PDF_38MB" && p.contains("\"type\":\"mediaChunk\""))
+        .filter(|(tid, k, p)| {
+            tid == "file" && k == "file:F_PDF_38MB" && p.contains("\"type\":\"mediaChunk\"")
+        })
         .map(|(_, _, p)| p)
         .collect();
-    assert_eq!(chunks.len(), 3, "3.8 MiB raw -> ~5.07 MiB base64 -> 3 x 2 MiB chunks");
+    assert_eq!(
+        chunks.len(),
+        3,
+        "3.8 MiB raw -> ~5.07 MiB base64 -> 3 x 2 MiB chunks"
+    );
     assert!(msgs.iter().all(|(_, _, p)| p.len() < 3 * 1024 * 1024));
 
     // 2. Non-PDF bytes fail gracefully with a clear error message instead of corrupting PDF.js.

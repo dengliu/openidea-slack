@@ -7120,7 +7120,10 @@ impl SlackPlugin {
             && data_url.len() > INLINE_MEDIA_DATA_URL_LIMIT
             && let Some((prefix, b64)) = data_url.split_once(";base64,")
         {
-            let mime = prefix.strip_prefix("data:").unwrap_or("application/pdf").to_owned();
+            let mime = prefix
+                .strip_prefix("data:")
+                .unwrap_or("application/pdf")
+                .to_owned();
             let transfer_id = format!("{file_id}:{}", b64.len());
             snap.media_chunked = true;
             snap.media_mime = Some(mime.clone());
