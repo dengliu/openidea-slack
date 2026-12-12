@@ -155,6 +155,11 @@ pub struct SlackState {
     pub pending_scroll_ts: BTreeMap<String, String>,
     /// Whether Slack reports earlier history before the oldest currently loaded message per tab key.
     pub history_has_more: BTreeMap<String, bool>,
+    /// Tier-2 `search.messages` delta polling watermarks and deduplication state.
+    pub last_search_inbox_ts: Option<String>,
+    pub last_search_channels_ts: Option<String>,
+    pub search_seen_keys: BTreeSet<String>,
+    pub search_missing_scope: bool,
     pub last_error: Option<String>,
     pub auth_expired: bool,
     pub rate_limited_hint: Option<String>,
@@ -839,6 +844,11 @@ impl SlackState {
             && let Ok(v) = serde_json::from_str::<u32>(&raw)
         {
             s.active_poll_interval_sec = v.clamp(3, 120);
+        }
+        if let Some(raw) = host::setting("searchPollIntervalSec")
+            && let Ok(v) = serde_json::from_str::<u32>(&raw)
+        {
+            s.search_poll_interval_sec = if v == 0 { 0 } else { v.clamp(5, 120) };
         }
         if let Some(raw) = host::setting("backgroundPollIntervalSec")
             && let Ok(v) = serde_json::from_str::<u32>(&raw)

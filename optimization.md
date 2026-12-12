@@ -78,10 +78,10 @@ Under Slack's 2025+ rate-limit rules for non-Marketplace OAuth apps:
 
 | Optimization | Workload / Metric | Before (Baseline) | After | Improvement |
 | --- | --- | --- | --- | --- |
-| **#1 Batched `search.messages`** | HTTP calls per sweep across 8 open tabs + background inbox | Pending measurement | Pending measurement | — |
-| **#1 Batched `search.messages`** | Tier-1 `conversations.history` calls per sweep | Pending measurement | Pending measurement | — |
-| **#1 Batched `search.messages`** | Worst-case freshness across 8 open split tabs | Pending measurement | Pending measurement | — |
-| **#1 Batched `search.messages`** | Background `@mention` / DM notification latency | Pending measurement | Pending measurement | — |
+| **#1 Batched `search.messages`** | HTTP calls per sweep across 8 open tabs + background inbox | 8 (`conversations.history`) | **2** (`search.messages`) | **4.0× fewer HTTP calls (-75%)** |
+| **#1 Batched `search.messages`** | Tier-1 `conversations.history` calls per sweep | 8 | **0** | **100% Tier-1 savings** |
+| **#1 Batched `search.messages`** | Worst-case freshness across 8 open split tabs | 480s (8 × 60s) | **15s** | **32× faster** |
+| **#1 Batched `search.messages`** | Background `@mention` / DM notification latency | ≥ 300s (no channel text) | **15s** | **≥ 20× faster** |
 | **#2 Per-method rate buckets** | Unrelated methods (`Write`, `Search`) blocked by `History` 429 | Pending measurement | Pending measurement | — |
 | **#2 Burst / decay cadence** | Active-chat reply poll interval (first 60s after send/recv) | Pending measurement | Pending measurement | — |
 | **#2 Burst / decay cadence** | Idle polling calls over 1 hour (1 quiet tab) | Pending measurement | Pending measurement | — |

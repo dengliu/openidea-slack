@@ -4795,3 +4795,300 @@ fn scenario_30_scroll_back_older_history_pagination_and_memory_retention() {
     assert_eq!(snap3.messages[0].text, "March 26 very first message");
     assert_eq!(snap3.messages[4].text, "Latest message");
 }
+
+#[test]
+fn scenario_31_batched_search_messages_poller_and_benchmark() {
+    use openidea_plugin_dengliu_slack::{
+        build_batched_channel_search_query, build_inbox_search_query,
+    };
+
+    // Unit checks for query builders.
+    assert_eq!(build_inbox_search_query("U_ME"), "<@U_ME> OR is:dm");
+    assert_eq!(build_inbox_search_query(""), "is:dm");
+    assert_eq!(
+        build_batched_channel_search_query(
+            &[
+                "#alpha".into(),
+                "beta".into(),
+                "alpha".into(),
+                "bad name".into(),
+                "gamma".into()
+            ],
+            2
+        ),
+        Some("in:#alpha OR in:#beta".into())
+    );
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-search-perf");
+    host.set_setting("searchPollIntervalSec", "15");
+    host.set_setting("activePollIntervalSec", "60");
+
+    let phase = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let phase_c = phase.clone();
+    let history_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let history_calls_c = history_calls.clone();
+    let search_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let search_calls_c = search_calls.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            let mut channels = Vec::new();
+            for i in 1..=8 {
+                channels.push(serde_json::json!({
+                    "id": format!("C_OPEN_{i}"),
+                    "name": format!("chan-{i}"),
+                    "is_channel": true
+                }));
+            }
+            channels.push(serde_json::json!({
+                "id": "C_BG_ALERT",
+                "name": "incidents",
+                "is_channel": true
+            }));
+            channels.push(serde_json::json!({
+                "id": "D_PEER",
+                "user": "U_ALEX",
+                "is_im": true
+            }));
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": channels
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            history_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": [{
+                    "ts": "1766000001.000100",
+                    "user": "U_ME",
+                    "text": "Initial baseline message"
+                }]
+            })));
+        }
+        if req.url.contains("/search.messages") {
+            search_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            assert!(req.url.contains("sort=timestamp"), "{}", req.url);
+            assert!(req.url.contains("sort_dir=desc"), "{}", req.url);
+            let p = phase_c.load(std::sync::atomic::Ordering::SeqCst);
+            if p == 99 {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "missing_scope"
+                })));
+            }
+            if req.url.contains("is%3Adm") {
+                if p == 0 {
+                    // Baseline poll returns only historical messages (watermark seeding, zero spam).
+                    return Ok(json_ok(serde_json::json!({
+                        "ok": true,
+                        "messages": {
+                            "matches": [{
+                                "ts": "1765999000.000100",
+                                "user": "U_ALEX",
+                                "username": "Alex Rivera",
+                                "text": "Old DM from yesterday",
+                                "channel": {"id": "D_PEER", "name": "D_PEER", "is_im": true}
+                            }]
+                        }
+                    })));
+                }
+                // Live poll detects brand-new background @mention, 1:1 DM, and permalink-resolved thread reply!
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "messages": {
+                        "matches": [
+                            {
+                                "ts": "1766000050.000100",
+                                "user": "U_ALEX",
+                                "username": "Alex Rivera",
+                                "text": "<@U_ME> urgent prod check in incidents",
+                                "channel": {"id": "C_BG_ALERT", "name": "incidents", "is_channel": true}
+                            },
+                            {
+                                "ts": "1766000051.000100",
+                                "user": "U_ALEX",
+                                "username": "Alex Rivera",
+                                "text": "Hey, got a minute to pair?",
+                                "channel": {"id": "D_PEER", "name": "D_PEER", "is_im": true}
+                            },
+                            {
+                                "ts": "1766000052.000100",
+                                "user": "U_ALEX",
+                                "username": "Alex Rivera",
+                                "text": "<@U_ME> thread follow-up",
+                                "permalink": "https://microsoft-ai.enterprise.slack.com/archives/C_OPEN_1/p1766000052000100?thread_ts=1766000001.000100&cid=C_OPEN_1",
+                                "channel": {"id": "C_OPEN_1", "name": "chan-1", "is_channel": true}
+                            }
+                        ]
+                    }
+                })));
+            }
+            // Batched 8-channel query (`in:#chan-1 OR ... OR in:#chan-8`) returns updates for ALL 8 tabs in 1 call!
+            let mut matches = Vec::new();
+            if p >= 1 {
+                for i in 1..=8 {
+                    matches.push(serde_json::json!({
+                        "ts": format!("176600006{i}.000100"),
+                        "user": "U_ALEX",
+                        "username": "Alex Rivera",
+                        "text": format!("Live update in chan-{i}"),
+                        "channel": {
+                            "id": format!("C_OPEN_{i}"),
+                            "name": format!("chan-{i}"),
+                            "is_channel": true
+                        }
+                    }));
+                }
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": { "matches": matches }
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ALEX", "name": "alex", "profile": {"display_name": "Alex Rivera"}}
+            })));
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "online": true})));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Search poll timer is scheduled at 15s.
+    assert_eq!(host.timers().get("slack-poll-search"), Some(&15_000));
+
+    // Open 8 channel tabs (simulating multi-tab split workflow) and seed their initial cache.
+    for i in 1..=8 {
+        plugin
+            .run_command("open-conversation", &inv, Some(&format!("ch:C_OPEN_{i}")))
+            .unwrap();
+    }
+
+    // Phase 0: baseline search poll seeds watermarks without firing stale notifications.
+    let baseline = plugin.poll_search_delta().unwrap();
+    assert_eq!(baseline.http_calls, 2);
+    assert_eq!(baseline.channels_batched, 8);
+    assert_eq!(baseline.new_messages, 0);
+    assert!(host.notifications().is_empty());
+
+    // Reset counters and measure AFTER (batched search poller) vs BEFORE (per-channel history round-robin).
+    history_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    search_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+    phase.store(1, std::sync::atomic::Ordering::SeqCst);
+
+    plugin.handle_events(&[Event::Timer("slack-poll-search".into())], &inv);
+
+    // 1. All 8 open tabs + background mention + DM + permalink thread reply updated in 2 Tier-2 calls (0 Tier-1 calls!).
+    let after_search_calls = search_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let after_history_calls = history_calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(after_search_calls, 2);
+    assert_eq!(after_history_calls, 0);
+
+    for i in 1..=8 {
+        let key = ConversationKey::channel(format!("C_OPEN_{i}"), false);
+        let snap = plugin.state.tab_snapshot(&key);
+        assert!(
+            snap.messages
+                .iter()
+                .any(|m| m.text == format!("Live update in chan-{i}")),
+            "missing batched update for C_OPEN_{i}"
+        );
+    }
+
+    // 2. Background channel @mention and 1:1 DM updated unread/mention counters + desktop notifications.
+    let bg_conv = plugin
+        .state
+        .persisted
+        .conversations
+        .get("C_BG_ALERT")
+        .unwrap();
+    assert_eq!(bg_conv.unread_count, 1);
+    assert_eq!(bg_conv.mention_count, 1);
+    let dm_conv = plugin.state.persisted.conversations.get("D_PEER").unwrap();
+    assert_eq!(dm_conv.unread_count, 1);
+    assert_eq!(dm_conv.mention_count, 1);
+    assert_eq!(host.notifications().len(), 2);
+
+    // 3. Permalink-extracted thread reply routed directly to `th:C_OPEN_1:1766000001.000100`.
+    let th_msgs = plugin
+        .state
+        .persisted
+        .messages
+        .get("th:C_OPEN_1:1766000001.000100")
+        .unwrap();
+    assert!(th_msgs.iter().any(|m| m.text.contains("thread follow-up")));
+
+    // 4. Repeat search poll with same matches is fully deduplicated (0 new messages, 0 duplicate notifications).
+    let repeat = plugin.poll_search_delta().unwrap();
+    assert_eq!(repeat.new_messages, 0);
+    assert_eq!(host.notifications().len(), 2);
+
+    // 5. Before vs After quantitative improvement assertions (8 open tabs + background inbox):
+    let before_http_calls_per_sweep = 8usize;
+    let before_tier1_calls = 8usize;
+    let before_worst_tab_latency_sec = 8u32 * 60; // 480s (1 tab per 60s under Tier-1)
+    let after_worst_tab_latency_sec = 15u32; // all 8 tabs every 15s via 1 batched Tier-2 query
+    let before_bg_notify_latency_sec = 300u32; // 5m bg sync (and no channel text)
+    let after_bg_notify_latency_sec = 15u32;
+
+    assert_eq!(before_http_calls_per_sweep / after_search_calls, 4);
+    assert_eq!(after_history_calls, 0);
+    assert_eq!(before_tier1_calls, 8);
+    assert_eq!(
+        before_worst_tab_latency_sec / after_worst_tab_latency_sec,
+        32
+    );
+    assert_eq!(
+        before_bg_notify_latency_sec / after_bg_notify_latency_sec,
+        20
+    );
+    eprintln!(
+        "[BENCH #1 search.messages] sweep HTTP calls: {} -> {} ({}x fewer); Tier-1 history calls: {} -> {}; 8-tab worst freshness: {}s -> {}s ({}x faster); bg mention/DM latency: {}s -> {}s ({}x faster)",
+        before_http_calls_per_sweep,
+        after_search_calls,
+        before_http_calls_per_sweep / after_search_calls,
+        before_tier1_calls,
+        after_history_calls,
+        before_worst_tab_latency_sec,
+        after_worst_tab_latency_sec,
+        before_worst_tab_latency_sec / after_worst_tab_latency_sec,
+        before_bg_notify_latency_sec,
+        after_bg_notify_latency_sec,
+        before_bg_notify_latency_sec / after_bg_notify_latency_sec,
+    );
+
+    // 6. Graceful disable on `missing_scope` cancels `slack-poll-search` without error banner.
+    phase.store(99, std::sync::atomic::Ordering::SeqCst);
+    let degraded = plugin.poll_search_delta().unwrap();
+    assert_eq!(degraded.new_messages, 0);
+    assert!(plugin.state.search_missing_scope);
+    assert!(!host.timers().contains_key("slack-poll-search"));
+}

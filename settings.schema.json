@@ -18,6 +18,12 @@
       "description": "Tier 1 REST polling cadence for the currently visible conversation tab (default 60s to respect Slack's 1 req/min history limit for non-Marketplace OAuth apps; 3–300 seconds).",
       "default": 60
     },
+    "searchPollIntervalSec": {
+      "type": "integer",
+      "title": "Real-Time Search Poll Interval (seconds)",
+      "description": "Tier 2 search.messages polling cadence for workspace-wide @mentions, DMs, and batched open/pinned channels (default 15s; 5–120 seconds, 0 disables).",
+      "default": 15
+    },
     "backgroundPollIntervalSec": {
       "type": "integer",
       "title": "Background Sync Interval (seconds)",
