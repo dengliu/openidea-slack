@@ -162,9 +162,30 @@ function formatFileEditedAgo(epochSec: number): string {
   return new Date(epochSec * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
+function highlightQueryTokens(text: string, query: string, keyPrefix: string): ReactNode[] {
+  const tokens = query
+    .trim()
+    .split(/\s+/)
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return [text];
+  const escaped = tokens.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = text.split(re);
+  return parts.map((part, i) =>
+    i % 2 === 1 ? (
+      <mark key={`${keyPrefix}-hl-${i}`} className="file-match-hl">
+        {part}
+      </mark>
+    ) : (
+      part
+    ),
+  );
+}
+
 function renderFileTitleWithEmojis(
   raw: string,
   customEmojis: Record<string, string> = {},
+  highlightQuery = "",
 ): ReactNode[] {
   const decoded = raw
     .replaceAll("&amp;", "&")
@@ -179,7 +200,9 @@ function renderFileTitleWithEmojis(
   let idx = 0;
   let m: RegExpExecArray | null;
   while ((m = re.exec(decoded)) !== null) {
-    if (m.index > last) out.push(decoded.slice(last, m.index));
+    if (m.index > last) {
+      out.push(...highlightQueryTokens(decoded.slice(last, m.index), highlightQuery, `seg-${idx++}`));
+    }
     const name = m[1]!.split("::")[0]!.toLowerCase();
     const resolved = resolveEmojiToken(m[0], customEmojis);
     if (resolved?.kind === "image") {
@@ -199,7 +222,9 @@ function renderFileTitleWithEmojis(
     }
     last = m.index + m[0].length;
   }
-  if (last < decoded.length) out.push(decoded.slice(last));
+  if (last < decoded.length) {
+    out.push(...highlightQueryTokens(decoded.slice(last), highlightQuery, `seg-${idx++}`));
+  }
   return out;
 }
 
@@ -216,6 +241,14 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   const [sidebarTab, setSidebarTab] = useState<"home" | "files">("home");
   const [fileFilter, setFileFilter] = useState<"all" | "canvas" | "files" | "starred">("all");
   const [fileQuery, setFileQuery] = useState("");
+  const [remoteFileSearch, setRemoteFileSearch] = useState<{
+    query: string;
+    filter: string;
+    files: SlackFile[];
+    error?: string | null;
+  } | null>(null);
+  const [fileSearchLoading, setFileSearchLoading] = useState(false);
+  const [selectedFileIndex, setSelectedFileIndex] = useState(-1);
   const [showNewCanvas, setShowNewCanvas] = useState(false);
   const [newCanvasTitle, setNewCanvasTitle] = useState("");
   const [query, setQuery] = useState("");
@@ -237,13 +270,28 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   useEffect(() => {
     window.openidea?.onMessage((raw) => {
       try {
-        const msg = JSON.parse(raw) as { type?: string; snapshot?: SidebarSnapshot };
+        const msg = JSON.parse(raw) as {
+          type?: string;
+          snapshot?: SidebarSnapshot;
+          query?: string;
+          filter?: string;
+          files?: SlackFile[];
+          error?: string | null;
+        };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
           setConnectingDesktopPush(false);
           if (msg.snapshot.workspaceHost) {
             setWorkspaceInput((prev) => (prev ? prev : msg.snapshot!.workspaceHost ?? ""));
           }
+        } else if (msg.type === "fileSearchResults") {
+          setRemoteFileSearch({
+            query: msg.query ?? "",
+            filter: msg.filter ?? "all",
+            files: msg.files ?? [],
+            error: msg.error ?? null,
+          });
+          setFileSearchLoading(false);
         }
       } catch {
         // Ignore malformed envelopes.
@@ -251,6 +299,28 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     });
     send({ op: "ready" });
   }, []);
+
+  // Debounced live Slack backend search when typing in the Files hub (matches Slack Desktop).
+  useEffect(() => {
+    const q = fileQuery.trim();
+    setSelectedFileIndex(-1);
+    if (
+      sidebarTab !== "files" ||
+      !snapshot?.authenticated ||
+      snapshot.demoMode ||
+      fileFilter === "starred" ||
+      q.length < 2
+    ) {
+      setFileSearchLoading(false);
+      if (q.length < 2) setRemoteFileSearch(null);
+      return;
+    }
+    setFileSearchLoading(true);
+    const timer = window.setTimeout(() => {
+      send({ op: "searchFiles", query: q, filter: fileFilter });
+    }, 260);
+    return () => window.clearTimeout(timer);
+  }, [sidebarTab, fileQuery, fileFilter, snapshot?.authenticated, snapshot?.demoMode]);
 
   // Close floating section / move menus when clicking outside.
   useEffect(() => {
@@ -923,20 +993,46 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
           {sidebarTab === "files" ? (() => {
             const allFiles = snapshot.files ?? [];
             const recentIds = snapshot.recentFileIds ?? [];
-            const q = fileQuery.trim().toLowerCase();
+            const trimmedQuery = fileQuery.trim();
+            const q = trimmedQuery.toLowerCase();
+            const matchesFilter = (f: SlackFile) => {
+              if (fileFilter === "canvas") return f.isCanvas || f.kind === "canvas";
+              if (fileFilter === "files") return !f.isCanvas && f.kind !== "canvas";
+              if (fileFilter === "starred") return f.isStarred;
+              return true;
+            };
             const matchesQuery = (f: SlackFile) =>
               !q ||
               f.title.toLowerCase().includes(q) ||
               f.name.toLowerCase().includes(q) ||
               f.authorName.toLowerCase().includes(q) ||
-              f.prettyType.toLowerCase().includes(q);
-            const filteredFiles = allFiles.filter((f) => {
-              if (!matchesQuery(f)) return false;
-              if (fileFilter === "canvas") return f.isCanvas || f.kind === "canvas";
-              if (fileFilter === "files") return !f.isCanvas && f.kind !== "canvas";
-              if (fileFilter === "starred") return f.isStarred;
-              return true;
-            });
+              f.prettyType.toLowerCase().includes(q) ||
+              (f.previewText?.toLowerCase().includes(q) ?? false);
+
+            const localFiltered = allFiles.filter((f) => matchesFilter(f) && matchesQuery(f));
+            const remoteHits =
+              q &&
+              remoteFileSearch &&
+              remoteFileSearch.query.toLowerCase() === q &&
+              remoteFileSearch.filter === fileFilter
+                ? remoteFileSearch.files.filter(matchesFilter)
+                : [];
+            // Merge Slack backend relevance-ranked results first, followed by any local-only matches.
+            const filteredFiles: SlackFile[] = [];
+            const seenIds = new Set<string>();
+            for (const f of remoteHits) {
+              if (!seenIds.has(f.id)) {
+                seenIds.add(f.id);
+                filteredFiles.push(f);
+              }
+            }
+            for (const f of localFiltered) {
+              if (!seenIds.has(f.id)) {
+                seenIds.add(f.id);
+                filteredFiles.push(f);
+              }
+            }
+
             const fileById = new Map(allFiles.map((f) => [f.id, f]));
             const recentFiles = !q && fileFilter === "all"
               ? recentIds
@@ -944,13 +1040,47 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                   .filter((f): f is SlackFile => !!f)
                   .slice(0, 5)
               : [];
-            const renderFileRow = (f: SlackFile, sectionPrefix: string) => {
+            const handleFileSearchKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+              if (e.key === "ArrowDown") {
+                e.preventDefault();
+                if (filteredFiles.length > 0) {
+                  setSelectedFileIndex((prev) => (prev + 1) % filteredFiles.length);
+                }
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                if (filteredFiles.length > 0) {
+                  setSelectedFileIndex((prev) =>
+                    prev <= 0 ? filteredFiles.length - 1 : prev - 1,
+                  );
+                }
+              } else if (e.key === "Enter") {
+                e.preventDefault();
+                const target =
+                  selectedFileIndex >= 0 && selectedFileIndex < filteredFiles.length
+                    ? filteredFiles[selectedFileIndex]
+                    : filteredFiles[0];
+                if (target) {
+                  send({ op: "openFile", fileId: target.id, focus: true, split: false });
+                } else if (trimmedQuery && snapshot.authenticated && !snapshot.demoMode) {
+                  setFileSearchLoading(true);
+                  send({ op: "searchFiles", query: trimmedQuery, filter: fileFilter });
+                }
+              } else if (e.key === "Escape" && fileQuery) {
+                e.preventDefault();
+                setFileQuery("");
+                setRemoteFileSearch(null);
+                setSelectedFileIndex(-1);
+              }
+            };
+            const renderFileRow = (f: SlackFile, sectionPrefix: string, rowIdx = -1) => {
               const edited = formatFileEditedAgo(f.updated || f.created);
+              const isSelected = sectionPrefix === "all" && rowIdx >= 0 && rowIdx === selectedFileIndex;
               return (
                 <div
                   key={`${sectionPrefix}:${f.id}`}
                   role="treeitem"
-                  className="file-row"
+                  aria-selected={isSelected}
+                  className={`file-row ${isSelected ? "selected" : ""}`}
                   onClick={() => send({ op: "openFile", fileId: f.id, focus: true, split: false })}
                 >
                   <span className={`file-type-badge kind-${f.kind}`} aria-hidden="true">
@@ -958,7 +1088,7 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                   </span>
                   <div className="file-row-main">
                     <div className="file-row-title">
-                      {renderFileTitleWithEmojis(f.title, snapshot.customEmojis)}
+                      {renderFileTitleWithEmojis(f.title, snapshot.customEmojis, trimmedQuery)}
                     </div>
                     <div className="file-row-meta">
                       <span>{f.isCanvas ? "Canvas" : f.prettyType}</span>
@@ -1006,9 +1136,14 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                       type="search"
                       className="search-input"
                       value={fileQuery}
-                      placeholder="Search canvases and files…"
+                      placeholder="Search all canvases and files…"
                       aria-label="Search Slack canvases and files"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
                       onChange={(e) => setFileQuery(e.target.value)}
+                      onKeyDown={handleFileSearchKeyDown}
                     />
                   </div>
                   <button
@@ -1107,22 +1242,31 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                   <div className="section">
                     <div className="section-header-row">
                       <span className="files-section-heading">
-                        {fileFilter === "canvas"
-                          ? "Canvases"
-                          : fileFilter === "files"
-                            ? "Files"
-                            : fileFilter === "starred"
-                              ? "Starred"
-                              : "All files"}
+                        {trimmedQuery
+                          ? `Results for "${trimmedQuery}"`
+                          : fileFilter === "canvas"
+                            ? "Canvases"
+                            : fileFilter === "files"
+                              ? "Files"
+                              : fileFilter === "starred"
+                                ? "Starred"
+                                : "All files"}
                       </span>
+                      {fileSearchLoading && (
+                        <span className="pill" role="status" aria-live="polite">
+                          Searching Slack…
+                        </span>
+                      )}
                     </div>
                     {filteredFiles.length > 0 ? (
-                      filteredFiles.map((f) => renderFileRow(f, "all"))
+                      filteredFiles.map((f, idx) => renderFileRow(f, "all", idx))
                     ) : (
                       <div className="empty-state" style={{ padding: "18px 12px" }}>
-                        {allFiles.length === 0
-                          ? "No canvases or files synced yet. Open a channel with shared files or click Refresh."
-                          : "No matching canvases or files."}
+                        {fileSearchLoading
+                          ? `Searching Slack for "${trimmedQuery}"…`
+                          : allFiles.length === 0
+                            ? "No canvases or files synced yet. Open a channel with shared files or click Refresh."
+                            : "No matching canvases or files."}
                       </div>
                     )}
                   </div>

@@ -509,4 +509,104 @@ describe("SidebarApp", () => {
     await user.click(screen.getByRole("button", { name: "Dismiss desktop push notice" }));
     expect(posted).toContainEqual({ op: "dismissDesktopPushPaused" });
   });
+
+  it("queries Slack backend live when typing in Files hub, highlights matches, and supports Arrow/Enter open", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          demoMode: false,
+          syncMode: "desktopRtm",
+          files: [
+            {
+              id: "F_LOCAL",
+              title: "Local Cached Note",
+              name: "local.canvas",
+              filetype: "quip",
+              prettyType: "Canvas",
+              mimetype: "application/vnd.slack-docs",
+              size: 512,
+              userId: "U_ME",
+              authorName: "Deng Liu",
+              created: 1765900000,
+              updated: 1765905000,
+              kind: "canvas",
+              isCanvas: true,
+              isStarred: false,
+            },
+          ],
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Files/ }));
+    const input = screen.getByLabelText("Search Slack canvases and files");
+    await user.type(input, "storage");
+
+    // Wait past 260ms debounce for backend searchFiles command.
+    await new Promise((r) => setTimeout(r, 320));
+    expect(posted).toContainEqual({
+      op: "searchFiles",
+      query: "storage",
+      filter: "all",
+    });
+
+    // Host returns remote workspace Canvases discovered via Slack search API!
+    emit({
+      type: "fileSearchResults",
+      query: "storage",
+      filter: "all",
+      files: [
+        {
+          id: "F_REMOTE_1",
+          title: "HPC Storage Canvas.",
+          name: "hpc-storage.canvas",
+          filetype: "quip",
+          prettyType: "Canvas",
+          mimetype: "application/vnd.slack-docs",
+          size: 4096,
+          userId: "U_SRINATH",
+          authorName: "Srinath Premachandran",
+          created: 1765900000,
+          updated: 1765906000,
+          kind: "canvas",
+          isCanvas: true,
+          isStarred: false,
+        },
+        {
+          id: "F_REMOTE_2",
+          title: "RFC : Storage Governance",
+          name: "rfc-storage.canvas",
+          filetype: "quip",
+          prettyType: "Canvas",
+          mimetype: "application/vnd.slack-docs",
+          size: 2048,
+          userId: "U_ALEX",
+          authorName: "Alex Rivera",
+          created: 1765900000,
+          updated: 1765904000,
+          kind: "canvas",
+          isCanvas: true,
+          isStarred: false,
+        },
+      ],
+    });
+
+    expect(screen.getByText("Srinath Premachandran", { exact: false })).toBeInTheDocument();
+    const marks = document.querySelectorAll("mark.file-match-hl");
+    expect(marks.length).toBeGreaterThanOrEqual(2);
+    expect(marks[0]?.textContent?.toLowerCase()).toBe("storage");
+
+    // ArrowDown twice selects the second remote Canvas ("RFC : Storage Governance"), Enter opens it!
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(posted).toContainEqual({
+      op: "openFile",
+      fileId: "F_REMOTE_2",
+      focus: true,
+      split: false,
+    });
+  });
 });

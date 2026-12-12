@@ -89,6 +89,11 @@ pub enum SidebarCommand {
         section_id: String,
     },
     RefreshFiles,
+    SearchFiles {
+        query: String,
+        #[serde(default)]
+        filter: String,
+    },
     OpenFile {
         file_id: String,
         #[serde(default)]
@@ -262,8 +267,20 @@ pub enum FileTabOutbound {
     rename_all_fields = "camelCase"
 )]
 pub enum SidebarOutbound {
-    State { snapshot: Box<SidebarSnapshot> },
-    Toast { level: String, message: String },
+    State {
+        snapshot: Box<SidebarSnapshot>,
+    },
+    FileSearchResults {
+        query: String,
+        filter: String,
+        files: Vec<crate::model::SlackFile>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    Toast {
+        level: String,
+        message: String,
+    },
 }
 
 /// Outbound envelopes pushed from Rust Wasm to a specific `web/chat.html` tab instance.

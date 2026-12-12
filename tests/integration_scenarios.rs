@@ -4072,6 +4072,12 @@ fn scenario_25_slack_canvases_and_files_in_openidea_tab() {
                 "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
             })));
         }
+        if req.url.contains("/search.files") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "files": { "matches": [] }
+            })));
+        }
         if req.url.contains("/users.channelSections.list") {
             return Ok(json_ok(serde_json::json!({"ok": false, "error": "missing_scope"})));
         }
@@ -6910,4 +6916,236 @@ fn scenario_38_slack_permalink_quoted_thread_preview_self_heal_and_in_ide_jump()
             .contains_key(&("thread".into(), "th:C0ALG8PC91B:1796248596.630519".into())),
         "thread tab must open inside OpenIDEA"
     );
+}
+
+#[test]
+fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    slack_api::set_desktop_api_preferred(false);
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-file-search");
+    host.set_setting("workspaceHost", r#""microsoft-ai.enterprise.slack.com""#);
+
+    let search_files_queries = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let search_files_queries_c = search_files_queries.clone();
+    let module_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let module_calls_c = module_calls.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "E06TQF57079",
+                "enterprise_id": "E06TQF57079",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/auth.teams.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "teams": [{"id": "T0A6WG3B371", "name": "Microsoft AI Core"}]
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_ENG", "name": "engineering", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/files.list") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "files": []
+            })));
+        }
+        if req.url.contains("/search.files") {
+            search_files_queries_c.lock().unwrap().push(req.url.clone());
+            assert!(req.url.contains("team_id=T0A6WG3B371"), "{}", req.url);
+            if req.url.contains("type%3Aspaces") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "files": {
+                        "matches": [{
+                            "id": "F_STORAGE_CANVAS",
+                            "title": "HPC Storage Canvas.",
+                            "name": "hpc-storage.canvas",
+                            "filetype": "quip",
+                            "pretty_type": "Canvas",
+                            "mimetype": "application/vnd.slack-docs",
+                            "user": "U_SRINATH",
+                            "created": 1765900000,
+                            "updated": 1765906000,
+                            "url_private_download": "https://files.slack.com/files-pri/T1-F_STORAGE_CANVAS/download/canvas.html",
+                            "permalink": "https://microsoft-ai.enterprise.slack.com/docs/T0A6WG3B371/F_STORAGE_CANVAS"
+                        }]
+                    }
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "files": {
+                    "matches": [{
+                        "id": "F_STORAGE_PDF",
+                        "title": "Run 6.6 checkpoint storage estimate.pdf",
+                        "name": "storage.pdf",
+                        "filetype": "pdf",
+                        "pretty_type": "PDF",
+                        "mimetype": "application/pdf",
+                        "user": "U_ME",
+                        "created": 1765900000,
+                        "updated": 1765905000
+                    }]
+                }
+            })));
+        }
+        if req.url.contains("/search.modules.canvases") || req.url.contains("/search.modules.files")
+        {
+            module_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "items": [{
+                    "id": "F_MODULE_CANVAS",
+                    "title": "RFC : Storage Governance",
+                    "name": "rfc-storage.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "user": "U_SRINATH",
+                    "created": 1765900000,
+                    "updated": 1765907000
+                }]
+            })));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_STORAGE_CANVAS",
+                    "title": "HPC Storage Canvas.",
+                    "name": "hpc-storage.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "user": "U_SRINATH",
+                    "created": 1765900000,
+                    "updated": 1765906000,
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_STORAGE_CANVAS/download/canvas.html"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+                body: b"<h1>HPC Storage Canvas</h1><p>Live content</p>".to_vec(),
+            });
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": "U_SRINATH",
+                    "name": "srinathp",
+                    "profile": {"display_name": "Srinath Premachandran"}
+                }
+            })));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // 1. Live backend search on OAuth (`search.files` + `type:spaces` Canvas merge) finds both
+    //    workspace Canvases and regular PDFs, resolves author display names, and pushes `fileSearchResults`!
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "searchFiles",
+                    "query": "storage",
+                    "filter": "all"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+
+    let view_msgs = host.view_messages();
+    let search_out: Value = view_msgs
+        .iter()
+        .rev()
+        .filter(|(v, _)| v == "slack")
+        .filter_map(|(_, raw)| serde_json::from_str::<Value>(raw).ok())
+        .find(|v| v["type"] == "fileSearchResults")
+        .expect("missing fileSearchResults outbound event");
+    assert_eq!(search_out["query"], "storage");
+    let found_ids: Vec<&str> = search_out["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["id"].as_str())
+        .collect();
+    assert_eq!(found_ids, vec!["F_STORAGE_CANVAS", "F_STORAGE_PDF"]);
+    assert_eq!(
+        search_out["files"][0]["authorName"],
+        "Srinath Premachandran"
+    );
+
+    // 2. Clicking a remotely discovered Canvas opens it immediately as a keyed OpenIDEA editor tab!
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "openFile",
+                    "fileId": "F_STORAGE_CANVAS",
+                    "split": false
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert!(
+        host.web_tabs()
+            .contains_key(&("file".into(), "file:F_STORAGE_CANVAS".into()))
+    );
+
+    // 3. When verified Desktop `xoxc-` is active, `searchFiles` uses Slack Desktop's native
+    //    `search.modules.canvases` endpoint directly!
+    host.set_secret("slack_desktop_token", "xoxc-desktop-search");
+    host.set_secret("slack_cookie_d", "xoxd-desktop-cookie");
+    slack_api::set_desktop_api_preferred(true);
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "searchFiles",
+                    "query": "storage",
+                    "filter": "canvas"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert!(module_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert!(plugin.state.persisted.files.contains_key("F_MODULE_CANVAS"));
+
+    slack_api::set_desktop_api_preferred(false);
 }

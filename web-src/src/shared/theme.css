@@ -2618,8 +2618,19 @@ textarea:focus-visible {
   position: relative;
 }
 
-.file-row:hover {
+.file-row:hover,
+.file-row.selected {
   background: var(--bg-hover);
+}
+
+.file-row.selected {
+  outline: 1px solid var(--accent);
+}
+
+.file-match-hl {
+  background: transparent;
+  color: inherit;
+  font-weight: 700;
 }
 
 .file-row-main {

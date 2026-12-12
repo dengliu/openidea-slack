@@ -1560,7 +1560,7 @@ pub fn list_files(
     Ok(out)
 }
 
-/// Searches Slack Files & Canvases (`search.files`).
+/// Searches Slack Files & Canvases (`search.files`) sorted by relevance (`score`) or recency (`timestamp`).
 pub fn search_files(
     workspace_host: Option<&str>,
     query: &str,
@@ -1568,12 +1568,34 @@ pub fn search_files(
     team_id: Option<&str>,
     users: &BTreeMap<String, UserProfile>,
 ) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    search_files_sorted(workspace_host, query, count, "score", team_id, users)
+}
+
+pub fn search_files_sorted(
+    workspace_host: Option<&str>,
+    query: &str,
+    count: u32,
+    sort: &str,
+    team_id: Option<&str>,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
     let count_str = count.clamp(1, 100).to_string();
-    let mut params = vec![("query", query), ("count", count_str.as_str())];
+    let mut params = vec![
+        ("query", query),
+        ("count", count_str.as_str()),
+        ("sort", sort),
+        ("sort_dir", "desc"),
+    ];
     if let Some(tid) = team_id.filter(|t| t.starts_with('T')) {
         params.push(("team_id", tid));
     }
-    let v = get_query(workspace_host, "search.files", SECRET_USER_TOKEN, &params)?;
+    let v = get_query_timeout(
+        workspace_host,
+        "search.files",
+        SECRET_USER_TOKEN,
+        &params,
+        3_000,
+    )?;
     let matches = v["files"]["matches"]
         .as_array()
         .cloned()
@@ -1585,6 +1607,154 @@ pub fn search_files(
         }
     }
     Ok(out)
+}
+
+/// Calls Slack Desktop's first-party `search.modules.files` or `search.modules.canvases`
+/// endpoint when a verified `xoxc-` desktop session is active (matching native Slack Desktop's
+/// typeahead All Files / Canvases search across Enterprise Grid).
+pub fn search_file_module(
+    workspace_host: Option<&str>,
+    module: &str,
+    query: &str,
+    count: u32,
+    sort: &str,
+    team_id: Option<&str>,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    let method = match module {
+        "canvases" => "search.modules.canvases",
+        _ => "search.modules.files",
+    };
+    let secret_name = if is_desktop_api_preferred() && host::secret_is_set(SECRET_DESKTOP_TOKEN) {
+        SECRET_DESKTOP_TOKEN
+    } else if host::secret_is_set(SECRET_COOKIE_D) && host::secret_is_set(SECRET_USER_TOKEN) {
+        SECRET_USER_TOKEN
+    } else {
+        return Err(SlackApiError::Api("not_allowed_token_type".into()));
+    };
+    let count_str = count.clamp(1, 50).to_string();
+    let mut params = vec![
+        ("module", module),
+        ("query", query),
+        ("count", count_str.as_str()),
+        ("sort", sort),
+        ("sort_dir", "desc"),
+        ("extracts", "0"),
+    ];
+    if let Some(tid) = team_id.filter(|t| t.starts_with('T')) {
+        params.push(("team_id", tid));
+    }
+    let v = post_form_with_secret_timeout(workspace_host, method, secret_name, &params, 2_500)?;
+    let items = v["items"]
+        .as_array()
+        .or_else(|| v["files"]["matches"].as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(items.len());
+    for item in &items {
+        if let Some(parsed) = crate::slack_files::parse_slack_file(item, users) {
+            out.push(parsed);
+        }
+    }
+    Ok(out)
+}
+
+/// Workspace-wide Slack File & Canvas search matching native Slack Desktop:
+/// - Prefers Slack Desktop's `search.modules.canvases` + `search.modules.files` when `xoxc-` is active.
+/// - Automatically falls back to / supplements with standard `search.files` (including `type:spaces`
+///   for Canvases so Canvases are always surfaced alongside regular files).
+pub fn search_files_workspace(
+    workspace_host: Option<&str>,
+    query: &str,
+    filter: &str,
+    team_id: Option<&str>,
+    users: &BTreeMap<String, UserProfile>,
+) -> Result<Vec<crate::model::SlackFile>, SlackApiError> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+    fn push_unique(
+        merged: &mut Vec<crate::model::SlackFile>,
+        seen: &mut std::collections::BTreeSet<String>,
+        items: Vec<crate::model::SlackFile>,
+    ) {
+        for f in items {
+            if seen.insert(f.id.clone()) {
+                merged.push(f);
+            }
+        }
+    }
+
+    let mut merged: Vec<crate::model::SlackFile> = Vec::new();
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut last_err: Option<SlackApiError> = None;
+
+    let wants_canvases = filter == "canvas" || filter == "all" || filter.is_empty();
+    let wants_other_files = filter != "canvas";
+
+    // 1. Desktop `xoxc-` fast path (`search.modules.canvases` / `search.modules.files`).
+    let has_desktop_session = (is_desktop_api_preferred()
+        && host::secret_is_set(SECRET_DESKTOP_TOKEN))
+        || (host::secret_is_set(SECRET_COOKIE_D) && !host::secret_is_set(SECRET_DESKTOP_TOKEN));
+    if has_desktop_session {
+        if wants_canvases {
+            match search_file_module(workspace_host, "canvases", q, 25, "score", team_id, users) {
+                Ok(items) => push_unique(&mut merged, &mut seen, items),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if wants_other_files {
+            match search_file_module(workspace_host, "files", q, 30, "score", team_id, users) {
+                Ok(items) => push_unique(&mut merged, &mut seen, items),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+
+    // 2. Standard Slack Web API `search.files` (primary on OAuth `xoxp-`, fallback if modules returned empty).
+    if merged.is_empty() {
+        if filter == "canvas" {
+            let canvas_q = if q.contains("type:") {
+                q.to_owned()
+            } else {
+                format!("{q} type:spaces")
+            };
+            match search_files_sorted(workspace_host, &canvas_q, 40, "score", team_id, users) {
+                Ok(items) => push_unique(&mut merged, &mut seen, items),
+                Err(e) => last_err = Some(e),
+            }
+        } else {
+            // Query both Canvases (`type:spaces`) and all files so Canvases are always found.
+            if wants_canvases && !q.contains("type:") {
+                let canvas_q = format!("{q} type:spaces");
+                if let Ok(canvases) =
+                    search_files_sorted(workspace_host, &canvas_q, 20, "score", team_id, users)
+                {
+                    push_unique(&mut merged, &mut seen, canvases);
+                }
+            }
+            match search_files_sorted(workspace_host, q, 40, "score", team_id, users) {
+                Ok(items) => push_unique(&mut merged, &mut seen, items),
+                Err(e) => last_err = Some(e),
+            }
+        }
+    }
+
+    if merged.is_empty()
+        && let Some(err) = last_err
+    {
+        return Err(err);
+    }
+
+    // Apply client-side filter guard so "Files" excludes Canvases and "Canvases" includes only Canvases.
+    if filter == "canvas" {
+        merged.retain(|f| f.is_canvas || f.kind == crate::model::SlackFileKind::Canvas);
+    } else if filter == "files" {
+        merged.retain(|f| !f.is_canvas && f.kind != crate::model::SlackFileKind::Canvas);
+    }
+
+    Ok(merged)
 }
 
 /// Resolves a Slack channel's display name (`conversations.info`) for `#C...` Canvas mentions.
