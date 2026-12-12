@@ -8770,3 +8770,124 @@ fn scenario_pdf_viewer_chunked_streaming_and_magic_validation() {
 
     slack_api::set_desktop_api_preferred(false);
 }
+
+#[test]
+fn scenario_46_reaction_hover_users_backfill_and_rtm_tracking() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-rx");
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_HPC", "name": "hpc-storage", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [{
+                    "ts": "1765900001.000100",
+                    "user": "U_BINGYU",
+                    "text": "Cluster rollout done!",
+                    "reactions": [
+                        {
+                            "name": "ty",
+                            "count": 3,
+                            "users": ["U_BINGYU", "U_ME", "U_HARAM"]
+                        }
+                    ]
+                }]
+            })));
+        }
+        if req.url.contains("/reactions.get") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "message": {
+                    "ts": "1765900001.000100",
+                    "reactions": [{
+                        "name": "ty",
+                        "count": 3,
+                        "users": ["U_BINGYU", "U_ME", "U_HARAM"]
+                    }]
+                }
+            })));
+        }
+        if req.url.contains("/users.info") {
+            if req.url.contains("U_BINGYU") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "user": {"id": "U_BINGYU", "name": "bingyu", "profile": {"display_name": "Bingyu Shen"}}
+                })));
+            }
+            if req.url.contains("U_HARAM") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "user": {"id": "U_HARAM", "name": "haram", "profile": {"display_name": "Haram Kim"}}
+                })));
+            }
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    let key = ConversationKey::channel("C_HPC", false);
+    plugin
+        .open_conversation_tab(&key, true, false, &inv)
+        .unwrap();
+
+    // 1. History sync preserves all reactor IDs on `Reaction::users`.
+    let snap = plugin.state.tab_snapshot(&key);
+    let rx = &snap.messages[0].reactions[0];
+    assert_eq!(rx.name, "ty");
+    assert_eq!(rx.users, vec!["U_BINGYU", "U_ME", "U_HARAM"]);
+    assert!(rx.reacted_by_me);
+
+    // 2. Simulating a legacy cached reaction with empty `users`: `resolveReactionUsers` backfills
+    //    via `reactions.get` + resolves missing reactor display names via `users.info`!
+    plugin
+        .state
+        .persisted
+        .messages
+        .get_mut(&key.as_key_string())
+        .unwrap()[0]
+        .reactions[0]
+        .users
+        .clear();
+    plugin.state.persisted.users.clear();
+
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                key.as_key_string(),
+                r#"{"op":"resolveReactionUsers","ts":"1765900001.000100","name":"ty"}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+
+    let resolved_snap = plugin.state.tab_snapshot(&key);
+    let resolved_rx = &resolved_snap.messages[0].reactions[0];
+    assert_eq!(resolved_rx.users, vec!["U_BINGYU", "U_ME", "U_HARAM"]);
+    assert_eq!(
+        resolved_snap.users.get("U_BINGYU").map(String::as_str),
+        Some("Bingyu Shen")
+    );
+    assert_eq!(
+        resolved_snap.users.get("U_HARAM").map(String::as_str),
+        Some("Haram Kim")
+    );
+}

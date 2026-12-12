@@ -2142,6 +2142,11 @@ impl SlackState {
             for ru in &m.reply_users {
                 needed_uids.insert(ru.as_str());
             }
+            for rx in &m.reactions {
+                for uid in &rx.users {
+                    needed_uids.insert(uid.as_str());
+                }
+            }
             for att in &m.attachments {
                 if let Some(quid) = att.quote_user_id.as_deref() {
                     needed_uids.insert(quid);
@@ -2492,6 +2497,7 @@ impl SlackState {
                         name: "eyes".into(),
                         count: 2,
                         reacted_by_me: false,
+                        users: vec!["U_ALEX".into(), "U_MAYA".into()],
                     }]
                 } else {
                     Vec::new()

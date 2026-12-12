@@ -234,6 +234,9 @@ pub struct Reaction {
     pub name: String,
     pub count: u32,
     pub reacted_by_me: bool,
+    /// Slack user IDs (`U...`) who added this reaction, in Slack's order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub users: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

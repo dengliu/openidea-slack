@@ -217,6 +217,10 @@ pub enum TabCommand {
         name: String,
         add: bool,
     },
+    ResolveReactionUsers {
+        ts: String,
+        name: String,
+    },
     OpenLocation {
         path: String,
         /// 1-based line number from extracted CodeAnchor.

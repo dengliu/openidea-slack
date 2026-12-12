@@ -1391,6 +1391,15 @@ impl SlackPlugin {
                     now_sec,
                 );
             }
+            for rx in &msg.reactions {
+                for uid in rx.users.iter().take(12) {
+                    self.state.enqueue_enrich(
+                        crate::state::EnrichItem::UserInfo(uid.clone()),
+                        &key_str,
+                        now_sec,
+                    );
+                }
+            }
         }
 
         // 2. `<@U...>` mentions in channel topic/purpose and recent messages.
@@ -2894,6 +2903,102 @@ impl SlackPlugin {
         changed
     }
 
+    fn resolve_reaction_users_for_message(
+        &mut self,
+        key: &ConversationKey,
+        ts: &str,
+        name: &str,
+    ) {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        let key_str = key.as_key_string();
+        let ws_host = self.workspace_host().map(str::to_owned);
+        let current_uid = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.clone())
+            .unwrap_or_default();
+
+        let needs_backfill = self
+            .state
+            .persisted
+            .messages
+            .get(&key_str)
+            .and_then(|list| list.iter().find(|m| m.ts == ts))
+            .and_then(|m| m.reactions.iter().find(|r| r.name == name))
+            .is_some_and(|r| r.users.len() < (r.count as usize).min(12));
+
+        let mut changed = false;
+        if needs_backfill {
+            let res = slack_api::get_message_reactions(
+                ws_host.as_deref(),
+                &key.channel_id,
+                ts,
+                &current_uid,
+            );
+            let res = match res {
+                Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                    slack_api::get_message_reactions(
+                        ws_host.as_deref(),
+                        &key.channel_id,
+                        ts,
+                        &current_uid,
+                    )
+                }
+                other => other,
+            };
+            if let Ok(fresh_reactions) = res
+                && let Some(list) = self.state.persisted.messages.get_mut(&key_str)
+                && let Some(msg) = list.iter_mut().find(|m| m.ts == ts)
+                && !fresh_reactions.is_empty()
+            {
+                msg.reactions = fresh_reactions;
+                changed = true;
+            }
+        }
+
+        let missing_uids: Vec<String> = self
+            .state
+            .persisted
+            .messages
+            .get(&key_str)
+            .and_then(|list| list.iter().find(|m| m.ts == ts))
+            .and_then(|m| m.reactions.iter().find(|r| r.name == name))
+            .map(|r| {
+                r.users
+                    .iter()
+                    .filter(|uid| {
+                        !uid.is_empty()
+                            && **uid != current_uid
+                            && self
+                                .state
+                                .persisted
+                                .users
+                                .get(*uid)
+                                .is_none_or(|u| u.display_name.is_empty() || u.display_name == **uid)
+                    })
+                    .take(12)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        for uid in missing_uids {
+            if let Ok(profile) = slack_api::fetch_user_info(ws_host.as_deref(), &uid) {
+                self.state.persisted.users.insert(uid, profile);
+                changed = true;
+            }
+        }
+
+        if changed {
+            self.state.save();
+            self.push_tab_snapshot(key);
+        }
+    }
+
     fn apply_slack_event(&mut self, ev: &Value) -> bool {
         let kind = ev["type"].as_str().unwrap_or("");
         match kind {
@@ -2992,7 +3097,13 @@ impl SlackPlugin {
                 for (k, list) in &mut self.state.persisted.messages {
                     for m in list.iter_mut() {
                         if m.channel_id == channel_id && m.ts == ts {
-                            apply_reaction_locally(m, name, add, is_me);
+                            apply_reaction_locally(
+                                m,
+                                name,
+                                add,
+                                is_me,
+                                (!actor.is_empty()).then_some(actor),
+                            );
                             if let Some(parsed) = ConversationKey::parse(k) {
                                 touched_keys.push(parsed);
                             }
@@ -3009,6 +3120,13 @@ impl SlackPlugin {
                             &k.as_key_string(),
                             Self::now_epoch_sec(),
                         );
+                        if !actor.is_empty() && !is_me {
+                            self.state.enqueue_enrich(
+                                crate::state::EnrichItem::UserInfo(actor.to_owned()),
+                                &k.as_key_string(),
+                                Self::now_epoch_sec(),
+                            );
+                        }
                     }
                 }
                 if add && !self.state.enrich_queue.is_empty() {
@@ -4550,13 +4668,23 @@ impl SlackPlugin {
                         }
                     }
                 }
+                let my_uid = self
+                    .state
+                    .persisted
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.user_id.clone())
+                    .filter(|s| !s.is_empty());
                 if let Some(msgs) = self.state.persisted.messages.get_mut(&key_str)
                     && let Some(m) = msgs.iter_mut().find(|m| m.ts == ts)
                 {
-                    apply_reaction_locally(m, &name, add, true);
+                    apply_reaction_locally(m, &name, add, true, my_uid.as_deref());
                 }
                 self.state.save();
                 self.push_tab_snapshot(key);
+            }
+            TabCommand::ResolveReactionUsers { ts, name } => {
+                self.resolve_reaction_users_for_message(key, &ts, &name);
             }
             TabCommand::OpenLocation { path, line, column } => {
                 self.open_code_anchor(&path, line, column, ctx);
@@ -8563,18 +8691,34 @@ impl McpProvider for SlackPlugin {
     }
 }
 
-fn apply_reaction_locally(msg: &mut Message, name: &str, add: bool, is_me: bool) {
+fn apply_reaction_locally(
+    msg: &mut Message,
+    name: &str,
+    add: bool,
+    is_me: bool,
+    actor_uid: Option<&str>,
+) {
     if let Some(pos) = msg.reactions.iter().position(|r| r.name == name) {
         if add {
-            if !is_me || !msg.reactions[pos].reacted_by_me {
+            let already_tracked = actor_uid.is_some_and(|u| msg.reactions[pos].users.iter().any(|x| x == u));
+            if !already_tracked && (!is_me || !msg.reactions[pos].reacted_by_me) {
                 msg.reactions[pos].count = msg.reactions[pos].count.saturating_add(1);
+            }
+            if let Some(uid) = actor_uid.filter(|s| !s.is_empty())
+                && !msg.reactions[pos].users.iter().any(|x| x == uid)
+            {
+                msg.reactions[pos].users.push(uid.to_owned());
             }
             if is_me {
                 msg.reactions[pos].reacted_by_me = true;
             }
         } else {
-            if !is_me || msg.reactions[pos].reacted_by_me {
+            let was_tracked = actor_uid.is_some_and(|u| msg.reactions[pos].users.iter().any(|x| x == u));
+            if was_tracked || !is_me || msg.reactions[pos].reacted_by_me {
                 msg.reactions[pos].count = msg.reactions[pos].count.saturating_sub(1);
+            }
+            if let Some(uid) = actor_uid.filter(|s| !s.is_empty()) {
+                msg.reactions[pos].users.retain(|x| x != uid);
             }
             if is_me {
                 msg.reactions[pos].reacted_by_me = false;
@@ -8584,10 +8728,15 @@ fn apply_reaction_locally(msg: &mut Message, name: &str, add: bool, is_me: bool)
             }
         }
     } else if add {
+        let mut users = Vec::new();
+        if let Some(uid) = actor_uid.filter(|s| !s.is_empty()) {
+            users.push(uid.to_owned());
+        }
         msg.reactions.push(crate::model::Reaction {
             name: name.to_owned(),
             count: 1,
             reacted_by_me: is_me,
+            users,
         });
     }
 }

@@ -225,6 +225,7 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
   const [editingMsgTs, setEditingMsgTs] = useState<string | null>(null);
   const [deletingMsgTs, setDeletingMsgTs] = useState<string | null>(null);
   const [copiedLinkTs, setCopiedLinkTs] = useState<string | null>(null);
+  const resolvedReactionKeysRef = useRef<Set<string>>(new Set());
   const [scrollTarget, setScrollTarget] = useState<{ ts: string; seq: number } | null>(() =>
     initialSnapshot?.scrollToTs ? { ts: initialSnapshot.scrollToTs, seq: 1 } : null,
   );
@@ -1418,6 +1419,12 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                 send({ op: "toggleReaction", ts: msg.ts, name: emojiName, add });
                 setReactionPickerTs(null);
               }}
+              onResolveReactionUsers={(emojiName) => {
+                const cacheKey = `${msg.ts}:${emojiName}`;
+                if (resolvedReactionKeysRef.current.has(cacheKey)) return;
+                resolvedReactionKeysRef.current.add(cacheKey);
+                send({ op: "resolveReactionUsers", ts: msg.ts, name: emojiName });
+              }}
               onStartEdit={() => {
                 setMoreMenuTs(null);
                 setDeletingMsgTs(null);
@@ -1928,6 +1935,79 @@ const QUICK_REACTIONS: { name: string; emoji: string; label: string }[] = [
   { name: "raised_hands", emoji: "🙌", label: "Nicely done" },
 ];
 
+/**
+ * Formats reaction reactor names matching native Slack Desktop's hover popover
+ * (e.g. "Bingyu Shen, Srinath Premachandran, you, and Haram Kim").
+ */
+export function formatReactionActorsText(
+  reaction: Pick<Message["reactions"][number], "count" | "reactedByMe" | "users">,
+  currentUserId: string,
+  users: Record<string, string>,
+  userProfiles: Record<string, UserView>,
+): string {
+  const names: string[] = [];
+  let sawSelf = false;
+  let unresolvedCount = 0;
+
+  for (const uid of reaction.users ?? []) {
+    if (!uid) continue;
+    if (currentUserId && uid === currentUserId) {
+      if (!sawSelf) {
+        sawSelf = true;
+        names.push("you");
+      }
+      continue;
+    }
+    const resolved = userProfiles[uid]?.displayName || users[uid];
+    if (resolved && resolved !== uid) {
+      names.push(resolved);
+    } else {
+      unresolvedCount += 1;
+    }
+  }
+
+  if (reaction.reactedByMe && !sawSelf) {
+    names.push("you");
+  }
+
+  const totalCount = Math.max(reaction.count, names.length + unresolvedCount);
+  const missingOthers = Math.max(0, totalCount - names.length);
+
+  let displayItems: string[];
+  let trailingOthers = missingOthers;
+
+  if (names.length > 6) {
+    displayItems = names.slice(0, 5);
+    trailingOthers += names.length - 5;
+  } else {
+    displayItems = [...names];
+  }
+
+  if (displayItems.length === 0) {
+    return totalCount === 1 ? "1 person" : `${totalCount} people`;
+  }
+
+  if (displayItems[0] === "you") {
+    displayItems[0] = "You";
+  }
+
+  if (trailingOthers > 0) {
+    const othersLabel = trailingOthers === 1 ? "1 other" : `${trailingOthers} others`;
+    if (displayItems.length === 1) {
+      return `${displayItems[0]} and ${othersLabel}`;
+    }
+    return `${displayItems.join(", ")}, and ${othersLabel}`;
+  }
+
+  if (displayItems.length === 1) {
+    return displayItems[0]!;
+  }
+  if (displayItems.length === 2) {
+    return `${displayItems[0]} and ${displayItems[1]}`;
+  }
+  return `${displayItems.slice(0, -1).join(", ")}, and ${displayItems[displayItems.length - 1]}`;
+}
+
 function buildMessagePermalink(msg: Message, workspaceUrl?: string | null): string | null {
   if (msg.permalink) return msg.permalink;
   if (!workspaceUrl || !msg.channelId || !msg.ts) return null;
@@ -1959,6 +2039,7 @@ function MessageRow({
   onToggleMoreMenu,
   onCloseMoreMenu,
   onToggleReaction,
+  onResolveReactionUsers,
   onStartEdit,
   onCancelEdit,
   onSaveEdit,
@@ -1987,6 +2068,7 @@ function MessageRow({
   onToggleMoreMenu: () => void;
   onCloseMoreMenu: () => void;
   onToggleReaction: (emojiName: string, add: boolean) => void;
+  onResolveReactionUsers: (emojiName: string) => void;
   onStartEdit: () => void;
   onCancelEdit: () => void;
   onSaveEdit: (nextText: string) => void;
@@ -2012,6 +2094,46 @@ function MessageRow({
 
   const [editDraft, setEditDraft] = useState(msg.text);
   const editInputRef = useRef<HTMLTextAreaElement>(null);
+  const [hoveredReaction, setHoveredReaction] = useState<{
+    name: string;
+    pillCenterX: number;
+    cardLeft: number;
+    top: number;
+    below: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!hoveredReaction) return;
+    const clear = () => setHoveredReaction(null);
+    window.addEventListener("scroll", clear, true);
+    return () => window.removeEventListener("scroll", clear, true);
+  }, [hoveredReaction]);
+
+  const showReactionHover = (
+    reaction: Message["reactions"][number],
+    targetEl: HTMLElement,
+  ) => {
+    const rect = targetEl.getBoundingClientRect();
+    const pillCenterX = rect.left + rect.width / 2;
+    const halfCard = 115;
+    const vw = typeof window !== "undefined" ? window.innerWidth : 800;
+    const cardLeft = Math.max(halfCard + 8, Math.min(vw - halfCard - 8, pillCenterX));
+    const below = rect.top < 130;
+    const top = below ? rect.bottom + 8 : rect.top - 8;
+    setHoveredReaction({ name: reaction.name, pillCenterX, cardLeft, top, below });
+
+    const uids = reaction.users ?? [];
+    const hasMissingUsers =
+      uids.length < Math.min(reaction.count, 12) ||
+      uids.some((uid) => {
+        if (uid === currentUserId) return false;
+        const known = userProfiles[uid]?.displayName || users[uid];
+        return !known || known === uid;
+      });
+    if (hasMissingUsers) {
+      onResolveReactionUsers(reaction.name);
+    }
+  };
 
   useEffect(() => {
     if (isEditing) {
@@ -2366,7 +2488,14 @@ function MessageRow({
                 key={r.name}
                 className={`reaction-pill ${r.reactedByMe ? "mine" : ""}`}
                 aria-label={`:${r.name}: ${r.count}`}
-                title={`:${r.name}:`}
+                onMouseEnter={(e) => showReactionHover(r, e.currentTarget)}
+                onMouseLeave={() =>
+                  setHoveredReaction((cur) => (cur?.name === r.name ? null : cur))
+                }
+                onFocus={(e) => showReactionHover(r, e.currentTarget)}
+                onBlur={() =>
+                  setHoveredReaction((cur) => (cur?.name === r.name ? null : cur))
+                }
                 onClick={() => onToggleReaction(r.name, !r.reactedByMe)}
               >
                 {resolved?.kind === "image" ? (
@@ -2382,6 +2511,57 @@ function MessageRow({
               </button>
             );
           })}
+
+          {hoveredReaction && (() => {
+            const activeReaction = msg.reactions.find((r) => r.name === hoveredReaction.name);
+            if (!activeReaction) return null;
+            const resolved = resolveEmojiToken(activeReaction.name, customEmojis);
+            const actorsText = formatReactionActorsText(
+              activeReaction,
+              currentUserId,
+              users,
+              userProfiles,
+            );
+            const caretOffset = Math.max(
+              -92,
+              Math.min(92, hoveredReaction.pillCenterX - hoveredReaction.cardLeft),
+            );
+            return (
+              <div
+                role="tooltip"
+                className={`reaction-popover ${hoveredReaction.below ? "below" : "above"}`}
+                style={{
+                  left: hoveredReaction.cardLeft,
+                  top: hoveredReaction.top,
+                }}
+              >
+                <div className="reaction-popover-emoji" aria-hidden="true">
+                  {resolved?.kind === "image" ? (
+                    <img
+                      className="reaction-popover-custom-img"
+                      src={resolved.src}
+                      alt={`:${activeReaction.name}:`}
+                    />
+                  ) : resolved?.kind === "unicode" ? (
+                    <span className="reaction-popover-unicode">{resolved.glyph}</span>
+                  ) : (
+                    <span className="reaction-popover-code">:{activeReaction.name}:</span>
+                  )}
+                </div>
+                <div className="reaction-popover-text">
+                  <strong className="reaction-popover-actors">{actorsText}</strong>{" "}
+                  <span className="reaction-popover-suffix">
+                    reacted with :{activeReaction.name}:
+                  </span>
+                </div>
+                <span
+                  className="reaction-popover-caret"
+                  aria-hidden="true"
+                  style={{ left: `calc(50% + ${caretOffset}px)` }}
+                />
+              </div>
+            );
+          })()}
 
           {msg.reactions.length > 0 && (
             <div className="msg-reaction-wrap">
