@@ -420,13 +420,15 @@ describe("SidebarApp", () => {
 
     // Switch to Files hub tab.
     await user.click(screen.getByRole("tab", { name: /Files/ }));
-    expect(screen.getByText("Recently viewed")).toBeInTheDocument();
+    expect(screen.getAllByText("Recently viewed").length).toBeGreaterThan(0);
     expect(screen.getAllByAltText(":slack:").length).toBeGreaterThan(0);
     expect(screen.getAllByText(/Slack & 🤖 Tachyon CI\/CD/).length).toBeGreaterThan(0);
     expect(screen.getByText("Architecture Spec.pdf")).toBeInTheDocument();
 
-    // Filter to Canvases only.
-    await user.click(screen.getByRole("button", { name: "Canvases" }));
+    // Toggle PDFs off in the native 7 Types dropdown so only the Canvas remains.
+    await user.click(screen.getByRole("button", { name: /Filter by file types: 7 Types/ }));
+    await user.click(screen.getByRole("menuitemcheckbox", { name: "PDFs" }));
+    expect(screen.getByRole("button", { name: /Filter by file types: 6 Types/ })).toBeInTheDocument();
     expect(screen.getByText(/Slack & 🤖 Tachyon CI\/CD/)).toBeInTheDocument();
     expect(screen.queryByText("Architecture Spec.pdf")).not.toBeInTheDocument();
 
@@ -551,19 +553,23 @@ describe("SidebarApp", () => {
     const input = screen.getByLabelText("Search Slack canvases and files");
     await user.type(input, "storage");
 
-    // Wait past 260ms debounce for backend searchFiles command.
+    // Wait past 260ms debounce for backend queryFiles command.
     await new Promise((r) => setTimeout(r, 320));
-    expect(posted).toContainEqual({
-      op: "searchFiles",
-      query: "storage",
-      filter: "all",
-    });
+    const queryMsg = posted.find(
+      (m) => (m as { op?: string; query?: string }).op === "queryFiles" && (m as { query?: string }).query === "storage",
+    ) as { requestId?: number; sort?: string; scope?: string } | undefined;
+    expect(queryMsg).toBeDefined();
+    expect(queryMsg?.sort).toBe("score");
+    expect(queryMsg?.scope).toBe("all");
 
     // Host returns remote workspace Canvases discovered via Slack search API!
     emit({
       type: "fileSearchResults",
       query: "storage",
       filter: "all",
+      page: 1,
+      hasMore: false,
+      requestId: queryMsg?.requestId,
       files: [
         {
           id: "F_REMOTE_1",
@@ -770,5 +776,143 @@ describe("SidebarApp", () => {
     expect(screen.queryByText("Loading more files…")).not.toBeInTheDocument();
     fireEvent.scroll(tree);
     expect(posted.filter((m) => (m as { op?: string }).op === "loadMoreFiles")).toHaveLength(1);
+  });
+
+  it("matches native Slack Files filter UX: scope pills, 7 Types checklist, Sort dropdown, and Filter by modal (From, In, Date)", async () => {
+    const user = userEvent.setup();
+    const { posted, emit } = installBridge();
+    render(
+      <SidebarApp
+        initialSnapshot={demoSnapshot({
+          demoMode: false,
+          syncMode: "desktopRtm",
+          channels: [
+            {
+              id: "C_HPC",
+              kind: "channel",
+              name: "#sq-pi-sc-hpc-storage",
+              online: false,
+              unreadCount: 0,
+              mentionCount: 0,
+              isRepoChannel: false,
+              isPinned: false,
+              isMuted: false,
+            },
+          ],
+          dms: [
+            {
+              id: "D_FARAZ",
+              kind: "dm",
+              name: "@Faraz Shaikh",
+              peerUserId: "U_FARAZ",
+              online: true,
+              unreadCount: 0,
+              mentionCount: 0,
+              isRepoChannel: false,
+              isPinned: false,
+              isMuted: false,
+            },
+          ],
+          files: [
+            {
+              id: "F_1",
+              title: "HPC Storage Canvas.",
+              name: "hpc.canvas",
+              filetype: "quip",
+              prettyType: "Canvas",
+              mimetype: "application/vnd.slack-docs",
+              size: 1024,
+              userId: "U_FARAZ",
+              authorName: "Faraz Shaikh",
+              created: 1765900000,
+              updated: 1765905000,
+              kind: "canvas",
+              isCanvas: true,
+              isStarred: false,
+              channels: ["C_HPC"],
+            },
+          ],
+        })}
+      />,
+    );
+
+    await user.click(screen.getByRole("tab", { name: /Files/ }));
+
+    // 1. Default 7 Types pill & Recently viewed sort dropdown match native Slack.
+    expect(screen.getByRole("button", { name: /Filter by file types: 7 Types/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Sort files: Recently viewed/ })).toBeInTheDocument();
+
+    // 2. Toggle Sort to "Last updated" and verify backend `queryFiles` receives `sort: "timestamp"`.
+    await user.click(screen.getByRole("button", { name: /Sort files: Recently viewed/ }));
+    await user.click(screen.getByRole("menuitemradio", { name: "Last updated" }));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(posted).toContainEqual(
+      expect.objectContaining({
+        op: "queryFiles",
+        scope: "all",
+        sort: "timestamp",
+      }),
+    );
+
+    // 3. Open native "Filter by" modal, select From = Faraz Shaikh, In = #sq-pi-sc-hpc-storage, Date = Last 12 months, and click Done.
+    await user.click(screen.getByRole("button", { name: "Filter by" }));
+    expect(screen.getByRole("dialog", { name: "Filter by" })).toBeInTheDocument();
+
+    // Simulate remote entity results arriving for the modal.
+    emit({
+      type: "filterEntityResults",
+      kind: "in",
+      query: "",
+      users: [
+        {
+          id: "U_FARAZ",
+          username: "faraz",
+          displayName: "Faraz Shaikh",
+          online: true,
+          dndSnoozed: false,
+          isBot: false,
+        },
+      ],
+      channels: [{ id: "C_HPC", name: "sq-pi-sc-hpc-storage", isPrivate: false }],
+    });
+
+    await user.click(screen.getByLabelText("From"));
+    await user.click(screen.getByRole("option", { name: /Faraz Shaikh/ }));
+
+    await user.click(screen.getByLabelText("In"));
+    await user.click(screen.getByRole("option", { name: /sq-pi-sc-hpc-storage/ }));
+
+    await user.click(screen.getByRole("button", { name: /Date/ }));
+    await user.click(screen.getByRole("menuitemradio", { name: "Last 12 months" }));
+
+    await user.click(screen.getByRole("button", { name: "Done" }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Sliders button displays badge count `3` and backend receives structured `fromUsers`, `inTargets`, and date bounds!
+    expect(screen.getByRole("button", { name: "Filter by (3 active)" })).toBeInTheDocument();
+    const lastQuery = [...posted]
+      .reverse()
+      .find((m) => (m as { op?: string }).op === "queryFiles") as Record<string, unknown> | undefined;
+    expect(lastQuery).toMatchObject({
+      op: "queryFiles",
+      fromUsers: ["U_FARAZ"],
+      inTargets: [{ id: "C_HPC", kind: "channel", name: "sq-pi-sc-hpc-storage" }],
+    });
+    expect(typeof lastQuery?.afterDate).toBe("string");
+    expect(typeof lastQuery?.beforeDate).toBe("string");
+
+    // 4. Switching scope to "Created by you" hides `From` inside the modal and sends `scope: "createdByYou"`.
+    await user.click(screen.getByRole("button", { name: "Created by you" }));
+    await new Promise((r) => setTimeout(r, 20));
+    const mineQuery = [...posted]
+      .reverse()
+      .find((m) => (m as { op?: string }).op === "queryFiles") as Record<string, unknown> | undefined;
+    expect(mineQuery).toMatchObject({
+      op: "queryFiles",
+      scope: "createdByYou",
+      fromUsers: [],
+    });
+    await user.click(screen.getByRole("button", { name: "Filter by (2 active)" }));
+    expect(screen.queryByLabelText("From")).not.toBeInTheDocument();
   });
 });

@@ -1,6 +1,21 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { Avatar } from "../shared/Avatar";
 import { resolveEmojiToken, resolveSlackEmoji } from "../shared/emoji";
+import { FilesFilterBar, type FilterEntityPool } from "./FilesFilterBar";
+import {
+  countActiveAdvancedFilters,
+  createDefaultFilesFilterState,
+  fileMatchesLocalFilter,
+  isDefaultFilesBrowseState,
+  resolveDateFilter,
+  selectedSlackTypeTokens,
+  sortFilesLocally,
+  type AdvancedFilesFilters,
+  type FilesFilterState,
+  type FilesScope,
+  type FilesSort,
+  type FileTypeCategoryKey,
+} from "./filesFilterModel";
 import {
   BellIcon,
   BellOffIcon,
@@ -32,6 +47,7 @@ import {
 import {
   conversationKeyOf,
   threadKeyOf,
+  type CanvasChannelOption,
   type Conversation,
   type SectionFilter,
   type SectionSort,
@@ -39,6 +55,7 @@ import {
   type SidebarSnapshot,
   type SlackFile,
   type ThreadSummary,
+  type UserView,
 } from "../shared/types";
 
 interface RowItem {
@@ -239,14 +256,20 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   const [snapshot, setSnapshot] = useState<SidebarSnapshot | null>(initialSnapshot);
   const [workspaceInput, setWorkspaceInput] = useState(initialSnapshot?.workspaceHost ?? "");
   const [sidebarTab, setSidebarTab] = useState<"home" | "files">("home");
-  const [fileFilter, setFileFilter] = useState<"all" | "canvas" | "files" | "starred">("all");
-  const [fileQuery, setFileQuery] = useState("");
+  const [filesFilter, setFilesFilter] = useState<FilesFilterState>(() =>
+    createDefaultFilesFilterState(),
+  );
   const [remoteFileSearch, setRemoteFileSearch] = useState<{
     query: string;
     filter: string;
     files: SlackFile[];
+    page: number;
+    hasMore: boolean;
+    totalCount?: number | null;
+    requestId?: number;
     error?: string | null;
   } | null>(null);
+  const [remoteFilterEntities, setRemoteFilterEntities] = useState<FilterEntityPool | null>(null);
   const [fileSearchLoading, setFileSearchLoading] = useState(false);
   const [loadingMoreFiles, setLoadingMoreFiles] = useState(false);
   const [selectedFileIndex, setSelectedFileIndex] = useState(-1);
@@ -254,6 +277,9 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
   const filesSentinelRef = useRef<HTMLDivElement>(null);
   const loadingMoreFilesRef = useRef(false);
   const loadMoreSafetyTimerRef = useRef<number | null>(null);
+  const filesRequestIdRef = useRef(0);
+  const activeFilesRequestIdRef = useRef(0);
+  const prevFileQueryRef = useRef("");
   const [showNewCanvas, setShowNewCanvas] = useState(false);
   const [newCanvasTitle, setNewCanvasTitle] = useState("");
   const [query, setQuery] = useState("");
@@ -281,7 +307,14 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
           query?: string;
           filter?: string;
           files?: SlackFile[];
+          page?: number;
+          hasMore?: boolean;
+          totalCount?: number | null;
+          requestId?: number;
           error?: string | null;
+          kind?: "from" | "in";
+          users?: UserView[];
+          channels?: CanvasChannelOption[];
         };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
@@ -298,13 +331,63 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
             setWorkspaceInput((prev) => (prev ? prev : msg.snapshot!.workspaceHost ?? ""));
           }
         } else if (msg.type === "fileSearchResults") {
-          setRemoteFileSearch({
-            query: msg.query ?? "",
-            filter: msg.filter ?? "all",
-            files: msg.files ?? [],
-            error: msg.error ?? null,
+          if (
+            msg.requestId !== undefined &&
+            activeFilesRequestIdRef.current > 0 &&
+            msg.requestId !== activeFilesRequestIdRef.current
+          ) {
+            return;
+          }
+          const incomingPage = msg.page ?? 1;
+          const incomingFiles = msg.files ?? [];
+          setRemoteFileSearch((prev) => {
+            if (incomingPage > 1 && prev && prev.requestId === msg.requestId) {
+              const seen = new Set(prev.files.map((f) => f.id));
+              const merged = [...prev.files];
+              for (const f of incomingFiles) {
+                if (!seen.has(f.id)) {
+                  seen.add(f.id);
+                  merged.push(f);
+                }
+              }
+              return {
+                query: msg.query ?? prev.query,
+                filter: msg.filter ?? prev.filter,
+                files: merged,
+                page: incomingPage,
+                hasMore: Boolean(msg.hasMore),
+                totalCount: msg.totalCount ?? prev.totalCount ?? null,
+                requestId: msg.requestId,
+                error: msg.error ?? null,
+              };
+            }
+            return {
+              query: msg.query ?? "",
+              filter: msg.filter ?? "all",
+              files: incomingFiles,
+              page: incomingPage,
+              hasMore: Boolean(msg.hasMore),
+              totalCount: msg.totalCount ?? null,
+              requestId: msg.requestId,
+              error: msg.error ?? null,
+            };
           });
           setFileSearchLoading(false);
+          if (loadingMoreFilesRef.current) {
+            loadingMoreFilesRef.current = false;
+            setLoadingMoreFiles(false);
+            if (loadMoreSafetyTimerRef.current !== null) {
+              window.clearTimeout(loadMoreSafetyTimerRef.current);
+              loadMoreSafetyTimerRef.current = null;
+            }
+          }
+        } else if (msg.type === "filterEntityResults") {
+          setRemoteFilterEntities({
+            kind: msg.kind === "from" ? "from" : "in",
+            query: msg.query ?? "",
+            users: msg.users ?? [],
+            channels: msg.channels ?? [],
+          });
         }
       } catch {
         // Ignore malformed envelopes.
@@ -313,37 +396,91 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     send({ op: "ready" });
   }, []);
 
-  // Debounced live Slack backend search when typing in the Files hub (matches Slack Desktop).
+  const isDefaultFilesBrowse = useMemo(
+    () => isDefaultFilesBrowseState(filesFilter),
+    [filesFilter],
+  );
+
+  const buildQueryFilesPayload = useCallback(
+    (state: FilesFilterState, page: number, requestId: number) => {
+      const dateBounds = resolveDateFilter(state.advanced.date);
+      return {
+        op: "queryFiles",
+        query: state.query.trim(),
+        scope: state.scope,
+        types: selectedSlackTypeTokens(state.selectedTypes),
+        sort: state.sort,
+        fromUsers: state.scope === "createdByYou" ? [] : state.advanced.from.map((u) => u.id),
+        inTargets: state.advanced.inTargets.map((t) => ({
+          id: t.id,
+          kind: t.kind,
+          name: t.name,
+        })),
+        afterDate: dateBounds.afterDate ?? null,
+        beforeDate: dateBounds.beforeDate ?? null,
+        page,
+        requestId,
+      };
+    },
+    [],
+  );
+
+  // Live backend Slack Files query whenever search text, scope, Types, Sort, or Filter by changes.
   useEffect(() => {
-    const q = fileQuery.trim();
+    const q = filesFilter.query.trim();
+    const queryChanged = q !== prevFileQueryRef.current;
+    prevFileQueryRef.current = q;
     setSelectedFileIndex(-1);
+
+    const onlyShortQuery =
+      q.length === 1 &&
+      filesFilter.scope === "all" &&
+      filesFilter.sort === "score" &&
+      countActiveAdvancedFilters(filesFilter.advanced, filesFilter.scope) === 0;
+
     if (
       sidebarTab !== "files" ||
       !snapshot?.authenticated ||
       snapshot.demoMode ||
-      fileFilter === "starred" ||
-      q.length < 2
+      filesFilter.scope === "starred" ||
+      isDefaultFilesBrowse ||
+      onlyShortQuery
     ) {
       setFileSearchLoading(false);
-      if (q.length < 2) setRemoteFileSearch(null);
+      if (isDefaultFilesBrowse || filesFilter.scope === "starred") {
+        activeFilesRequestIdRef.current = 0;
+        setRemoteFileSearch(null);
+      }
       return;
     }
+
+    const reqId = ++filesRequestIdRef.current;
+    activeFilesRequestIdRef.current = reqId;
     setFileSearchLoading(true);
+    const delayMs = queryChanged && q.length > 0 ? 260 : 0;
     const timer = window.setTimeout(() => {
-      send({ op: "searchFiles", query: q, filter: fileFilter });
-    }, 260);
+      send(buildQueryFilesPayload(filesFilter, 1, reqId));
+    }, delayMs);
     return () => {
       window.clearTimeout(timer);
     };
-  }, [sidebarTab, fileQuery, fileFilter, snapshot?.authenticated, snapshot?.demoMode]);
+  }, [
+    sidebarTab,
+    filesFilter,
+    isDefaultFilesBrowse,
+    snapshot?.authenticated,
+    snapshot?.demoMode,
+    buildQueryFilesPayload,
+  ]);
 
   const canLoadMoreFiles =
     sidebarTab === "files" &&
-    !fileQuery.trim() &&
-    fileFilter !== "starred" &&
-    Boolean(snapshot?.filesHasMore) &&
+    filesFilter.scope !== "starred" &&
     Boolean(snapshot?.authenticated) &&
-    !snapshot?.demoMode;
+    !snapshot?.demoMode &&
+    (isDefaultFilesBrowse
+      ? Boolean(snapshot?.filesHasMore)
+      : Boolean(remoteFileSearch?.hasMore) && !fileSearchLoading);
 
   const triggerLoadMoreFiles = () => {
     if (!canLoadMoreFiles || loadingMoreFilesRef.current) return;
@@ -357,7 +494,14 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
       setLoadingMoreFiles(false);
       loadMoreSafetyTimerRef.current = null;
     }, 8000);
-    send({ op: "loadMoreFiles" });
+    if (isDefaultFilesBrowse) {
+      send({ op: "loadMoreFiles" });
+    } else if (remoteFileSearch) {
+      const nextPage = (remoteFileSearch.page || 1) + 1;
+      const reqId = activeFilesRequestIdRef.current || ++filesRequestIdRef.current;
+      activeFilesRequestIdRef.current = reqId;
+      send(buildQueryFilesPayload(filesFilter, nextPage, reqId));
+    }
   };
 
   useEffect(() => {
@@ -375,7 +519,64 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
     );
     observer.observe(sentinel);
     return () => observer.disconnect();
-  }, [canLoadMoreFiles, snapshot?.files?.length, fileFilter]);
+  }, [canLoadMoreFiles, snapshot?.files?.length, remoteFileSearch?.files?.length, filesFilter]);
+
+  const handleSearchFilterEntities = useCallback((kind: "from" | "in", q: string) => {
+    send({ op: "searchFilterEntities", kind, query: q });
+  }, []);
+
+  const handleChangeFileScope = useCallback((scope: FilesScope) => {
+    setFilesFilter((prev) => {
+      const hasSearchOrAdv =
+        prev.query.trim().length > 0 || countActiveAdvancedFilters(prev.advanced, scope) > 0;
+      let nextSort: FilesSort = prev.sort;
+      if (!hasSearchOrAdv) {
+        if (scope === "createdByYou" && prev.sort === "last_engaged") {
+          nextSort = "timestamp";
+        } else if (scope !== "createdByYou" && prev.scope === "createdByYou" && prev.sort === "timestamp") {
+          nextSort = "last_engaged";
+        }
+      }
+      return { ...prev, scope, sort: nextSort };
+    });
+  }, []);
+
+  const handleChangeFileTypes = useCallback((selectedTypes: FileTypeCategoryKey[]) => {
+    setFilesFilter((prev) => ({ ...prev, selectedTypes }));
+  }, []);
+
+  const handleChangeFileSort = useCallback((sort: FilesSort) => {
+    setFilesFilter((prev) => ({ ...prev, sort }));
+  }, []);
+
+  const handleApplyAdvancedFilters = useCallback((advanced: AdvancedFilesFilters) => {
+    setFilesFilter((prev) => {
+      const hasAdv = countActiveAdvancedFilters(advanced, prev.scope) > 0;
+      const hasQuery = prev.query.trim().length > 0;
+      let nextSort = prev.sort;
+      if (!hasAdv && !hasQuery && prev.sort === "score") {
+        nextSort = prev.scope === "createdByYou" ? "timestamp" : "last_engaged";
+      }
+      return { ...prev, advanced, sort: nextSort };
+    });
+  }, []);
+
+  const handleChangeFileQuery = useCallback((nextQuery: string) => {
+    setFilesFilter((prev) => {
+      const wasEmpty = prev.query.trim().length === 0;
+      const nowEmpty = nextQuery.trim().length === 0;
+      let nextSort = prev.sort;
+      if (wasEmpty && !nowEmpty) {
+        nextSort = "score";
+      } else if (!wasEmpty && nowEmpty && prev.sort === "score") {
+        const hasAdv = countActiveAdvancedFilters(prev.advanced, prev.scope) > 0;
+        if (!hasAdv) {
+          nextSort = prev.scope === "createdByYou" ? "timestamp" : "last_engaged";
+        }
+      }
+      return { ...prev, query: nextQuery, sort: nextSort };
+    });
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1065,55 +1266,61 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
           {sidebarTab === "files" ? (() => {
             const allFiles = snapshot.files ?? [];
             const recentIds = snapshot.recentFileIds ?? [];
-            const trimmedQuery = fileQuery.trim();
-            const q = trimmedQuery.toLowerCase();
-            const matchesFilter = (f: SlackFile) => {
-              if (fileFilter === "canvas") return f.isCanvas || f.kind === "canvas";
-              if (fileFilter === "files") return !f.isCanvas && f.kind !== "canvas";
-              if (fileFilter === "starred") return f.isStarred;
-              return true;
-            };
-            const matchesQuery = (f: SlackFile) =>
-              !q ||
-              f.title.toLowerCase().includes(q) ||
-              f.name.toLowerCase().includes(q) ||
-              f.authorName.toLowerCase().includes(q) ||
-              f.prettyType.toLowerCase().includes(q) ||
-              (f.previewText?.toLowerCase().includes(q) ?? false);
-
-            const localFiltered = allFiles.filter((f) => matchesFilter(f) && matchesQuery(f));
-            const remoteHits =
-              q &&
-              remoteFileSearch &&
-              remoteFileSearch.query.toLowerCase() === q &&
-              remoteFileSearch.filter === fileFilter
-                ? remoteFileSearch.files.filter(matchesFilter)
-                : [];
+            const trimmedQuery = filesFilter.query.trim();
+            const selfUserId = snapshot.workspace?.userId ?? null;
+            const dmIdToPeer = new Map<string, string>();
+            for (const dm of snapshot.dms ?? []) {
+              if (dm.peerUserId) dmIdToPeer.set(dm.id, dm.peerUserId);
+            }
             const fileById = new Map(allFiles.map((f) => [f.id, f]));
-            // Merge Slack backend relevance-ranked results first, followed by any local-only matches.
+            const localFiltered = sortFilesLocally(
+              allFiles.filter((f) =>
+                fileMatchesLocalFilter(f, filesFilter, selfUserId, dmIdToPeer),
+              ),
+              filesFilter.sort,
+            );
+            const hasActiveRemoteResults =
+              !isDefaultFilesBrowse &&
+              filesFilter.scope !== "starred" &&
+              remoteFileSearch !== null &&
+              (remoteFileSearch.requestId === undefined
+                ? remoteFileSearch.query.toLowerCase() === trimmedQuery.toLowerCase()
+                : remoteFileSearch.requestId === activeFilesRequestIdRef.current);
+
             // Overlay fresher authorName/isStarred from snapshot.files so background author
-            // enrichment updates live search hits automatically without re-querying.
+            // enrichment and star toggles update filtered/search hits live without re-querying.
+            const overlayFresh = (f: SlackFile): SlackFile => {
+              const fresh = fileById.get(f.id);
+              if (!fresh) return f;
+              return {
+                ...f,
+                authorName:
+                  fresh.authorName && fresh.authorName !== fresh.userId
+                    ? fresh.authorName
+                    : f.authorName,
+                isStarred: fresh.isStarred,
+              };
+            };
+
             const filteredFiles: SlackFile[] = [];
             const seenIds = new Set<string>();
-            for (const f of remoteHits) {
-              if (!seenIds.has(f.id)) {
-                seenIds.add(f.id);
-                const fresh = fileById.get(f.id);
-                filteredFiles.push(
-                  fresh && fresh.authorName && fresh.authorName !== fresh.userId
-                    ? { ...f, authorName: fresh.authorName, isStarred: fresh.isStarred }
-                    : f,
-                );
+            if (hasActiveRemoteResults && remoteFileSearch) {
+              for (const f of remoteFileSearch.files) {
+                if (!seenIds.has(f.id)) {
+                  seenIds.add(f.id);
+                  filteredFiles.push(overlayFresh(f));
+                }
               }
-            }
-            for (const f of localFiltered) {
-              if (!seenIds.has(f.id)) {
-                seenIds.add(f.id);
-                filteredFiles.push(f);
+            } else {
+              for (const f of localFiltered) {
+                if (!seenIds.has(f.id)) {
+                  seenIds.add(f.id);
+                  filteredFiles.push(f);
+                }
               }
             }
 
-            const recentFiles = !q && fileFilter === "all"
+            const recentFiles = isDefaultFilesBrowse
               ? recentIds
                   .map((id) => fileById.get(id))
                   .filter((f): f is SlackFile => !!f)
@@ -1141,13 +1348,14 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                 if (target) {
                   send({ op: "openFile", fileId: target.id, focus: true, split: false });
                 } else if (trimmedQuery && snapshot.authenticated && !snapshot.demoMode) {
+                  const reqId = ++filesRequestIdRef.current;
+                  activeFilesRequestIdRef.current = reqId;
                   setFileSearchLoading(true);
-                  send({ op: "searchFiles", query: trimmedQuery, filter: fileFilter });
+                  send(buildQueryFilesPayload(filesFilter, 1, reqId));
                 }
-              } else if (e.key === "Escape" && fileQuery) {
+              } else if (e.key === "Escape" && filesFilter.query) {
                 e.preventDefault();
-                setFileQuery("");
-                setRemoteFileSearch(null);
+                handleChangeFileQuery("");
                 setSelectedFileIndex(-1);
               }
             };
@@ -1214,14 +1422,14 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                     <input
                       type="search"
                       className="search-input"
-                      value={fileQuery}
-                      placeholder="Search all canvases and files…"
+                      value={filesFilter.query}
+                      placeholder="Search files…"
                       aria-label="Search Slack canvases and files"
                       autoComplete="off"
                       autoCorrect="off"
                       autoCapitalize="off"
                       spellCheck={false}
-                      onChange={(e) => setFileQuery(e.target.value)}
+                      onChange={(e) => handleChangeFileQuery(e.target.value)}
                       onKeyDown={handleFileSearchKeyDown}
                     />
                   </div>
@@ -1239,7 +1447,16 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                     className="icon-btn"
                     aria-label="Refresh files and canvases"
                     title="Refresh files & canvases"
-                    onClick={() => send({ op: "refreshFiles" })}
+                    onClick={() => {
+                      if (isDefaultFilesBrowse || filesFilter.scope === "starred") {
+                        send({ op: "refreshFiles" });
+                      } else {
+                        const reqId = ++filesRequestIdRef.current;
+                        activeFilesRequestIdRef.current = reqId;
+                        setFileSearchLoading(true);
+                        send(buildQueryFilesPayload(filesFilter, 1, reqId));
+                      }
+                    }}
                   >
                     <RefreshIcon size={13} />
                   </button>
@@ -1272,26 +1489,17 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                   </form>
                 )}
 
-                <div className="files-filter-pills" role="group" aria-label="Filter file type">
-                  {(
-                    [
-                      ["all", "All"],
-                      ["canvas", "Canvases"],
-                      ["files", "Files"],
-                      ["starred", "Starred"],
-                    ] as const
-                  ).map(([val, lbl]) => (
-                    <button
-                      key={val}
-                      type="button"
-                      className={`files-filter-pill ${fileFilter === val ? "active" : ""}`}
-                      aria-pressed={fileFilter === val}
-                      onClick={() => setFileFilter(val)}
-                    >
-                      {lbl}
-                    </button>
-                  ))}
-                </div>
+                <FilesFilterBar
+                  state={filesFilter}
+                  channels={snapshot.channels ?? []}
+                  dms={snapshot.dms ?? []}
+                  remoteEntities={remoteFilterEntities}
+                  onChangeScope={handleChangeFileScope}
+                  onChangeTypes={handleChangeFileTypes}
+                  onChangeSort={handleChangeFileSort}
+                  onApplyAdvanced={handleApplyAdvancedFilters}
+                  onSearchEntities={handleSearchFilterEntities}
+                />
 
                 {snapshot.filesMissingScope && (
                   <div className="banner info" role="status" style={{ margin: "6px 8px" }}>
@@ -1335,21 +1543,21 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                       <span className="files-section-heading">
                         {trimmedQuery
                           ? `Results for "${trimmedQuery}"`
-                          : fileFilter === "canvas"
-                            ? "Canvases"
-                            : fileFilter === "files"
-                              ? "Files"
-                              : fileFilter === "starred"
+                          : filesFilter.scope === "createdByYou"
+                            ? "Created by you"
+                            : filesFilter.scope === "sharedWithYou"
+                              ? "Shared with you"
+                              : filesFilter.scope === "starred"
                                 ? "Starred"
                                 : "All files"}
                       </span>
                       {fileSearchLoading && (
                         <span className="pill" role="status" aria-live="polite">
-                          Searching Slack…
+                          {trimmedQuery ? "Searching Slack…" : "Filtering…"}
                         </span>
                       )}
                     </div>
-                    {remoteFileSearch?.error && trimmedQuery && !fileSearchLoading && (
+                    {remoteFileSearch?.error && !isDefaultFilesBrowse && !fileSearchLoading && (
                       <div className="banner info" role="status" style={{ margin: "4px 8px" }}>
                         <span>Slack file search: {remoteFileSearch.error}</span>
                       </div>
@@ -1396,10 +1604,25 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                     ) : (
                       <div className="empty-state" style={{ padding: "18px 12px" }}>
                         {fileSearchLoading
-                          ? `Searching Slack for "${trimmedQuery}"…`
-                          : allFiles.length === 0
+                          ? trimmedQuery
+                            ? `Searching Slack for "${trimmedQuery}"…`
+                            : "Loading matching files…"
+                          : allFiles.length === 0 && isDefaultFilesBrowse
                             ? "No canvases or files synced yet. Open a channel with shared files or click Refresh."
-                            : "No matching canvases or files."}
+                            : (
+                              <div className="files-empty-filtered">
+                                <span>No matching canvases or files.</span>
+                                {!isDefaultFilesBrowse && (
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    onClick={() => setFilesFilter(createDefaultFilesFilterState())}
+                                  >
+                                    Clear filters
+                                  </button>
+                                )}
+                              </div>
+                            )}
                       </div>
                     )}
                   </div>

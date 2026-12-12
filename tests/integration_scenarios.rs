@@ -8367,3 +8367,188 @@ fn scenario_44_bidirectional_file_star_sync_and_rollback() {
 
     slack_api::set_desktop_api_preferred(false);
 }
+
+#[test]
+fn scenario_45_native_files_filters_query_and_entity_search() {
+    use openidea_plugin_dengliu_slack::protocol::{FileInTarget, FilesFilterParams};
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    // 1. Unit-check Slack Desktop query serialization (`from:`, `in:`, `after:`, `before:`, `type:`, `creator:`).
+    let params = FilesFilterParams {
+        query: "storage".into(),
+        scope: "sharedWithYou".into(),
+        types: vec!["quip".into(), "documents".into(), "pdfs".into()],
+        sort: "timestamp".into(),
+        from_users: vec!["U_FARAZ".into()],
+        in_targets: vec![
+            FileInTarget {
+                id: "C_HPC".into(),
+                kind: "channel".into(),
+                name: "sq-pi-sc-hpc-storage".into(),
+            },
+            FileInTarget {
+                id: "D_SRINATH".into(),
+                kind: "dm".into(),
+                name: "Srinath".into(),
+            },
+        ],
+        after_date: Some("2025-12-11".into()),
+        before_date: Some("2026-12-12".into()),
+        page: 1,
+        request_id: 7,
+    };
+    let built = slack_api::build_files_query(&params, Some("U_ME"), |dm| {
+        (dm == "D_SRINATH").then(|| "U_SRINATH".to_owned())
+    });
+    assert_eq!(
+        built,
+        "storage from:<@U_FARAZ> in:<#C_HPC|sq-pi-sc-hpc-storage> in:<@U_SRINATH> after:2025-12-11 before:2026-12-12 type:quip type:documents type:pdfs"
+    );
+
+    // Under "Created by you", `from:` is omitted and `creator:<@self>` is appended.
+    let mine = FilesFilterParams {
+        scope: "createdByYou".into(),
+        from_users: vec!["U_IGNORED".into()],
+        types: vec!["lists".into()],
+        ..FilesFilterParams::default()
+    };
+    assert_eq!(
+        slack_api::build_files_query(&mine, Some("U_ME"), |_| None),
+        "type:lists creator:<@U_ME>"
+    );
+
+    // 2. End-to-end `QueryFiles` + `SearchFilterEntities` against mock Slack endpoints.
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-filt");
+    host.set_secret("slack_desktop_token", "xoxc-filt");
+    host.set_secret("slack_cookie_d", "xoxd-filt");
+    slack_api::set_desktop_api_preferred(true);
+
+    let captured_body = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let cb_clone = captured_body.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/search.modules.files") {
+            let body_str = String::from_utf8_lossy(req.body.as_deref().unwrap_or(&[])).to_string();
+            *cb_clone.lock().unwrap() = body_str;
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "pagination": {"total_count": 75, "page": 1, "page_count": 2},
+                "items": [
+                    {
+                        "id": "F_HIT_1",
+                        "title": "HPC Storage Canvas.",
+                        "name": "hpc.canvas",
+                        "filetype": "quip",
+                        "pretty_type": "Canvas",
+                        "mimetype": "application/vnd.slack-docs",
+                        "user": "U_FARAZ",
+                        "created": 1765900000,
+                        "updated": 1765905000
+                    }
+                ]
+            })));
+        }
+        if req.url.contains("/search.modules.people") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "items": [{
+                    "id": "U_FARAZ",
+                    "username": "faraz",
+                    "profile": {
+                        "display_name": "Faraz Shaikh",
+                        "real_name": "Faraz Shaikh",
+                        "status_emoji": ":rocket:"
+                    }
+                }]
+            })));
+        }
+        if req.url.contains("/search.modules.channels") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "items": [{
+                    "id": "C_HPC",
+                    "name": "sq-pi-sc-hpc-storage",
+                    "is_private": false
+                }]
+            })));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin.state.set_file_starred("F_HIT_1", true);
+
+    let msg_before = host.view_messages().len();
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "queryFiles",
+                    "query": "storage",
+                    "scope": "sharedWithYou",
+                    "types": ["quip", "documents", "pdfs"],
+                    "sort": "timestamp",
+                    "fromUsers": ["U_FARAZ"],
+                    "inTargets": [{"id": "C_HPC", "kind": "channel", "name": "sq-pi-sc-hpc-storage"}],
+                    "afterDate": "2025-12-11",
+                    "beforeDate": "2026-12-12",
+                    "page": 1,
+                    "requestId": 7
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+
+    let sent = captured_body.lock().unwrap().clone();
+    assert!(sent.contains("shared_with_you=1"), "sent={sent}");
+    assert!(sent.contains("search_only_my_channels=true"), "sent={sent}");
+    assert!(sent.contains("sort=timestamp"), "sent={sent}");
+    assert!(sent.contains("sort_dir=desc"), "sent={sent}");
+    assert!(
+        host.view_messages()[msg_before..].iter().any(|(_, p)| {
+            p.contains("\"type\":\"fileSearchResults\"")
+                && p.contains("\"requestId\":7")
+                && p.contains("\"hasMore\":true")
+                && p.contains("\"totalCount\":75")
+                && p.contains("\"id\":\"F_HIT_1\"")
+                && p.contains("\"isStarred\":true")
+        }),
+        "expected paginated FileSearchResults with authoritative star overlay"
+    );
+
+    let ent_before = host.view_messages().len();
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"searchFilterEntities","kind":"in","query":"hpc"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert!(
+        host.view_messages()[ent_before..].iter().any(|(_, p)| {
+            p.contains("\"type\":\"filterEntityResults\"")
+                && p.contains("\"kind\":\"in\"")
+                && p.contains("Faraz Shaikh")
+                && p.contains("sq-pi-sc-hpc-storage")
+        }),
+        "expected FilterEntityResults with both people and channels"
+    );
+
+    slack_api::set_desktop_api_preferred(false);
+}

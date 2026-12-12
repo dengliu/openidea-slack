@@ -423,3 +423,102 @@ export function StarFilledIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function FilterLinesIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.5 4.2h11M4.5 8h7M6.5 11.8h3" stroke="currentColor" strokeWidth="1.45" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function SlidersIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.5 4.8h11M2.5 11.2h11" stroke="currentColor" strokeWidth="1.3" strokeLinecap="round" />
+      <circle cx="6" cy="4.8" r="1.7" fill="var(--bg, #fff)" stroke="currentColor" strokeWidth="1.3" />
+      <circle cx="10.2" cy="11.2" r="1.7" fill="var(--bg, #fff)" stroke="currentColor" strokeWidth="1.3" />
+    </Svg>
+  );
+}
+
+export function ChevronDownIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.8 6l4.2 4.2L12.2 6" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function ListFileIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.2" y="2.5" width="11.6" height="11" rx="1.8" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M5.2 5.6h5.6M5.2 8.2h5.6M5.2 10.8h4" stroke="currentColor" strokeWidth="1.2" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function SpreadsheetIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.2" y="2.5" width="11.6" height="11" rx="1.6" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M2.2 6.2h11.6M2.2 9.8h11.6M6.8 6.2v7.3" stroke="currentColor" strokeWidth="1.15" />
+    </Svg>
+  );
+}
+
+export function PresentationIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2.2" y="3" width="11.6" height="8.2" rx="1.4" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M8 11.2v2.4M5.4 13.6h5.2" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function PdfFileIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 2.2h5.2L12.8 5.8v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V3.2a1 1 0 0 1 1-1Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+      <path d="M6.2 11.5l1.8-4.8 1.8 4.8M6.8 10h2.4" stroke="currentColor" strokeWidth="1.15" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function GaugeIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.6" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M8 8l3-2.4" stroke="currentColor" strokeWidth="1.35" strokeLinecap="round" />
+      <circle cx="8" cy="8" r="0.9" fill="currentColor" />
+    </Svg>
+  );
+}
+
+export function AudioFileIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.8 6.4h2.5l3.2-2.6v8.4L5.3 9.6H2.8V6.4Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+      <path d="M10.8 5.6a3.4 3.4 0 0 1 0 4.8M12.6 4a5.6 5.6 0 0 1 0 8" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" />
+    </Svg>
+  );
+}
+
+export function VideoFileIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2" y="3.8" width="8.5" height="8.4" rx="1.5" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M10.5 6.8l3.5-2v6.4l-3.5-2V6.8Z" stroke="currentColor" strokeWidth="1.25" strokeLinejoin="round" />
+    </Svg>
+  );
+}
+
+export function MailIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2" y="3.2" width="12" height="9.6" rx="1.6" stroke="currentColor" strokeWidth="1.25" />
+      <path d="M2.6 4.4L8 8.6l5.4-4.2" stroke="currentColor" strokeWidth="1.25" strokeLinecap="round" strokeLinejoin="round" />
+    </Svg>
+  );
+}
