@@ -123,6 +123,9 @@ describe("SidebarApp", () => {
     expect(screen.getByText("Connect Slack to OpenIDEA")).toBeInTheDocument();
     const hostInput = screen.getByLabelText("Slack workspace host");
     expect(hostInput).toHaveValue("example.enterprise.slack.com");
+    expect(hostInput).toHaveAttribute("autocorrect", "off");
+    expect(hostInput).toHaveAttribute("autocapitalize", "off");
+    expect(hostInput).toHaveAttribute("spellcheck", "false");
 
     await user.click(screen.getByRole("button", { name: "Sign In with Slack" }));
     expect(posted).toContainEqual({
@@ -189,6 +192,10 @@ describe("SidebarApp", () => {
     render(<SidebarApp initialSnapshot={demoSnapshot()} />);
 
     const search = screen.getByLabelText("Filter Slack conversations");
+    expect(search).toHaveAttribute("autocomplete", "off");
+    expect(search).toHaveAttribute("autocorrect", "off");
+    expect(search).toHaveAttribute("autocapitalize", "off");
+    expect(search).toHaveAttribute("spellcheck", "false");
     await user.type(search, "OrderService");
     expect(screen.queryByText("#pr-reviews")).not.toBeInTheDocument();
     expect(screen.getAllByText(/OrderService\.java:142/).length).toBeGreaterThan(0);
