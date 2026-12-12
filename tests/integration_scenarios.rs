@@ -7678,3 +7678,149 @@ fn scenario_41_private_canvas_download_uses_desktop_session_and_rejects_login_ht
         png_snap.media_data_url
     );
 }
+
+#[test]
+fn scenario_42_surgical_canvas_section_edit_and_fallback() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-canvas-edit");
+
+    let recorded_changes = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let fail_section = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let recorded_clone = recorded_changes.clone();
+    let fail_clone = fail_section.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "channels": []})));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_EDIT_1",
+                    "title": "HPC Storage Canvas.",
+                    "name": "hpc.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "size": 2048,
+                    "user": "U_ME",
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_EDIT_1/download/canvas",
+                    "editable": true,
+                    "access": "write"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T1-F_EDIT_1/") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: b"<div class=\"quip-canvas-content\"><h1 id=\"temp:C:h1\">HPC Storage Canvas.</h1><p id=\"temp:C:p1\">Updated paragraph</p></div>".to_vec(),
+            });
+        }
+        if req.url.contains("/canvases.edit") {
+            let body: Value = serde_json::from_slice(req.body.as_deref().unwrap_or(b"{}")).unwrap();
+            let change = body["changes"][0].clone();
+            recorded_clone.lock().unwrap().push(change.clone());
+            if fail_clone.load(std::sync::atomic::Ordering::SeqCst)
+                && change["section_id"].as_str().is_some()
+            {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "section_not_found"
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+    plugin
+        .open_file_tab("F_EDIT_1", None, true, false, &inv)
+        .unwrap();
+
+    // 1. Surgical `section_id` replace sends ONLY the targeted section change (preserving untouched sections)!
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_EDIT_1",
+                serde_json::json!({
+                    "op": "saveCanvas",
+                    "markdown": "# HPC Storage Canvas.\n\nUpdated paragraph",
+                    "operations": [{
+                        "operation": "replace",
+                        "sectionId": "temp:C:p1",
+                        "markdown": "Updated paragraph"
+                    }]
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    {
+        let calls = recorded_changes.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["operation"], "replace");
+        assert_eq!(calls[0]["section_id"], "temp:C:p1");
+        assert_eq!(
+            calls[0]["document_content"]["markdown"],
+            "Updated paragraph"
+        );
+    }
+
+    // 2. If Slack reports `section_not_found` (concurrent edit), backend falls back cleanly to
+    //    full-document `replace` with the duplicate leading `# Title` heading stripped!
+    recorded_changes.lock().unwrap().clear();
+    fail_section.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message(
+                "file:F_EDIT_1",
+                serde_json::json!({
+                    "op": "saveCanvas",
+                    "markdown": "# HPC Storage Canvas.\n\nBody after fallback",
+                    "title": "HPC Storage Canvas.",
+                    "operations": [{
+                        "operation": "replace",
+                        "sectionId": "temp:C:stale",
+                        "markdown": "Body after fallback"
+                    }]
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    {
+        let calls = recorded_changes.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["section_id"], "temp:C:stale");
+        assert!(calls[1]["section_id"].is_null());
+        assert_eq!(calls[1]["operation"], "replace");
+        assert_eq!(
+            calls[1]["document_content"]["markdown"],
+            "Body after fallback"
+        );
+    }
+}

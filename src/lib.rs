@@ -7129,19 +7129,87 @@ impl SlackPlugin {
                 self.push_file_tab_snapshot(file_id);
                 self.push_sidebar_snapshot();
             }
-            FileTabCommand::SaveCanvas { markdown } => {
+            FileTabCommand::SaveCanvas {
+                markdown,
+                operations,
+                title,
+            } => {
+                let _task = host::begin_task("Saving Slack Canvas…", false);
+                let prev_title = self
+                    .state
+                    .persisted
+                    .files
+                    .get(file_id)
+                    .map(|f| f.title.clone())
+                    .unwrap_or_default();
+                let next_title = title
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                let body_markdown = strip_duplicate_canvas_title_heading(
+                    &markdown,
+                    next_title.as_deref().or(Some(&prev_title)),
+                );
+
                 if !self.state.persisted.demo_mode && self.state.is_authenticated() {
                     self.maybe_proactively_refresh_slack_oauth();
                     let ws_host = self.workspace_host().map(str::to_owned);
-                    let res = slack_api::edit_canvas(ws_host.as_deref(), file_id, &markdown);
-                    let res = match res {
-                        Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
-                            slack_api::edit_canvas(ws_host.as_deref(), file_id, &markdown)
+
+                    let run_op = |this: &mut Self, op: &crate::protocol::CanvasEditOperation| {
+                        let res = slack_api::edit_canvas_change(ws_host.as_deref(), file_id, op);
+                        match res {
+                            Err(err) if err.is_auth_expired() && this.try_refresh_slack_oauth() => {
+                                slack_api::edit_canvas_change(ws_host.as_deref(), file_id, op)
+                            }
+                            other => other,
                         }
-                        other => other,
                     };
+
+                    let mut res: Result<(), SlackApiError> = Ok(());
+                    let mut used_surgical = false;
+                    if !operations.is_empty() {
+                        used_surgical = true;
+                        for op in &operations {
+                            if let Err(err) = run_op(self, op) {
+                                res = Err(err);
+                                break;
+                            }
+                        }
+                    }
+
+                    // If no surgical ops were supplied, OR a section-level edit failed because
+                    // a section ID moved concurrently, fall back cleanly to full-document replace.
+                    let needs_full_fallback = !used_surgical
+                        || matches!(
+                            &res,
+                            Err(err)
+                                if matches!(
+                                    err.api_code(),
+                                    Some("canvas_editing_failed" | "section_not_found")
+                                )
+                        );
+                    if needs_full_fallback {
+                        if let Some(ref nt) = next_title
+                            && nt != &prev_title
+                        {
+                            let rename_op = crate::protocol::CanvasEditOperation {
+                                operation: "rename".into(),
+                                section_id: None,
+                                markdown: Some(nt.clone()),
+                            };
+                            let _ = run_op(self, &rename_op);
+                        }
+                        let replace_op = crate::protocol::CanvasEditOperation {
+                            operation: "replace".into(),
+                            section_id: None,
+                            markdown: Some(body_markdown.clone()),
+                        };
+                        res = run_op(self, &replace_op);
+                    }
+
                     if let Err(err) = res {
-                        let msg = if matches!(&err, SlackApiError::Api(c) if c == "missing_scope") {
+                        let msg = if matches!(err.api_code(), Some("missing_scope")) {
                             "Missing `canvases:write` scope — click Grant Files & Canvases access to edit Canvases."
                                 .to_owned()
                         } else {
@@ -7156,19 +7224,67 @@ impl SlackPlugin {
                         return Ok(());
                     }
                 }
+
                 let mins = slack_files::estimate_read_time_min(&markdown);
+                let mut title_changed = false;
                 if let Some(f) = self.state.persisted.files.get_mut(file_id) {
                     f.updated = Self::now_epoch_sec();
                     f.read_time_min = Some(mins);
+                    if let Some(ref nt) = next_title
+                        && nt != &f.title
+                    {
+                        f.title = nt.clone();
+                        title_changed = true;
+                    }
                 }
-                self.state.file_contents.insert(
-                    file_id.to_owned(),
-                    CachedFileContent {
-                        content_markdown: Some(markdown),
-                        loaded: true,
-                        ..CachedFileContent::default()
-                    },
-                );
+                if title_changed && let Some(ref nt) = next_title {
+                    let _ = host::update_web_tab(
+                        FILE_TAB_ID,
+                        &tab_key,
+                        &WebTabPatch {
+                            title: Some(slack_files::format_tab_title(nt)),
+                            ..WebTabPatch::default()
+                        },
+                    );
+                }
+
+                // Preserve existing rich metadata (linked files, inline images, resolved channels,
+                // custom emojis) while updating cached Markdown & refreshing fresh Canvas HTML/section IDs
+                // only if Slack's CDN already reflects the updated HTML (never clobbering freshly saved
+                // Markdown with a stale pre-edit CDN snapshot).
+                let mut updated_cache = self
+                    .state
+                    .file_contents
+                    .get(file_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let prev_html = updated_cache.content_html.clone();
+                updated_cache.loaded = true;
+                updated_cache.last_error = None;
+                updated_cache.missing_scope = None;
+                updated_cache.content_markdown = Some(markdown);
+                if !self.state.persisted.demo_mode
+                    && let Some(download_url) =
+                        self.state.persisted.files.get(file_id).and_then(|f| {
+                            f.url_private_download
+                                .clone()
+                                .or_else(|| f.url_private.clone())
+                        })
+                    && let Ok((bytes, _)) = slack_api::download_private_file(&download_url)
+                {
+                    let raw = String::from_utf8_lossy(&bytes);
+                    let clean_html = slack_files::sanitize_canvas_html(&raw);
+                    if !clean_html.is_empty() && prev_html.as_deref() != Some(clean_html.as_str()) {
+                        updated_cache.content_html = Some(clean_html);
+                    } else if operations.is_empty() {
+                        updated_cache.content_html = None;
+                    }
+                } else if operations.is_empty() {
+                    updated_cache.content_html = None;
+                }
+                self.state
+                    .file_contents
+                    .insert(file_id.to_owned(), updated_cache);
                 self.state.save_file_cache();
                 self.state.save();
                 let _ = host::post_tab_message(
@@ -7228,6 +7344,28 @@ impl SlackPlugin {
         }
         Ok(())
     }
+}
+
+/// Strips a leading `# <title>` heading when performing a full-document `canvases.edit` `replace`
+/// (without `section_id`) so Slack does not duplicate the Canvas title above the body.
+fn strip_duplicate_canvas_title_heading(markdown: &str, title: Option<&str>) -> String {
+    let trimmed = markdown.trim();
+    let Some(expected) = title.map(str::trim).filter(|s| !s.is_empty()) else {
+        return trimmed.to_owned();
+    };
+    let mut lines = trimmed.lines();
+    let Some(first) = lines.next() else {
+        return String::new();
+    };
+    if let Some(h1) = first.trim().strip_prefix("# ")
+        && h1.trim().eq_ignore_ascii_case(expected)
+    {
+        let rest: String = lines.collect::<Vec<_>>().join("\n").trim().to_owned();
+        if !rest.is_empty() {
+            return rest;
+        }
+    }
+    trimmed.to_owned()
 }
 
 impl Plugin for SlackPlugin {
