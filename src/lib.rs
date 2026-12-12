@@ -1709,6 +1709,17 @@ impl SlackPlugin {
             let urls = link_preview::extract_urls(&msg.text);
             let mut previews = Vec::new();
             for url in urls.into_iter().take(2) {
+                if code_links::parse_permalink(&url).is_some() {
+                    if let Some(p) = self.resolve_slack_permalink_preview(&url) {
+                        self.state.cache_link_preview(p.clone());
+                        previews.push(p);
+                        enriched += 1;
+                    }
+                    if enriched >= max_enrichments {
+                        break;
+                    }
+                    continue;
+                }
                 if provider_auth::parse_github_url(&url).is_some() {
                     enriched += 1;
                     if let ProviderFetchResult::Preview(p) =
@@ -4256,6 +4267,7 @@ impl SlackPlugin {
                                 && link_preview::extract_urls(&m.text).iter().any(|u| {
                                     provider_auth::parse_github_url(u).is_some()
                                         || provider_auth::parse_datadog_url(u).is_some()
+                                        || code_links::parse_permalink(u).is_some()
                                 })
                         });
                         if has_upgradeable_provider {
@@ -4446,12 +4458,16 @@ impl SlackPlugin {
             }
             TabCommand::LoadMessagePreview { ts, url } => {
                 let _task = host::begin_task("Loading link thumbnail…", false);
-                let maybe_preview = match self.fetch_provider_preview_for_url(&url) {
-                    ProviderFetchResult::Preview(p) => Some(*p),
-                    ProviderFetchResult::NotMatched => {
-                        let (p, allowed) = link_preview::fetch_link_preview_metadata(&url);
-                        self.record_preview_host_outcome(&url, allowed, true);
-                        p
+                let maybe_preview = if code_links::parse_permalink(&url).is_some() {
+                    self.resolve_slack_permalink_preview(&url)
+                } else {
+                    match self.fetch_provider_preview_for_url(&url) {
+                        ProviderFetchResult::Preview(p) => Some(*p),
+                        ProviderFetchResult::NotMatched => {
+                            let (p, allowed) = link_preview::fetch_link_preview_metadata(&url);
+                            self.record_preview_host_outcome(&url, allowed, true);
+                            p
+                        }
                     }
                 };
                 if let Some(mut preview) = maybe_preview
@@ -4581,6 +4597,12 @@ impl SlackPlugin {
                 }
             }
             TabCommand::OpenInSlack { url } => {
+                if let Some(ref u) = url
+                    && code_links::parse_permalink(u).is_some()
+                {
+                    self.open_slack_permalink(u, ctx)?;
+                    return Ok(());
+                }
                 let target = url.or_else(|| {
                     self.state.persisted.workspace.as_ref().map(|w| {
                         format!(
@@ -4596,6 +4618,214 @@ impl SlackPlugin {
             }
         }
         Ok(())
+    }
+
+    /// Resolves a Slack message or thread permalink (`https://*.slack.com/archives/<CH>/p<TS>`)
+    /// into a native quoted-message `LinkPreview` using local cache first, falling back to a single
+    /// authenticated `conversations.history` / `conversations.replies` lookup (never unauthenticated HTML!).
+    pub fn resolve_slack_permalink_preview(&mut self, url: &str) -> Option<LinkPreview> {
+        let parsed = code_links::parse_permalink(url)?;
+        let ch_id = parsed.channel_id.clone();
+        let target_ts = parsed.message_ts.clone();
+        let explicit_thread_ts = parsed.thread_ts.clone();
+
+        // 1. Cache-first lookup across thread, channel, and DM caches (0 HTTP!).
+        let mut candidate_keys = Vec::new();
+        if let Some(ref th) = explicit_thread_ts {
+            candidate_keys.push(ConversationKey::thread(&ch_id, th).as_key_string());
+        }
+        candidate_keys.push(ConversationKey::thread(&ch_id, &target_ts).as_key_string());
+        candidate_keys.push(ConversationKey::channel(&ch_id, false).as_key_string());
+        candidate_keys.push(ConversationKey::dm(&ch_id, false).as_key_string());
+
+        let mut target_msg: Option<Message> = None;
+        for ck in &candidate_keys {
+            if let Some(list) = self.state.persisted.messages.get(ck)
+                && let Some(found) = list.iter().find(|m| m.ts == target_ts)
+            {
+                target_msg = Some(found.clone());
+                break;
+            }
+        }
+
+        // 2. Authenticated Slack API fallback (1 call) if not yet cached locally.
+        if target_msg.is_none() && !self.state.persisted.demo_mode && self.state.is_authenticated()
+        {
+            let ws_host = self.workspace_host().map(str::to_owned);
+            let current_uid = self
+                .state
+                .persisted
+                .workspace
+                .as_ref()
+                .map(|w| w.user_id.clone())
+                .unwrap_or_default();
+            let team_url = self
+                .state
+                .persisted
+                .workspace
+                .as_ref()
+                .map(|w| w.team_url.clone())
+                .unwrap_or_else(|| "https://slack.com".into());
+
+            if let Some(ref th_ts) = explicit_thread_ts
+                && th_ts != &target_ts
+            {
+                if let Ok(replies) = slack_api::fetch_replies(
+                    ws_host.as_deref(),
+                    &ch_id,
+                    th_ts,
+                    30,
+                    None,
+                    &self.state.persisted.users,
+                    &current_uid,
+                    &team_url,
+                ) {
+                    target_msg = replies
+                        .iter()
+                        .find(|m| m.ts == target_ts)
+                        .or_else(|| replies.first())
+                        .cloned();
+                }
+            } else if let Ok(window) = slack_api::fetch_history_around_ts(
+                ws_host.as_deref(),
+                &ch_id,
+                &target_ts,
+                3,
+                &self.state.persisted.users,
+                &current_uid,
+                &team_url,
+            ) {
+                target_msg = window.into_iter().find(|m| m.ts == target_ts);
+            }
+        }
+
+        let mut msg = target_msg?;
+
+        // Resolve author display name + avatar if missing.
+        if msg.user_id != "unknown" && !msg.user_id.is_empty() {
+            let needs_user = self
+                .state
+                .persisted
+                .users
+                .get(&msg.user_id)
+                .is_none_or(|u| !u.profile_enriched);
+            if needs_user && !self.state.persisted.demo_mode && self.state.is_authenticated() {
+                let ws_host = self.workspace_host().map(str::to_owned);
+                if let Ok(profile) = slack_api::fetch_user_info(ws_host.as_deref(), &msg.user_id) {
+                    msg.author_name = profile.display_name.clone();
+                    self.state
+                        .persisted
+                        .users
+                        .insert(profile.id.clone(), profile);
+                }
+            } else if let Some(u) = self.state.persisted.users.get(&msg.user_id) {
+                msg.author_name = u.display_name.clone();
+            }
+            self.hydrate_avatars(std::slice::from_ref(&msg.user_id), 1);
+        }
+
+        let channel_name = self
+            .state
+            .persisted
+            .conversations
+            .get(&ch_id)
+            .map(crate::model::Conversation::tab_title)
+            .unwrap_or_else(|| {
+                if ch_id.starts_with('D') {
+                    "Direct Message".into()
+                } else {
+                    format!("#{ch_id}")
+                }
+            });
+
+        let th_key = ConversationKey::thread(&ch_id, &target_ts).as_key_string();
+        let known_thread = self.state.persisted.threads.get(&th_key);
+        let reply_count = msg
+            .reply_count
+            .max(known_thread.map(|t| t.reply_count).unwrap_or(0));
+        let resolved_thread_ts = explicit_thread_ts
+            .or_else(|| msg.thread_ts.clone())
+            .or_else(|| (reply_count > 0 || known_thread.is_some()).then(|| target_ts.clone()));
+        let is_thread = resolved_thread_ts.is_some() || reply_count > 0;
+        let title = if ch_id.starts_with('D') {
+            if is_thread {
+                format!("Thread in {channel_name}")
+            } else {
+                format!("Message in {channel_name}")
+            }
+        } else if is_thread {
+            format!("Thread in {channel_name}")
+        } else {
+            format!("Posted in {channel_name}")
+        };
+
+        let service_icon_url = self
+            .state
+            .persisted
+            .users
+            .get(&msg.user_id)
+            .and_then(|u| u.avatar_url.clone());
+        let service_icon_data_url = self.state.avatar_cache.get(&msg.user_id).cloned();
+
+        let emoji_names = slack_files::extract_custom_emoji_names(&msg.text);
+        if !emoji_names.is_empty() {
+            self.hydrate_custom_emojis(emoji_names, 4);
+        }
+
+        Some(LinkPreview {
+            url: url.to_owned(),
+            title: Some(title),
+            text: Some(msg.text),
+            site_name: Some(channel_name.clone()),
+            author_name: Some(msg.author_name),
+            service_icon_url,
+            service_icon_data_url,
+            is_slack_quote: true,
+            quote_channel_id: Some(ch_id),
+            quote_channel_name: Some(channel_name),
+            quote_message_ts: Some(target_ts),
+            quote_thread_ts: resolved_thread_ts,
+            quote_user_id: (!msg.user_id.is_empty() && msg.user_id != "unknown")
+                .then_some(msg.user_id),
+            quote_reply_count: (reply_count > 0).then_some(reply_count),
+            ..LinkPreview::default()
+        })
+    }
+
+    /// Opens a Slack message or thread permalink directly inside OpenIDEA:
+    /// - Threads (explicit `?thread_ts=...`, cached replies, or known thread root) open in a Thread tab (`SplitRight`).
+    /// - Single messages open their Channel/DM tab and scroll + highlight the exact target timestamp.
+    pub fn open_slack_permalink(&mut self, url: &str, ctx: &Invocation) -> Result<(), Error> {
+        let Some(parsed) = code_links::parse_permalink(url) else {
+            let _ = host::open_url(url);
+            return Ok(());
+        };
+        let th_key =
+            ConversationKey::thread(&parsed.channel_id, &parsed.message_ts).as_key_string();
+        let ch_key = ConversationKey::channel(&parsed.channel_id, false).as_key_string();
+        let dm_key = ConversationKey::dm(&parsed.channel_id, false).as_key_string();
+        let cached_msg = self
+            .state
+            .persisted
+            .messages
+            .get(&ch_key)
+            .or_else(|| self.state.persisted.messages.get(&dm_key))
+            .and_then(|list| list.iter().find(|m| m.ts == parsed.message_ts));
+        let thread_root = parsed
+            .thread_ts
+            .or_else(|| cached_msg.and_then(|m| m.thread_ts.clone()))
+            .or_else(|| {
+                (self.state.persisted.threads.contains_key(&th_key)
+                    || cached_msg.is_some_and(|m| m.reply_count > 0))
+                .then(|| parsed.message_ts.clone())
+            });
+
+        if let Some(root_ts) = thread_root {
+            let thread_key = ConversationKey::thread(&parsed.channel_id, root_ts);
+            self.open_conversation_tab(&thread_key, true, true, ctx)
+        } else {
+            self.open_parent_channel_at_message(&parsed.channel_id, Some(&parsed.message_ts), ctx)
+        }
     }
 
     fn emit_provider_auth(&self, tab_id: &str, key_str: &str, state: ProviderAuthState) {
@@ -4646,40 +4876,54 @@ impl SlackPlugin {
             return;
         }
 
-        // 2. Specialized private-link providers (GitHub REST API / Datadog API) or generic OpenGraph.
+        // 2. Slack message/thread permalinks, specialized private-link providers (GitHub / Datadog), or OpenGraph.
         let _task = host::begin_task("Fetching link preview…", false);
-        let mut preview = match self.fetch_provider_preview_for_url(url) {
-            ProviderFetchResult::Preview(mut p) => {
-                p.url = url.to_owned();
-                *p
+        let mut preview = if code_links::parse_permalink(url).is_some() {
+            match self.resolve_slack_permalink_preview(url) {
+                Some(p) => p,
+                None => {
+                    if let Ok(json) = serde_json::to_string(&TabOutbound::LinkPreviewUnavailable {
+                        url: url.to_owned(),
+                    }) {
+                        let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                    }
+                    return;
+                }
             }
-            ProviderFetchResult::NotMatched => {
-                let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(url);
-                self.record_preview_host_outcome(url, allowed, true);
-                match maybe_preview {
-                    Some(mut p) => {
-                        p.url = url.to_owned();
-                        p
-                    }
-                    None if allowed == Some(false) => {
-                        let host_name = link_preview::host_of(url);
-                        LinkPreview {
-                            url: url.to_owned(),
-                            site_name: host_name.clone(),
-                            title: host_name.or_else(|| Some(url.to_owned())),
-                            needs_permission: true,
-                            ..LinkPreview::default()
+        } else {
+            match self.fetch_provider_preview_for_url(url) {
+                ProviderFetchResult::Preview(mut p) => {
+                    p.url = url.to_owned();
+                    *p
+                }
+                ProviderFetchResult::NotMatched => {
+                    let (maybe_preview, allowed) = link_preview::fetch_link_preview_metadata(url);
+                    self.record_preview_host_outcome(url, allowed, true);
+                    match maybe_preview {
+                        Some(mut p) => {
+                            p.url = url.to_owned();
+                            p
                         }
-                    }
-                    None => {
-                        if let Ok(json) =
-                            serde_json::to_string(&TabOutbound::LinkPreviewUnavailable {
+                        None if allowed == Some(false) => {
+                            let host_name = link_preview::host_of(url);
+                            LinkPreview {
                                 url: url.to_owned(),
-                            })
-                        {
-                            let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                                site_name: host_name.clone(),
+                                title: host_name.or_else(|| Some(url.to_owned())),
+                                needs_permission: true,
+                                ..LinkPreview::default()
+                            }
                         }
-                        return;
+                        None => {
+                            if let Ok(json) =
+                                serde_json::to_string(&TabOutbound::LinkPreviewUnavailable {
+                                    url: url.to_owned(),
+                                })
+                            {
+                                let _ = host::post_tab_message(key.tab_id(), &key_str, &json);
+                            }
+                            return;
+                        }
                     }
                 }
             }

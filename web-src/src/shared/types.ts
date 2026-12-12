@@ -83,6 +83,13 @@ export interface LinkPreview {
   imageDataUrl?: string | null;
   isFile?: boolean;
   fileId?: string | null;
+  isSlackQuote?: boolean;
+  quoteChannelId?: string | null;
+  quoteChannelName?: string | null;
+  quoteMessageTs?: string | null;
+  quoteThreadTs?: string | null;
+  quoteUserId?: string | null;
+  quoteReplyCount?: number | null;
   needsPermission?: boolean;
   authProvider?: string | null;
   authPrompt?: string | null;

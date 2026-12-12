@@ -1,6 +1,20 @@
 import type { ReactNode } from "react";
+import { Avatar } from "../shared/Avatar";
 import { CloseIcon, ExternalLinkIcon, LockIcon } from "../shared/icons";
-import type { LinkPreview, ProviderAuthState } from "../shared/types";
+import { SlackInlineText } from "../shared/markdown";
+import type { LinkPreview, ProviderAuthState, UserView } from "../shared/types";
+
+function formatQuoteDate(ts?: string | null): string {
+  if (!ts) return "";
+  const sec = Number.parseFloat(ts);
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  const d = new Date(sec * 1000);
+  const now = new Date();
+  const sameYear = d.getFullYear() === now.getFullYear();
+  return d.toLocaleDateString(undefined, sameYear
+    ? { month: "short", day: "numeric" }
+    : { month: "short", day: "numeric", year: "numeric" });
+}
 
 function renderInlineCodeText(raw: string): ReactNode[] {
   const parts = raw.split(/(`[^`\n]+`)/g);
@@ -19,6 +33,9 @@ export interface LinkPreviewCardProps {
   preview: LinkPreview;
   compact?: boolean;
   authState?: ProviderAuthState | null;
+  users?: Record<string, string>;
+  userProfiles?: Record<string, UserView>;
+  customEmojis?: Record<string, string>;
   onOpenUrl?: (url: string) => void;
   onOpenFile?: (fileId: string, url?: string) => void;
   onDismiss?: () => void;
@@ -38,6 +55,9 @@ export function LinkPreviewCard({
   preview,
   compact = false,
   authState = null,
+  users = {},
+  userProfiles = {},
+  customEmojis = {},
   onOpenUrl,
   onOpenFile,
   onDismiss,
@@ -54,6 +74,77 @@ export function LinkPreviewCard({
     }
     if (preview.url) onOpenUrl?.(preview.url);
   };
+
+  // Native Slack Desktop quoted message / thread permalink card.
+  if (preview.isSlackQuote) {
+    const profile = preview.quoteUserId ? userProfiles[preview.quoteUserId] : undefined;
+    const author = preview.authorName || profile?.displayName || "Slack message";
+    const avatarSrc = profile?.avatarDataUrl || preview.serviceIconDataUrl || null;
+    const dateLabel = formatQuoteDate(preview.quoteMessageTs);
+    const channelLabel = preview.quoteChannelName || preview.siteName || "";
+    const isThread = Boolean(preview.quoteThreadTs || (preview.quoteReplyCount ?? 0) > 0);
+    const subLabel =
+      preview.title ||
+      (channelLabel ? `${isThread ? "Thread" : "Posted"} in ${channelLabel}` : isThread ? "Slack Thread" : "Slack Message");
+
+    return (
+      <div
+        className={`slack-quote-card ${compact ? "compact" : ""}`}
+        role="region"
+        aria-label={`Quoted ${isThread ? "thread" : "message"} from ${author}`}
+      >
+        {onDismiss && (
+          <button
+            type="button"
+            className="composer-unfurl-dismiss"
+            aria-label="Remove link preview"
+            title="Remove link preview (send without preview)"
+            onClick={onDismiss}
+          >
+            <CloseIcon size={10} />
+          </button>
+        )}
+        <div className="slack-quote-header">
+          <Avatar name={author} src={avatarSrc} size={compact ? "sm" : "md"} />
+          <div className="slack-quote-meta">
+            <div className="slack-quote-author-row">
+              <span className="slack-quote-author">{author}</span>
+              {dateLabel && <span className="slack-quote-date">{dateLabel}</span>}
+            </div>
+            <button
+              type="button"
+              className="slack-quote-source"
+              title={`Open ${subLabel} in OpenIDEA`}
+              onClick={open}
+            >
+              {subLabel}
+            </button>
+          </div>
+        </div>
+        {preview.text && (
+          <div className="slack-quote-body">
+            <SlackInlineText
+              text={preview.text}
+              users={users}
+              customEmojis={customEmojis}
+              onOpenUrl={onOpenUrl}
+            />
+          </div>
+        )}
+        {!compact && preview.url && (
+          <div className="slack-quote-footer">
+            <button type="button" className="slack-quote-open-link" onClick={open}>
+              {isThread
+                ? preview.quoteReplyCount && preview.quoteReplyCount > 0
+                  ? `View thread (${preview.quoteReplyCount} ${preview.quoteReplyCount === 1 ? "reply" : "replies"})`
+                  : "View thread"
+                : "Jump to message"}
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   // Inline just-in-time provider authorization card (no intrusive modal popups!).
   if (preview.authProvider) {
