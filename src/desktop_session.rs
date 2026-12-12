@@ -493,8 +493,10 @@ pub fn select_best_desktop_org_team<'a>(
     target_enterprise_id: Option<&str>,
     target_team_url: Option<&str>,
 ) -> Option<&'a DiscoveredDesktopTeam> {
-    let org_teams: Vec<&DiscoveredDesktopTeam> =
-        teams.iter().filter(|t| t.team_id.starts_with('E')).collect();
+    let org_teams: Vec<&DiscoveredDesktopTeam> = teams
+        .iter()
+        .filter(|t| t.team_id.starts_with('E'))
+        .collect();
     if org_teams.is_empty() {
         return None;
     }

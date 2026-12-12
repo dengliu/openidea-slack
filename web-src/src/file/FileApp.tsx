@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from "react";
 import {
   CanvasIcon,
   CheckIcon,
@@ -18,6 +27,8 @@ import type { FileTabSnapshot, SlackFile } from "../shared/types";
 import { CanvasHtmlView, EmojiText, extractHtmlOutline } from "./CanvasHtmlView";
 import { CanvasRichEditor, type RemoteMentionResults } from "./CanvasRichEditor";
 import type { CanvasEditPlan, LiveOutlineItem } from "./canvasCodec";
+
+const LazyPdfViewer = lazy(() => import("./PdfViewer"));
 
 function send(msg: Record<string, unknown>) {
   window.openidea?.postMessage(JSON.stringify(msg));
@@ -110,6 +121,20 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
   const [remoteMentionResults, setRemoteMentionResults] = useState<RemoteMentionResults | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [assembledMedia, setAssembledMedia] = useState<{
+    transferId: string;
+    dataUrl: string;
+  } | null>(null);
+  const [chunkProgress, setChunkProgress] = useState<{ received: number; total: number } | null>(
+    null,
+  );
+  const pendingChunksRef = useRef<{
+    transferId: string;
+    mime: string;
+    total: number;
+    parts: Map<number, string>;
+  } | null>(null);
+  const assembledTransferIdRef = useRef<string | null>(null);
   const [activeOutlineIdx, setActiveOutlineIdx] = useState(0);
   const [outlineExpanded, setOutlineExpanded] = useState(false);
   const autoSaveTimerRef = useRef<number | null>(null);
@@ -154,14 +179,64 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
           query?: string;
           users?: import("../shared/types").UserView[];
           channels?: import("../shared/types").CanvasChannelOption[];
+          transferId?: string;
+          mime?: string;
+          chunkIndex?: number;
+          totalChunks?: number;
+          data?: string;
         };
         if (msg.type === "state" && msg.snapshot) {
           setSnapshot(msg.snapshot);
           setErrorMsg(msg.snapshot.lastError ?? null);
+          if (msg.snapshot.mediaDataUrl) {
+            assembledTransferIdRef.current = null;
+            pendingChunksRef.current = null;
+            setAssembledMedia(null);
+            setChunkProgress(null);
+          } else if (
+            msg.snapshot.mediaChunked &&
+            msg.snapshot.mediaTransferId &&
+            msg.snapshot.mediaTransferId !== assembledTransferIdRef.current
+          ) {
+            setChunkProgress({ received: 0, total: 1 });
+          }
           if (msg.snapshot.canvasFontSize !== undefined) {
             setCanvasFontSize(
               clampCanvasFontSize(msg.snapshot.canvasFontSize ?? DEFAULT_CANVAS_FONT_SIZE),
             );
+          }
+        } else if (
+          msg.type === "mediaChunk" &&
+          typeof msg.transferId === "string" &&
+          typeof msg.chunkIndex === "number" &&
+          typeof msg.totalChunks === "number" &&
+          typeof msg.data === "string"
+        ) {
+          if (assembledTransferIdRef.current === msg.transferId) {
+            return;
+          }
+          let cur = pendingChunksRef.current;
+          if (!cur || cur.transferId !== msg.transferId) {
+            cur = {
+              transferId: msg.transferId,
+              mime: msg.mime || "application/pdf",
+              total: Math.max(1, msg.totalChunks),
+              parts: new Map(),
+            };
+            pendingChunksRef.current = cur;
+          }
+          cur.parts.set(msg.chunkIndex, msg.data);
+          setChunkProgress({ received: cur.parts.size, total: cur.total });
+          if (cur.parts.size >= cur.total) {
+            const ordered: string[] = [];
+            for (let i = 0; i < cur.total; i++) {
+              ordered.push(cur.parts.get(i) ?? "");
+            }
+            const fullDataUrl = `data:${cur.mime};base64,${ordered.join("")}`;
+            assembledTransferIdRef.current = cur.transferId;
+            pendingChunksRef.current = null;
+            setAssembledMedia({ transferId: cur.transferId, dataUrl: fullDataUrl });
+            setChunkProgress(null);
           }
         } else if (
           msg.type === "mentionSearchResults" &&
@@ -818,21 +893,32 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
               </article>
             </div>
           </div>
-        ) : snapshot.mediaDataUrl && file.kind === "image" ? (
+        ) : (snapshot.mediaDataUrl || (assembledMedia && assembledMedia.transferId === snapshot.mediaTransferId)) && file.kind === "image" ? (
           <div className="file-media-stage">
             <img
               className="file-media-img"
-              src={snapshot.mediaDataUrl}
+              src={snapshot.mediaDataUrl ?? assembledMedia!.dataUrl}
               alt={file.title}
             />
           </div>
-        ) : snapshot.mediaDataUrl && file.kind === "pdf" ? (
+        ) : file.kind === "pdf" &&
+          (snapshot.mediaDataUrl ||
+            (assembledMedia && assembledMedia.transferId === snapshot.mediaTransferId)) ? (
           <div className="file-pdf-wrap">
-            <iframe
-              className="file-pdf-frame"
-              title={file.title}
-              src={snapshot.mediaDataUrl}
-            />
+            <Suspense fallback={<div className="empty-state">Loading PDF viewer…</div>}>
+              <LazyPdfViewer
+                title={file.title}
+                dataUrl={snapshot.mediaDataUrl ?? assembledMedia!.dataUrl}
+                permalink={file.permalink}
+                onOpenExternal={(url) => send({ op: "openExternal", url })}
+              />
+            </Suspense>
+          </div>
+        ) : file.kind === "pdf" && snapshot.mediaChunked ? (
+          <div className="empty-state">
+            {chunkProgress
+              ? `Loading PDF (${chunkProgress.received}/${chunkProgress.total})…`
+              : "Loading PDF…"}
           </div>
         ) : snapshot.contentCode ? (
           <div className="file-code-wrap">

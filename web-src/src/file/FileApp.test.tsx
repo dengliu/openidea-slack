@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { FileTabSnapshot } from "../shared/types";
@@ -492,5 +492,71 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     expect(saveMsg).toBeDefined();
     expect(String(saveMsg?.markdown)).toContain("<@U_FARAZ>");
     expect(String(saveMsg?.markdown)).toContain("<#C_PRIV>");
+  });
+
+  it("renders PDF files inline via canvas PDF viewer (never CSP-blocked iframe) and assembles chunked MediaChunk transfers", async () => {
+    const { emit } = installBridge();
+    const pdfSnap = demoCanvasSnapshot({
+      file: {
+        ...demoCanvasSnapshot().file,
+        id: "F_PDF_LARGE",
+        title: "many-clusters-one-gpu-pool-kubecon-cloudnativecon.pdf",
+        name: "many-clusters-one-gpu-pool-kubecon-cloudnativecon.pdf",
+        kind: "pdf",
+        filetype: "pdf",
+        prettyType: "PDF",
+        mimetype: "application/pdf",
+        size: 3_800_000,
+        isCanvas: false,
+      },
+      contentHtml: null,
+      contentMarkdown: null,
+      mediaDataUrl: null,
+      mediaChunked: true,
+      mediaMime: "application/pdf",
+      mediaTransferId: "F_PDF_LARGE:16",
+      canEdit: false,
+      loading: false,
+    });
+
+    render(<FileApp initialSnapshot={pdfSnap} />);
+    expect(screen.getByText(/Loading PDF/)).toBeInTheDocument();
+    expect(document.querySelector("iframe")).toBeNull();
+
+    // Stream 2 chunks of a minimal valid PDF header; once complete, LazyPdfViewer mounts cleanly!
+    const b64 = btoa("%PDF-1.4\n%%EOF");
+    const mid = Math.floor(b64.length / 2);
+    act(() => {
+      emit({
+        type: "mediaChunk",
+        transferId: "F_PDF_LARGE:16",
+        mime: "application/pdf",
+        chunkIndex: 0,
+        totalChunks: 2,
+        data: b64.slice(0, mid),
+      });
+    });
+    expect(screen.getByText("Loading PDF (1/2)…")).toBeInTheDocument();
+
+    act(() => {
+      emit({
+        type: "mediaChunk",
+        transferId: "F_PDF_LARGE:16",
+        mime: "application/pdf",
+        chunkIndex: 1,
+        totalChunks: 2,
+        data: b64.slice(mid),
+      });
+    });
+
+    // Wait for lazy PdfViewer chunk to mount inside `.file-pdf-wrap` (and NEVER an `<iframe>`).
+    const pdfWrap = await screen.findByLabelText(
+      /PDF document: many-clusters-one-gpu-pool-kubecon-cloudnativecon\.pdf/,
+      {},
+      { timeout: 5000 },
+    );
+    expect(pdfWrap).toBeInTheDocument();
+    expect(document.querySelector("iframe")).toBeNull();
+    expect(screen.getByRole("toolbar", { name: "PDF viewer controls" })).toBeInTheDocument();
   });
 });

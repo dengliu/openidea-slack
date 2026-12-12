@@ -753,6 +753,14 @@ pub struct FileTabSnapshot {
     pub content_code: Option<String>,
     #[serde(default)]
     pub media_data_url: Option<String>,
+    /// True when binary media (>3 MiB base64, e.g. large PDFs) is delivered out-of-band via
+    /// `FileTabOutbound::MediaChunk` to stay well under OpenIDEA's 8 MiB webview message cap.
+    #[serde(default)]
+    pub media_chunked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_mime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_transfer_id: Option<String>,
     #[serde(default)]
     pub cover_image_data_url: Option<String>,
     #[serde(default)]
