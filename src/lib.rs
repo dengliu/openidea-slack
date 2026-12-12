@@ -6623,7 +6623,10 @@ impl SlackPlugin {
 
         // Cache-first: immediately push whatever is already cached in memory / `files_cache.json`
         // so reopening a previously viewed Canvas renders in <10ms with zero loading screen.
-        let already_cached = self.state.file_contents.get(fid).is_some_and(|c| c.loaded);
+        let already_cached =
+            self.state.file_contents.get(fid).is_some_and(|c| {
+                c.loaded && (c.has_preview_content() || c.missing_scope.is_some())
+            });
         self.push_file_tab_snapshot(fid);
 
         if !already_cached {
@@ -6668,7 +6671,7 @@ impl SlackPlugin {
                 .state
                 .file_contents
                 .get(file_id)
-                .is_some_and(|c| c.loaded)
+                .is_some_and(|c| c.loaded && (c.has_preview_content() || c.missing_scope.is_some()))
         {
             return;
         }
@@ -6720,12 +6723,28 @@ impl SlackPlugin {
             return;
         };
 
-        let download_url = file
-            .url_private_download
-            .clone()
-            .or_else(|| file.url_private.clone());
-        if let Some(url) = download_url {
-            match slack_api::download_private_file(&url) {
+        let mut download_candidates: Vec<String> = Vec::new();
+        if let Some(u) = file.url_private_download.clone() {
+            download_candidates.push(u);
+        }
+        if let Some(u) = file.url_private.clone()
+            && !download_candidates.iter().any(|existing| existing == &u)
+        {
+            download_candidates.push(u);
+        }
+
+        let mut download_res = None;
+        for url in &download_candidates {
+            let res = slack_api::download_private_file(url);
+            let ok = res.is_ok();
+            download_res = Some(res);
+            if ok {
+                break;
+            }
+        }
+
+        if let Some(res) = download_res {
+            match res {
                 Ok((bytes, resp_mime)) => {
                     if file.is_canvas {
                         let raw = String::from_utf8_lossy(&bytes);
@@ -6741,6 +6760,10 @@ impl SlackPlugin {
                             }
                             content.content_markdown = Some(md);
                             content.last_error = None;
+                        } else if clean_html.is_empty() && content.last_error.is_none() {
+                            content.last_error = Some(
+                                "Slack returned an empty Canvas response — click Refresh or reconnect Instant Push.".into(),
+                            );
                         }
 
                         // Pre-populate already-cached linked file titles & custom emojis with ZERO network calls.
@@ -7069,12 +7092,12 @@ impl SlackPlugin {
                 // Cache-first: ALWAYS push the cached snapshot immediately (instant open from
                 // `files_cache.json` or memory, zero blocking on "Loading Slack Canvas / File…").
                 self.push_file_tab_snapshot(file_id);
-                if !self
-                    .state
-                    .file_contents
-                    .get(file_id)
-                    .is_some_and(|c| c.loaded)
-                {
+                if !self.state.file_contents.get(file_id).is_some_and(|c| {
+                    c.loaded
+                        && (c.has_preview_content()
+                            || c.missing_scope.is_some()
+                            || c.last_error.is_some())
+                }) {
                     self.load_file_content(file_id, false);
                     self.push_file_tab_snapshot(file_id);
                 }
