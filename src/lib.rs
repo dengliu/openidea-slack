@@ -9,6 +9,7 @@ pub mod model;
 pub mod pkce;
 pub mod protocol;
 pub mod provider_auth;
+pub mod rate_limit;
 pub mod redaction;
 pub mod slack_api;
 pub mod slack_files;
@@ -47,10 +48,82 @@ const SIDEBAR_VIEW_ID: &str = "slack";
 const FILE_TAB_ID: &str = "file";
 const STATUS_ITEM_ID: &str = "slack-status";
 const TIMER_ACTIVE_POLL: &str = "slack-poll-active";
+const TIMER_SEARCH_POLL: &str = "slack-poll-search";
 const TIMER_BG_POLL: &str = "slack-poll-bg";
+const TIMER_ENRICH_DRAIN: &str = "slack-enrich-drain";
 const TIMER_UNFURL_REFRESH: &str = "slack-unfurl-refresh";
 const TIMER_GITHUB_DEVICE_POLL: &str = "slack-github-device-poll";
 const TIMER_SOCKET_RECONNECT: &str = "slack-socket-reconnect";
+/// Max enrichment HTTP calls executed synchronously inside a single conversation sync turn.
+const INLINE_ENRICH_HTTP_BUDGET: usize = 6;
+/// Max enrichment HTTP calls drained per deferred `slack-enrich-drain` micro-batch timer tick.
+const DRAIN_BATCH_HTTP_BUDGET: usize = 4;
+/// Minimum valid OpenIDEA `events.schedule` delay (250ms).
+const ENRICH_DRAIN_INTERVAL_MS: u32 = 250;
+
+/// Summary returned by a micro-batch enrichment drain pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EnrichDrainReport {
+    pub http_calls: usize,
+    pub resolved: usize,
+    pub negative_cached: usize,
+    pub remaining_queued: usize,
+}
+
+/// Summary returned by a single Tier-2 `search.messages` delta poll cycle.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchPollReport {
+    pub http_calls: usize,
+    pub channels_batched: usize,
+    pub new_messages: usize,
+    pub new_mentions_or_dms: usize,
+    pub updated_keys: Vec<String>,
+}
+
+/// Builds the Tier-2 inbox query covering workspace-wide `@mentions` and DMs in 1 call.
+pub fn build_inbox_search_query(current_user_id: &str) -> String {
+    let uid = current_user_id.trim();
+    if uid.is_empty() {
+        "is:dm".to_owned()
+    } else {
+        format!("<@{uid}> OR is:dm")
+    }
+}
+
+/// Batches up to `max_channels` open/pinned channel names into a single Tier-2 `search.messages`
+/// query (`in:#chan1 OR in:#chan2 ...`), deduplicated and stripped of leading `#`.
+pub fn build_batched_channel_search_query(
+    channel_names: &[String],
+    max_channels: usize,
+) -> Option<String> {
+    if max_channels == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for raw in channel_names {
+        let name = raw.trim().trim_start_matches('#');
+        if name.is_empty()
+            || name.contains(char::is_whitespace)
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            continue;
+        }
+        let token = format!("in:#{name}");
+        if !parts.iter().any(|p| p == &token) {
+            parts.push(token);
+            if parts.len() >= max_channels {
+                break;
+            }
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" OR "))
+    }
+}
 
 #[derive(Default)]
 pub struct SlackPlugin {
@@ -110,6 +183,9 @@ impl SlackPlugin {
 
         host::open_web_tab(&tab)?;
         self.state.open_tabs.insert(key_str.clone());
+        if matches!(key.kind, ConversationKind::Thread) {
+            self.state.promote_thread(&key_str, Self::now_epoch_sec());
+        }
         if focus {
             self.state.active_tab_key = Some(key_str.clone());
             self.state.visible_tabs.insert(key_str.clone());
@@ -684,6 +760,7 @@ impl SlackPlugin {
         if self.state.persisted.demo_mode || !self.state.is_authenticated() {
             return false;
         }
+        let now_sec = Self::now_epoch_sec();
         let mut missing = Vec::new();
         for text in texts {
             for uid in slack_files::extract_slack_mention_user_ids(text) {
@@ -693,7 +770,10 @@ impl SlackPlugin {
                     .users
                     .get(&uid)
                     .is_some_and(|u| !u.display_name.is_empty() && u.display_name != uid);
-                if !known && !missing.iter().any(|m| m == &uid) {
+                if !known
+                    && !self.state.is_negatively_cached_user(&uid, now_sec)
+                    && !missing.iter().any(|m| m == &uid)
+                {
                     missing.push(uid);
                 }
             }
@@ -704,12 +784,17 @@ impl SlackPlugin {
         let effective_host = self.workspace_host().map(str::to_owned);
         let mut changed = false;
         for uid in missing.into_iter().take(max_lookups) {
-            if let Ok(profile) = slack_api::fetch_user_info(effective_host.as_deref(), &uid) {
-                self.state
-                    .persisted
-                    .users
-                    .insert(profile.id.clone(), profile);
-                changed = true;
+            match slack_api::fetch_user_info(effective_host.as_deref(), &uid) {
+                Ok(profile) => {
+                    self.state
+                        .persisted
+                        .users
+                        .insert(profile.id.clone(), profile);
+                    changed = true;
+                }
+                Err(_) => {
+                    self.state.failed_user_lookups.insert(uid, now_sec);
+                }
             }
         }
         changed
@@ -764,12 +849,14 @@ impl SlackPlugin {
         if self.state.persisted.demo_mode || !self.state.is_authenticated() {
             return false;
         }
+        let now_sec = Self::now_epoch_sec();
         let mut missing = Vec::new();
         for raw in names {
             let name = SlackState::normalize_emoji_name(&raw);
             if !name.is_empty()
                 && slack_files::resolve_slack_emoji_unicode(&name).is_none()
                 && !self.state.custom_emoji_data_urls.contains_key(&name)
+                && !self.state.is_negatively_cached_emoji(&name, now_sec)
                 && !missing.iter().any(|m| m == &name)
             {
                 missing.push(name);
@@ -791,6 +878,7 @@ impl SlackPlugin {
         let mut changed = false;
         for name in missing {
             let Some(target) = self.state.custom_emoji_urls.get(&name).cloned() else {
+                self.state.failed_emoji_lookups.insert(name, now_sec);
                 continue;
             };
             if target.starts_with("alias:") {
@@ -801,6 +889,8 @@ impl SlackPlugin {
                 if let Some(data_url) = slack_api::fetch_slack_asset_data_url(&target) {
                     self.state.custom_emoji_data_urls.insert(name, data_url);
                     changed = true;
+                } else {
+                    self.state.failed_emoji_lookups.insert(name, now_sec);
                 }
             }
         }
@@ -1005,53 +1095,24 @@ impl SlackPlugin {
                 return Ok(false);
             }
         }
-        // Lazily resolve unknown message authors & repliers via `users.info`, and cache avatars.
-        let task = host::begin_task("Loading conversation…", false);
-        let mut lookups = 0usize;
-        let mut uids_to_hydrate: Vec<String> = Vec::new();
+
+        // Phase 1 (fast critical path — 1 HTTP call total): apply already-cached author names,
+        // harvest file links locally, merge messages, and push the tab snapshot IMMEDIATELY so
+        // the user sees messages right away instead of waiting on a 50+ HTTP enrichment waterfall.
         for msg in &mut msgs {
-            let needs_info = msg.user_id != "unknown"
-                && self
-                    .state
-                    .persisted
-                    .users
-                    .get(&msg.user_id)
-                    .is_none_or(|u| !u.profile_enriched);
-            if needs_info && lookups < 20 {
-                lookups += 1;
-                if let Ok(profile) =
-                    slack_api::fetch_user_info(effective_host.as_deref(), &msg.user_id)
-                {
-                    self.state
-                        .persisted
-                        .users
-                        .insert(profile.id.clone(), profile);
-                }
-            }
             if let Some(u) = self.state.persisted.users.get(&msg.user_id) {
                 msg.author_name = u.display_name.clone();
-                uids_to_hydrate.push(u.id.clone());
-            }
-            for ruid in &msg.reply_users {
-                let r_needs = self
-                    .state
-                    .persisted
-                    .users
-                    .get(ruid)
-                    .is_none_or(|u| !u.profile_enriched);
-                if r_needs && lookups < 25 {
-                    lookups += 1;
-                    if let Ok(profile) = slack_api::fetch_user_info(effective_host.as_deref(), ruid)
-                    {
-                        self.state
-                            .persisted
-                            .users
-                            .insert(profile.id.clone(), profile);
-                    }
-                }
-                uids_to_hydrate.push(ruid.clone());
             }
         }
+        self.harvest_files_from_messages(&msgs);
+        let phase1_changed = self.state.merge_messages(key, msgs.clone());
+        if self.state.open_tabs.contains(&key_str) {
+            self.push_tab_snapshot(key);
+        }
+
+        // Phase 2 (strictly budgeted inline micro-batch + deferred `slack-enrich-drain` queue):
+        // resolve pre-declared link previews (bounded), enqueue uncached users/avatars/emojis/thumbs,
+        // and drain at most `INLINE_ENRICH_HTTP_BUDGET` (6) HTTP calls in this Wasm turn.
         let now_sec = Self::now_epoch_sec();
         if key.kind == ConversationKind::Dm
             && now_sec.saturating_sub(self.state.last_presence_sync_sec) >= 300
@@ -1068,15 +1129,25 @@ impl SlackPlugin {
                 u.online = online;
             }
             self.state.last_presence_sync_sec = now_sec;
-            uids_to_hydrate.push(peer_uid);
+            self.state.enqueue_enrich(
+                crate::state::EnrichItem::Avatar(peer_uid),
+                &key_str,
+                now_sec,
+            );
         }
-        task.report(75, Some(100), Some("Caching profile photos & thumbnails"));
-        self.hydrate_avatars(&uids_to_hydrate, 16);
-        self.enrich_history_link_previews(&mut msgs, 4);
-        self.hydrate_message_thumbnails(&msgs, 12, false);
-        self.harvest_files_from_messages(&msgs);
-        let metadata_changed = self.hydrate_conversation_topic_and_mentions(&key.channel_id, &msgs);
-        let changed = self.state.merge_messages(key, msgs) || metadata_changed;
+        self.enrich_history_link_previews(&mut msgs, 2);
+        let preview_merged = self.state.merge_messages(key, msgs.clone());
+        self.enqueue_conversation_enrichment(key, &msgs);
+        let drain_report = self.drain_enrichment_batch(INLINE_ENRICH_HTTP_BUDGET);
+
+        let changed = phase1_changed || preview_merged || drain_report.resolved > 0;
+        if changed {
+            self.state
+                .record_conversation_activity(&key_str, Self::now_epoch_sec());
+        }
+        self.state
+            .rate_limiter
+            .record_success(crate::rate_limit::RateBucket::History);
         self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
@@ -1162,43 +1233,14 @@ impl SlackPlugin {
             return Ok(false);
         }
 
-        let task = host::begin_task("Loading earlier messages…", false);
-        let mut lookups = 0usize;
-        let mut uids_to_hydrate: Vec<String> = Vec::new();
+        // Phase 1: merge older messages immediately with already-cached names & push snapshot.
         for msg in &mut page.messages {
-            let needs_info = msg.user_id != "unknown"
-                && self
-                    .state
-                    .persisted
-                    .users
-                    .get(&msg.user_id)
-                    .is_none_or(|u| !u.profile_enriched);
-            if needs_info && lookups < 15 {
-                lookups += 1;
-                if let Ok(profile) =
-                    slack_api::fetch_user_info(effective_host.as_deref(), &msg.user_id)
-                {
-                    self.state
-                        .persisted
-                        .users
-                        .insert(profile.id.clone(), profile);
-                }
-            }
             if let Some(u) = self.state.persisted.users.get(&msg.user_id) {
                 msg.author_name = u.display_name.clone();
-                uids_to_hydrate.push(u.id.clone());
-            }
-            for ruid in &msg.reply_users {
-                uids_to_hydrate.push(ruid.clone());
             }
         }
-        task.report(70, Some(100), Some("Hydrating earlier history"));
-        self.hydrate_avatars(&uids_to_hydrate, 12);
-        self.hydrate_message_thumbnails(&page.messages, 6, false);
         self.harvest_files_from_messages(&page.messages);
-        let metadata_changed =
-            self.hydrate_conversation_topic_and_mentions(&key.channel_id, &page.messages);
-        let merged = self.state.merge_messages(key, page.messages);
+        let merged = self.state.merge_messages(key, page.messages.clone());
         let new_len = self
             .state
             .persisted
@@ -1209,16 +1251,363 @@ impl SlackPlugin {
         let added_any = new_len > prev_len;
         self.state
             .history_has_more
-            .insert(key_str, page.has_more && added_any);
+            .insert(key_str.clone(), page.has_more && added_any);
+        if self.state.open_tabs.contains(&key_str) {
+            self.push_tab_snapshot(key);
+        }
+
+        // Phase 2: bounded inline micro-batch + deferred queue for remaining authors/avatars/emojis/thumbs.
+        self.enqueue_conversation_enrichment(key, &page.messages);
+        let drain_report = self.drain_enrichment_batch(INLINE_ENRICH_HTTP_BUDGET);
         self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
         self.state.rate_limited_until_sec = 0;
         self.state.consecutive_rate_limits = 0;
-        if merged || metadata_changed {
+        if merged || drain_report.resolved > 0 {
             self.state.save();
         }
-        Ok(merged || metadata_changed)
+        Ok(merged || drain_report.resolved > 0)
+    }
+
+    /// Enqueues all uncached authors, repliers, `<@U...>` topic/message mentions, avatars,
+    /// custom emojis, and allowed attachment thumbnails for micro-batch enrichment.
+    fn enqueue_conversation_enrichment(&mut self, key: &ConversationKey, msgs: &[Message]) {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        let key_str = key.as_key_string();
+        let now_sec = Self::now_epoch_sec();
+
+        // 1. Message authors & repliers (newest first so visible messages hydrate first).
+        for msg in msgs.iter().rev() {
+            if msg.user_id != "unknown" {
+                self.state.enqueue_enrich(
+                    crate::state::EnrichItem::UserInfo(msg.user_id.clone()),
+                    &key_str,
+                    now_sec,
+                );
+                self.state.enqueue_enrich(
+                    crate::state::EnrichItem::Avatar(msg.user_id.clone()),
+                    &key_str,
+                    now_sec,
+                );
+            }
+            for ruid in &msg.reply_users {
+                self.state.enqueue_enrich(
+                    crate::state::EnrichItem::UserInfo(ruid.clone()),
+                    &key_str,
+                    now_sec,
+                );
+                self.state.enqueue_enrich(
+                    crate::state::EnrichItem::Avatar(ruid.clone()),
+                    &key_str,
+                    now_sec,
+                );
+            }
+        }
+
+        // 2. `<@U...>` mentions in channel topic/purpose and recent messages.
+        let topic = self
+            .state
+            .persisted
+            .conversations
+            .get(&key.channel_id)
+            .and_then(|c| c.topic.clone().or_else(|| c.purpose.clone()));
+        if let Some(ref t) = topic {
+            for uid in slack_files::extract_slack_mention_user_ids(t) {
+                self.state.enqueue_enrich(
+                    crate::state::EnrichItem::UserInfo(uid),
+                    &key_str,
+                    now_sec,
+                );
+            }
+        }
+        for msg in msgs.iter().rev().take(30) {
+            for uid in slack_files::extract_slack_mention_user_ids(&msg.text) {
+                self.state.enqueue_enrich(
+                    crate::state::EnrichItem::UserInfo(uid),
+                    &key_str,
+                    now_sec,
+                );
+            }
+        }
+
+        // 3. Workspace custom emojis in messages, reactions, statuses, and topic.
+        let mut emoji_names = self.state.collect_emoji_names_for_messages(msgs);
+        if let Some(ref t) = topic {
+            for sc in slack_files::extract_custom_emoji_names(t) {
+                if !emoji_names.iter().any(|e| e == &sc) {
+                    emoji_names.push(sc);
+                }
+            }
+        }
+        for name in emoji_names {
+            self.state.enqueue_enrich(
+                crate::state::EnrichItem::CustomEmoji(name),
+                &key_str,
+                now_sec,
+            );
+        }
+
+        // 4. Inline chart blobs (0 HTTP) + uncached attachment thumbnails on pre-approved hosts.
+        for msg in msgs.iter().rev() {
+            for att in &msg.attachments {
+                if let (Some(img_key), Some(img_data)) = (&att.image_url, &att.image_data_url)
+                    && (img_key.starts_with("datadog-chart://") || img_key.starts_with("https://"))
+                    && !self.state.thumb_cache.contains_key(img_key)
+                {
+                    self.state
+                        .insert_thumb_data_url(img_key.clone(), img_data.clone());
+                }
+                for u in [&att.image_url, &att.thumb_url, &att.service_icon_url]
+                    .into_iter()
+                    .flatten()
+                {
+                    if u.starts_with("https://")
+                        && !self.state.thumb_cache.contains_key(u)
+                        && self.can_fetch_preview_host(u, false)
+                    {
+                        self.state.enqueue_enrich(
+                            crate::state::EnrichItem::Thumb(u.clone()),
+                            &key_str,
+                            now_sec,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Drains up to `max_http_calls` queued enrichment items (users, avatars, custom emojis,
+    /// thumbnails), pushes incremental updates to dirty open tabs, records 1-hour negative cache
+    /// entries on misses/errors, and schedules `slack-enrich-drain` if more work remains.
+    pub fn drain_enrichment_batch(&mut self, max_http_calls: usize) -> EnrichDrainReport {
+        if self.state.persisted.demo_mode
+            || !self.state.is_authenticated()
+            || self.state.auth_expired
+        {
+            self.state.enrich_queue.clear();
+            self.state.enrich_queued.clear();
+            host::cancel_schedule(TIMER_ENRICH_DRAIN);
+            return EnrichDrainReport::default();
+        }
+        let effective_host = self.workspace_host().map(str::to_owned);
+        let now_sec = Self::now_epoch_sec();
+        let mut report = EnrichDrainReport::default();
+        let mut users_updated = false;
+        let mut avatars_updated = false;
+        let mut emojis_updated = false;
+        let mut thumbs_updated = false;
+
+        while report.http_calls < max_http_calls {
+            let Some(item) = self.state.enrich_queue.pop_front() else {
+                break;
+            };
+            self.state.enrich_queued.remove(&item);
+
+            match item {
+                crate::state::EnrichItem::UserInfo(uid) => {
+                    if self.state.is_negatively_cached_user(&uid, now_sec)
+                        || self
+                            .state
+                            .persisted
+                            .users
+                            .get(&uid)
+                            .is_some_and(|u| u.profile_enriched)
+                    {
+                        continue;
+                    }
+                    report.http_calls += 1;
+                    match slack_api::fetch_user_info(effective_host.as_deref(), &uid) {
+                        Ok(profile) => {
+                            let display_name = profile.display_name.clone();
+                            let has_avatar = profile.avatar_url.is_some();
+                            self.state
+                                .persisted
+                                .users
+                                .insert(profile.id.clone(), profile);
+                            // Backfill display name on already-cached messages in dirty tabs.
+                            for tab_key in &self.state.enrich_dirty_tabs {
+                                if let Some(list) = self.state.persisted.messages.get_mut(tab_key) {
+                                    for m in list.iter_mut() {
+                                        if m.user_id == uid {
+                                            m.author_name = display_name.clone();
+                                        }
+                                    }
+                                }
+                            }
+                            if has_avatar && !self.state.avatar_cache.contains_key(&uid) {
+                                let dirty_sample = self
+                                    .state
+                                    .enrich_dirty_tabs
+                                    .iter()
+                                    .next()
+                                    .cloned()
+                                    .unwrap_or_default();
+                                self.state.enqueue_enrich(
+                                    crate::state::EnrichItem::Avatar(uid),
+                                    &dirty_sample,
+                                    now_sec,
+                                );
+                            }
+                            users_updated = true;
+                            report.resolved += 1;
+                        }
+                        Err(err) if err.is_auth_expired() => {
+                            self.handle_api_error_for_bucket(
+                                crate::rate_limit::RateBucket::Metadata,
+                                err,
+                            );
+                            break;
+                        }
+                        Err(SlackApiError::RateLimited { retry_after_sec }) => {
+                            self.handle_api_error_for_bucket(
+                                crate::rate_limit::RateBucket::Metadata,
+                                SlackApiError::RateLimited { retry_after_sec },
+                            );
+                            break;
+                        }
+                        Err(_) => {
+                            self.state.failed_user_lookups.insert(uid, now_sec);
+                            report.negative_cached += 1;
+                        }
+                    }
+                }
+                crate::state::EnrichItem::Avatar(uid) => {
+                    if self.state.avatar_cache.contains_key(&uid) {
+                        continue;
+                    }
+                    let Some(url) = self
+                        .state
+                        .persisted
+                        .users
+                        .get(&uid)
+                        .and_then(|u| u.avatar_url.clone())
+                    else {
+                        continue;
+                    };
+                    if self.state.is_negatively_cached_thumb(&url, now_sec) {
+                        continue;
+                    }
+                    report.http_calls += 1;
+                    if let Ok(data_url) = slack_api::fetch_avatar_data_url(&url) {
+                        self.state.insert_avatar_data_url(uid, data_url);
+                        avatars_updated = true;
+                        report.resolved += 1;
+                    } else {
+                        self.state.failed_thumb_lookups.insert(url, now_sec);
+                        report.negative_cached += 1;
+                    }
+                }
+                crate::state::EnrichItem::CustomEmoji(name) => {
+                    let norm = SlackState::normalize_emoji_name(&name);
+                    if norm.is_empty()
+                        || slack_files::resolve_slack_emoji_unicode(&norm).is_some()
+                        || self.state.custom_emoji_data_urls.contains_key(&norm)
+                        || self.state.is_negatively_cached_emoji(&norm, now_sec)
+                    {
+                        continue;
+                    }
+                    if !self.state.custom_emojis_fetched {
+                        self.state.custom_emojis_fetched = true;
+                        report.http_calls += 1;
+                        if let Ok(map) = slack_api::list_custom_emojis(effective_host.as_deref()) {
+                            self.state.custom_emoji_urls = map;
+                        }
+                    }
+                    let Some(target) = self.state.custom_emoji_urls.get(&norm).cloned() else {
+                        self.state.failed_emoji_lookups.insert(norm, now_sec);
+                        report.negative_cached += 1;
+                        continue;
+                    };
+                    if target.starts_with("alias:") {
+                        self.state.custom_emoji_data_urls.insert(norm, target);
+                        emojis_updated = true;
+                        report.resolved += 1;
+                    } else if target.starts_with("https://") {
+                        if report.http_calls >= max_http_calls {
+                            // Re-queue at front so we never exceed `max_http_calls`.
+                            let requeue = crate::state::EnrichItem::CustomEmoji(norm);
+                            self.state.enrich_queued.insert(requeue.clone());
+                            self.state.enrich_queue.push_front(requeue);
+                            break;
+                        }
+                        report.http_calls += 1;
+                        if let Some(data_url) = slack_api::fetch_slack_asset_data_url(&target) {
+                            self.state.custom_emoji_data_urls.insert(norm, data_url);
+                            emojis_updated = true;
+                            report.resolved += 1;
+                        } else {
+                            self.state.failed_emoji_lookups.insert(norm, now_sec);
+                            report.negative_cached += 1;
+                        }
+                    }
+                }
+                crate::state::EnrichItem::Thumb(url) => {
+                    if self.state.thumb_cache.contains_key(&url)
+                        || self.state.is_negatively_cached_thumb(&url, now_sec)
+                        || !self.can_fetch_preview_host(&url, false)
+                    {
+                        continue;
+                    }
+                    report.http_calls += 1;
+                    match link_preview::fetch_thumbnail_data_url(&url) {
+                        Ok(data_url) => {
+                            self.record_preview_host_outcome(&url, Some(true), false);
+                            self.state.insert_thumb_data_url(url, data_url);
+                            thumbs_updated = true;
+                            report.resolved += 1;
+                        }
+                        Err(e) if e.contains("denied") => {
+                            self.record_preview_host_outcome(&url, Some(false), false);
+                            self.state.failed_thumb_lookups.insert(url, now_sec);
+                            report.negative_cached += 1;
+                        }
+                        Err(_) => {
+                            self.state.failed_thumb_lookups.insert(url, now_sec);
+                            report.negative_cached += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        if users_updated {
+            self.state.save();
+        }
+        if avatars_updated {
+            self.state.save_avatar_cache();
+        }
+        if emojis_updated {
+            self.state.save_file_cache();
+        }
+        if thumbs_updated {
+            self.state.save_thumb_cache();
+        }
+
+        if report.resolved > 0 {
+            let dirty: Vec<String> = self.state.enrich_dirty_tabs.iter().cloned().collect();
+            for key_str in &dirty {
+                if self.state.open_tabs.contains(key_str)
+                    && let Some(key) = ConversationKey::parse(key_str)
+                {
+                    self.push_tab_snapshot(&key);
+                }
+            }
+            if users_updated || avatars_updated {
+                self.push_sidebar_snapshot();
+            }
+        }
+
+        report.remaining_queued = self.state.enrich_queue.len();
+        if report.remaining_queued > 0 && !self.state.auth_expired {
+            let _ = host::schedule(TIMER_ENRICH_DRAIN, ENRICH_DRAIN_INTERVAL_MS);
+        } else {
+            host::cancel_schedule(TIMER_ENRICH_DRAIN);
+            self.state.enrich_dirty_tabs.clear();
+        }
+        report
     }
 
     fn can_fetch_preview_host(&self, url: &str, allow_prompt: bool) -> bool {
@@ -1387,21 +1776,40 @@ impl SlackPlugin {
             || self.socket.is_some()
         {
             host::cancel_schedule(TIMER_ACTIVE_POLL);
+            host::cancel_schedule(TIMER_SEARCH_POLL);
             host::cancel_schedule(TIMER_BG_POLL);
             return;
         }
-        let cooldown_ms = self
+        let now = Self::now_epoch_sec();
+        let history_cooldown_ms = self
             .state
-            .rate_limited_until_sec
-            .saturating_sub(Self::now_epoch_sec())
-            .max(0) as u32
+            .rate_limiter
+            .cooldown_sec(crate::rate_limit::RateBucket::History, now)
             * 1000;
-        if !self.state.visible_tabs.is_empty() {
-            let ms = (self.state.settings.active_poll_interval_sec.clamp(3, 300) * 1000)
-                .max(cooldown_ms);
-            let _ = host::schedule(TIMER_ACTIVE_POLL, ms);
+        let search_cooldown_ms = self
+            .state
+            .rate_limiter
+            .cooldown_sec(crate::rate_limit::RateBucket::Search, now)
+            * 1000;
+        let metadata_cooldown_ms = self
+            .state
+            .rate_limiter
+            .cooldown_sec(crate::rate_limit::RateBucket::Metadata, now)
+            * 1000;
+
+        let eligible = self.state.eligible_poll_keys(now);
+        if !eligible.is_empty() {
+            let adaptive_ms = self.state.active_poll_interval_sec(now) * 1000;
+            let _ = host::schedule(TIMER_ACTIVE_POLL, adaptive_ms.max(history_cooldown_ms));
         } else {
             host::cancel_schedule(TIMER_ACTIVE_POLL);
+        }
+        if !self.state.search_missing_scope && self.state.settings.search_poll_interval_sec > 0 {
+            let search_ms = (self.state.settings.search_poll_interval_sec.clamp(5, 120) * 1000)
+                .max(search_cooldown_ms);
+            let _ = host::schedule(TIMER_SEARCH_POLL, search_ms);
+        } else {
+            host::cancel_schedule(TIMER_SEARCH_POLL);
         }
         let bg_ms = (self
             .state
@@ -1409,7 +1817,7 @@ impl SlackPlugin {
             .background_poll_interval_sec
             .clamp(15, 900)
             * 1000)
-            .max(cooldown_ms);
+            .max(metadata_cooldown_ms);
         let _ = host::schedule(TIMER_BG_POLL, bg_ms);
     }
 
@@ -1434,30 +1842,35 @@ impl SlackPlugin {
     }
 
     fn handle_api_error(&mut self, err: SlackApiError) {
+        self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::Metadata, err);
+    }
+
+    fn handle_api_error_for_bucket(
+        &mut self,
+        bucket: crate::rate_limit::RateBucket,
+        err: SlackApiError,
+    ) {
         match err {
             SlackApiError::RateLimited { retry_after_sec } => {
+                let now = Self::now_epoch_sec();
+                let backoff_sec =
+                    self.state
+                        .rate_limiter
+                        .record_rate_limit(bucket, retry_after_sec, now);
                 self.state.consecutive_rate_limits =
                     self.state.consecutive_rate_limits.saturating_add(1);
-                let exp_floor = if self.state.consecutive_rate_limits <= 1 {
-                    retry_after_sec
-                } else {
-                    30u32.saturating_mul(1u32 << (self.state.consecutive_rate_limits - 2).min(3))
-                };
-                let backoff_sec = retry_after_sec.max(exp_floor).clamp(5, 300);
-                self.state.rate_limited_until_sec =
-                    Self::now_epoch_sec().saturating_add(i64::from(backoff_sec));
-                self.state.rate_limited_hint =
-                    Some(format!("Rate limited ({backoff_sec}s backoff)"));
-                self.state.last_error = Some(format!(
-                    "Rate limited by Slack — retrying in {backoff_sec}s"
+                self.state.rate_limited_until_sec = now.saturating_add(i64::from(backoff_sec));
+                self.state.rate_limited_hint = Some(format!(
+                    "Rate limited ({}: {backoff_sec}s backoff)",
+                    bucket.label()
                 ));
-                let backoff_ms = backoff_sec * 1000;
-                if !self.state.visible_tabs.is_empty() {
-                    let _ = host::schedule(TIMER_ACTIVE_POLL, backoff_ms);
-                } else {
-                    host::cancel_schedule(TIMER_ACTIVE_POLL);
-                }
-                let _ = host::schedule(TIMER_BG_POLL, backoff_ms.max(60_000));
+                self.state.last_error = Some(format!(
+                    "Rate limited by Slack ({}) — retrying in {backoff_sec}s",
+                    bucket.label()
+                ));
+                // Reschedule all timers using each bucket's OWN isolated cooldown so a 429 on
+                // History never stalls Search, Write, or Metadata calls.
+                self.schedule_polls();
             }
             other if other.is_auth_expired() => {
                 let first = !self.state.auth_expired;
@@ -1465,7 +1878,9 @@ impl SlackPlugin {
                 self.state.last_error =
                     Some("Slack session expired — click Re-sign In to reconnect.".into());
                 host::cancel_schedule(TIMER_ACTIVE_POLL);
+                host::cancel_schedule(TIMER_SEARCH_POLL);
                 host::cancel_schedule(TIMER_BG_POLL);
+                host::cancel_schedule(TIMER_ENRICH_DRAIN);
                 self.refresh_chrome();
                 self.push_all_open_tab_snapshots();
                 if first {
@@ -1954,11 +2369,14 @@ impl SlackPlugin {
                 } else {
                     e.message()
                 };
-                self.handle_api_error(e);
+                self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::Write, e);
                 self.push_sidebar_snapshot();
                 Error::Failed(msg)
             })?
         };
+        self.state
+            .rate_limiter
+            .record_success(crate::rate_limit::RateBucket::Write);
 
         // If the user dismissed all link previews in the composer, suppress all attachments;
         // otherwise keep/enrich only the non-dismissed URLs (up to 5).
@@ -2001,7 +2419,13 @@ impl SlackPlugin {
             }
         }
         self.state.persisted.drafts.remove(&key_str);
+        let now = Self::now_epoch_sec();
+        self.state.record_conversation_activity(&key_str, now);
+        if matches!(key.kind, ConversationKind::Thread) {
+            self.state.promote_thread(&key_str, now);
+        }
         self.state.save();
+        self.schedule_polls();
         self.push_tab_snapshot(key);
         self.push_sidebar_snapshot();
         self.refresh_chrome();
@@ -2438,6 +2862,15 @@ impl SlackPlugin {
         self.state.custom_emoji_data_urls.clear();
         self.state.custom_emojis_fetched = false;
         self.state.history_has_more.clear();
+        self.state.last_search_inbox_ts = None;
+        self.state.last_search_channels_ts = None;
+        self.state.search_seen_keys.clear();
+        self.state.search_missing_scope = false;
+        self.state.rate_limiter.clear();
+        self.state.last_activity_sec.clear();
+        self.state.promoted_threads.clear();
+        self.state.clear_enrichment_state();
+        host::cancel_schedule(TIMER_ENRICH_DRAIN);
         self.state.save_file_cache();
         self.state.sync_mode = SyncMode::Disconnected;
         self.state.last_error = None;
@@ -3031,7 +3464,7 @@ impl SlackPlugin {
             TabCommand::Refresh => {
                 self.state.preview_enriched_tabs.remove(&key_str);
                 if let Err(err) = self.sync_conversation_mode(key, 60, false) {
-                    self.handle_api_error(err);
+                    self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::History, err);
                 } else {
                     self.schedule_polls();
                 }
@@ -3040,7 +3473,7 @@ impl SlackPlugin {
             }
             TabCommand::LoadOlderMessages { before_ts } => {
                 if let Err(err) = self.load_older_messages(key, before_ts.as_deref(), 50) {
-                    self.handle_api_error(err);
+                    self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::History, err);
                 }
                 self.push_tab_snapshot(key);
             }
@@ -3985,20 +4418,385 @@ impl SlackPlugin {
         }
     }
 
+    /// Executes one Tier-2 `search.messages` real-time delta poll covering:
+    /// 1) Workspace-wide `@mentions` & DMs (`<@MY_UID> OR is:dm`) in 1 HTTP call
+    /// 2) Up to 8 open/pinned channels batched into 1 HTTP call (`in:#c1 OR in:#c2 ...`).
+    ///
+    /// Gracefully disables search polling for the session if the token lacks `search:read`.
+    pub fn poll_search_delta(&mut self) -> Result<SearchPollReport, SlackApiError> {
+        if self.state.persisted.demo_mode
+            || !self.state.is_authenticated()
+            || self.state.auth_expired
+            || self.state.search_missing_scope
+        {
+            return Ok(SearchPollReport::default());
+        }
+        self.maybe_proactively_refresh_slack_oauth();
+        let effective_host = self.workspace_host().map(str::to_owned);
+        let current_uid = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.clone())
+            .unwrap_or_default();
+        let team_url = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.team_url.clone())
+            .unwrap_or_else(|| "https://slack.com".into());
+
+        let mut report = SearchPollReport::default();
+        let mut updated_tabs: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut notify_samples: Vec<(String, String, String)> = Vec::new();
+
+        // 1. Workspace-wide mentions & DMs (1 Tier-2 call).
+        let inbox_query = build_inbox_search_query(&current_uid);
+        report.http_calls += 1;
+        let inbox_hits = match slack_api::search_messages_sorted(
+            effective_host.as_deref(),
+            &inbox_query,
+            20,
+            &self.state.persisted.users,
+            &current_uid,
+            &team_url,
+        ) {
+            Ok(h) => h,
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                slack_api::search_messages_sorted(
+                    effective_host.as_deref(),
+                    &inbox_query,
+                    20,
+                    &self.state.persisted.users,
+                    &current_uid,
+                    &team_url,
+                )?
+            }
+            Err(SlackApiError::Api(code))
+                if code == "missing_scope" || code == "not_allowed_token_type" =>
+            {
+                self.state.search_missing_scope = true;
+                host::cancel_schedule(TIMER_SEARCH_POLL);
+                return Ok(report);
+            }
+            Err(err) => return Err(err),
+        };
+        self.ingest_search_hits(
+            inbox_hits,
+            true,
+            &current_uid,
+            &mut report,
+            &mut updated_tabs,
+            &mut notify_samples,
+        );
+
+        // 2. Batched open + pinned channel delta poll (up to 8 channels in 1 Tier-2 call).
+        let mut channel_names: Vec<String> = Vec::new();
+        for key_str in self
+            .state
+            .visible_tabs
+            .iter()
+            .chain(self.state.open_tabs.iter())
+            .chain(self.state.persisted.pinned_keys.iter())
+        {
+            if let Some(key) = ConversationKey::parse(key_str)
+                && matches!(
+                    key.kind,
+                    ConversationKind::Channel | ConversationKind::PrivateChannel
+                )
+                && let Some(conv) = self.state.persisted.conversations.get(&key.channel_id)
+            {
+                let name = conv.name.trim().trim_start_matches('#').to_owned();
+                if !name.is_empty() && !channel_names.iter().any(|n| n == &name) {
+                    channel_names.push(name);
+                    if channel_names.len() >= 8 {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(batch_query) = build_batched_channel_search_query(&channel_names, 8) {
+            report.channels_batched = channel_names.len();
+            report.http_calls += 1;
+            let batch_hits = match slack_api::search_messages_sorted(
+                effective_host.as_deref(),
+                &batch_query,
+                30,
+                &self.state.persisted.users,
+                &current_uid,
+                &team_url,
+            ) {
+                Ok(h) => h,
+                Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                    slack_api::search_messages_sorted(
+                        effective_host.as_deref(),
+                        &batch_query,
+                        30,
+                        &self.state.persisted.users,
+                        &current_uid,
+                        &team_url,
+                    )?
+                }
+                Err(SlackApiError::Api(code))
+                    if code == "missing_scope" || code == "not_allowed_token_type" =>
+                {
+                    self.state.search_missing_scope = true;
+                    host::cancel_schedule(TIMER_SEARCH_POLL);
+                    return Ok(report);
+                }
+                Err(err) => return Err(err),
+            };
+            self.ingest_search_hits(
+                batch_hits,
+                false,
+                &current_uid,
+                &mut report,
+                &mut updated_tabs,
+                &mut notify_samples,
+            );
+        }
+
+        if report.new_messages > 0 {
+            self.state.save();
+            for key_str in &updated_tabs {
+                if let Some(key) = ConversationKey::parse(key_str) {
+                    self.update_open_tab_badge(&key);
+                    if self.state.open_tabs.contains(key_str) {
+                        self.push_tab_snapshot(&key);
+                    }
+                }
+            }
+            self.push_sidebar_snapshot();
+            self.refresh_chrome();
+            if !self.state.persisted.dnd_enabled {
+                for (title, body, key_str) in notify_samples.into_iter().take(2) {
+                    let _ = host::notify_with_actions(
+                        NotificationLevel::Info,
+                        &title,
+                        &body,
+                        &[NotificationAction {
+                            label: "Open in Slack Tab".into(),
+                            command: "open-conversation".into(),
+                            argument: Some(key_str),
+                        }],
+                    );
+                }
+            }
+        }
+        report.updated_keys = updated_tabs.into_iter().collect();
+        Ok(report)
+    }
+
+    fn ingest_search_hits(
+        &mut self,
+        mut hits: Vec<slack_api::SearchHit>,
+        is_inbox: bool,
+        current_uid: &str,
+        report: &mut SearchPollReport,
+        updated_tabs: &mut std::collections::BTreeSet<String>,
+        notify_samples: &mut Vec<(String, String, String)>,
+    ) {
+        // Process oldest-first so watermarks and chronological ordering stay monotonic.
+        hits.sort_by(|a, b| a.message.ts.cmp(&b.message.ts));
+        let prev_watermark = if is_inbox {
+            self.state.last_search_inbox_ts.clone()
+        } else {
+            self.state.last_search_channels_ts.clone()
+        };
+        let mut max_ts = prev_watermark.clone();
+
+        for hit in hits {
+            let msg = hit.message;
+            if msg.channel_id.is_empty() || msg.ts.is_empty() {
+                continue;
+            }
+            if max_ts.as_deref().is_none_or(|m| msg.ts.as_str() > m) {
+                max_ts = Some(msg.ts.clone());
+            }
+
+            let seen_id = format!("{}:{}", msg.channel_id, msg.ts);
+            if !self.state.search_seen_keys.insert(seen_id) {
+                continue;
+            }
+            if self.state.search_seen_keys.len() > 600
+                && let Some(first) = self.state.search_seen_keys.iter().next().cloned()
+            {
+                self.state.search_seen_keys.remove(&first);
+            }
+
+            let existing_conv = self.state.persisted.conversations.get(&msg.channel_id);
+            let is_dm = hit.is_im
+                || hit.is_mpim
+                || msg.channel_id.starts_with('D')
+                || existing_conv.is_some_and(|c| c.kind.is_dm());
+            let is_private = hit.is_private
+                || msg.channel_id.starts_with('G')
+                || existing_conv.is_some_and(|c| c.kind == ConversationKind::PrivateChannel);
+
+            let key = if let Some(ref th) = msg.thread_ts
+                && th != &msg.ts
+            {
+                ConversationKey::thread(&msg.channel_id, th)
+            } else if is_dm {
+                ConversationKey::dm(&msg.channel_id, hit.is_mpim)
+            } else {
+                ConversationKey::channel(&msg.channel_id, is_private)
+            };
+            let key_str = key.as_key_string();
+
+            // Already cached in this conversation -> skip.
+            if self
+                .state
+                .persisted
+                .messages
+                .get(&key_str)
+                .is_some_and(|list| list.iter().any(|m| m.ts == msg.ts))
+            {
+                continue;
+            }
+
+            // Decide whether this search hit is genuinely new (vs historical backlog on first poll).
+            let last_read_ts = existing_conv.and_then(|c| c.last_read_ts.as_deref());
+            let latest_cached_ts = self.state.latest_cached_message_ts(&key);
+            let is_strictly_newer = if let Some(ref wm) = prev_watermark {
+                msg.ts.as_str() > wm.as_str()
+            } else if let Some(lr) = last_read_ts {
+                msg.ts.as_str() > lr
+            } else if let Some(ref lt) = latest_cached_ts {
+                msg.ts.as_str() > lt.as_str()
+            } else {
+                false
+            };
+            if !is_strictly_newer {
+                continue;
+            }
+
+            // Ensure unknown background channels/DMs have a sidebar entry so unread badges show up.
+            if !self
+                .state
+                .persisted
+                .conversations
+                .contains_key(&msg.channel_id)
+            {
+                let kind = if hit.is_mpim {
+                    ConversationKind::GroupDm
+                } else if is_dm {
+                    ConversationKind::Dm
+                } else if is_private {
+                    ConversationKind::PrivateChannel
+                } else {
+                    ConversationKind::Channel
+                };
+                let label = if is_dm {
+                    if !msg.author_name.is_empty() && msg.author_name != "unknown" {
+                        format!("@{}", msg.author_name)
+                    } else if !hit.channel_name.is_empty() {
+                        format!("@{}", hit.channel_name.trim_start_matches('@'))
+                    } else {
+                        format!("@{}", msg.channel_id)
+                    }
+                } else if !hit.channel_name.is_empty() {
+                    format!("#{}", hit.channel_name.trim_start_matches('#'))
+                } else {
+                    format!("#{}", msg.channel_id)
+                };
+                self.state.persisted.conversations.insert(
+                    msg.channel_id.clone(),
+                    crate::model::Conversation {
+                        id: msg.channel_id.clone(),
+                        kind,
+                        name: label,
+                        topic: None,
+                        purpose: None,
+                        peer_user_id: (kind == ConversationKind::Dm
+                            && msg.user_id != current_uid
+                            && msg.user_id != "unknown")
+                            .then(|| msg.user_id.clone()),
+                        online: false,
+                        peer_dnd: false,
+                        peer_avatar_data_url: None,
+                        peer_status_emoji: None,
+                        peer_status_text: None,
+                        is_ext_shared: false,
+                        unread_count: 0,
+                        mention_count: 0,
+                        last_read_ts: None,
+                        latest_ts: Some(msg.ts.clone()),
+                        latest_preview: None,
+                        is_repo_channel: false,
+                        is_pinned: false,
+                        is_muted: false,
+                        member_count: None,
+                    },
+                );
+            }
+
+            let is_self = !current_uid.is_empty() && msg.user_id == current_uid;
+            let is_visible = self.state.visible_tabs.contains(&key_str);
+            let is_muted = self.state.persisted.muted_keys.contains(&key_str);
+            let is_mention_or_dm = msg.mentions_me || is_dm;
+            let author = msg.author_name.clone();
+            let preview = msg.text.clone();
+            let conv_title = self
+                .state
+                .persisted
+                .conversations
+                .get(&msg.channel_id)
+                .map(crate::model::Conversation::tab_title)
+                .unwrap_or_else(|| format!("#{}", msg.channel_id));
+
+            self.state.record_incoming_message(&key, msg);
+            let now = Self::now_epoch_sec();
+            self.state.record_conversation_activity(&key_str, now);
+            if matches!(key.kind, ConversationKind::Thread) {
+                self.state.promote_thread(&key_str, now);
+            }
+            report.new_messages += 1;
+            updated_tabs.insert(key_str.clone());
+
+            if !is_self && is_mention_or_dm {
+                report.new_mentions_or_dms += 1;
+                if !is_visible && !is_muted {
+                    let title = if is_dm {
+                        format!("Slack DM from {author}")
+                    } else {
+                        format!("Slack mention in {conv_title}")
+                    };
+                    let snippet: String = preview.chars().take(120).collect();
+                    notify_samples.push((title, format!("{author}: {snippet}"), key_str));
+                }
+            }
+        }
+
+        if is_inbox {
+            self.state.last_search_inbox_ts = max_ts;
+        } else {
+            self.state.last_search_channels_ts = max_ts;
+        }
+    }
+
     fn handle_timer_event(&mut self, id: &str) {
         if id == TIMER_ACTIVE_POLL {
-            // Poll at most one visible tab per tick (limit=15, matching Slack's 2025+ non-Marketplace
-            // history rate limits) so multiple open split tabs never burst HTTP 429s.
-            let visible: Vec<String> = self.state.visible_tabs.iter().cloned().collect();
-            if !visible.is_empty() {
-                let idx = self.state.active_poll_cursor % visible.len();
+            // Poll at most one eligible tab (visible tabs + recently promoted active threads;
+            // dormant threads are excluded) per tick so multiple open split tabs never burst 429s.
+            let now = Self::now_epoch_sec();
+            self.state.prune_expired_thread_promotions(now);
+            let eligible = self.state.eligible_poll_keys(now);
+            if !eligible.is_empty() {
+                let idx = self.state.active_poll_cursor % eligible.len();
                 self.state.active_poll_cursor = idx.wrapping_add(1);
-                if let Some(key) = ConversationKey::parse(&visible[idx]) {
+                if let Some(key) = ConversationKey::parse(&eligible[idx]) {
                     match self.sync_conversation_mode(&key, 15, true) {
                         Ok(true) => self.push_tab_snapshot(&key),
                         Ok(false) => {}
                         Err(err) => {
-                            self.handle_api_error(err);
+                            self.handle_api_error_for_bucket(
+                                crate::rate_limit::RateBucket::History,
+                                err,
+                            );
                             self.push_sidebar_snapshot();
                             return;
                         }
@@ -4006,6 +4804,21 @@ impl SlackPlugin {
                 }
             }
             self.schedule_polls();
+        } else if id == TIMER_SEARCH_POLL {
+            match self.poll_search_delta() {
+                Ok(_) => {
+                    self.state
+                        .rate_limiter
+                        .record_success(crate::rate_limit::RateBucket::Search);
+                    self.schedule_polls();
+                }
+                Err(err) => {
+                    self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::Search, err);
+                    self.push_sidebar_snapshot();
+                }
+            }
+        } else if id == TIMER_ENRICH_DRAIN {
+            let _ = self.drain_enrichment_batch(DRAIN_BATCH_HTTP_BUDGET);
         } else if id == TIMER_GITHUB_DEVICE_POLL {
             self.poll_pending_github_auth();
         } else if id == TIMER_SOCKET_RECONNECT {
@@ -4019,10 +4832,17 @@ impl SlackPlugin {
             }
         } else if id == TIMER_BG_POLL {
             let mut rate_limited_or_expired = false;
-            if let Err(err) = self.sync_workspace() {
-                rate_limited_or_expired =
-                    matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired();
-                self.handle_api_error(err);
+            match self.sync_workspace() {
+                Ok(()) => {
+                    self.state
+                        .rate_limiter
+                        .record_success(crate::rate_limit::RateBucket::Metadata);
+                }
+                Err(err) => {
+                    rate_limited_or_expired =
+                        matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired();
+                    self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::Metadata, err);
+                }
             }
             self.push_sidebar_snapshot();
             self.refresh_chrome();

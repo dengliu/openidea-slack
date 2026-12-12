@@ -1242,6 +1242,77 @@ pub fn toggle_reaction(
     Ok(())
 }
 
+/// A single hit returned by `search.messages` with channel metadata and permalink-resolved `thread_ts`.
+#[derive(Clone, Debug)]
+pub struct SearchHit {
+    pub message: Message,
+    pub channel_name: String,
+    pub is_im: bool,
+    pub is_mpim: bool,
+    pub is_private: bool,
+}
+
+/// Searches Slack messages (`search.messages`) sorted newest-first (`sort=timestamp`, `sort_dir=desc`),
+/// extracting `thread_ts` from either the JSON field or the Slack permalink query string.
+pub fn search_messages_sorted(
+    workspace_host: Option<&str>,
+    query: &str,
+    limit: u32,
+    users: &BTreeMap<String, UserProfile>,
+    current_user_id: &str,
+    team_url: &str,
+) -> Result<Vec<SearchHit>, SlackApiError> {
+    let count = limit.clamp(1, 100).to_string();
+    let v = get_query(
+        workspace_host,
+        "search.messages",
+        SECRET_USER_TOKEN,
+        &[
+            ("query", query),
+            ("count", count.as_str()),
+            ("sort", "timestamp"),
+            ("sort_dir", "desc"),
+        ],
+    )?;
+    let matches = v["messages"]["matches"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(matches.len());
+    for m in matches {
+        let ch = &m["channel"];
+        let ch_id = ch["id"].as_str().unwrap_or_default();
+        if ch_id.is_empty() {
+            continue;
+        }
+        let mut msg = parse_one_message(ch_id, &m, users, current_user_id, team_url);
+        if let Some(p) = m["permalink"].as_str() {
+            msg.permalink = Some(p.to_owned());
+            if msg.thread_ts.is_none()
+                && let Some(parsed) = crate::code_links::parse_permalink(p)
+                && let Some(th) = parsed.thread_ts
+                && th != msg.ts
+            {
+                msg.thread_ts = Some(th);
+            }
+        }
+        // Preserve display author from `username` fallback when user isn't cached yet.
+        if (msg.author_name == msg.user_id || msg.author_name == "unknown")
+            && let Some(uname) = m["username"].as_str().filter(|s| !s.is_empty())
+        {
+            msg.author_name = uname.to_owned();
+        }
+        out.push(SearchHit {
+            message: msg,
+            channel_name: ch["name"].as_str().unwrap_or_default().to_owned(),
+            is_im: ch["is_im"].as_bool().unwrap_or(false),
+            is_mpim: ch["is_mpim"].as_bool().unwrap_or(false),
+            is_private: ch["is_private"].as_bool().unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
 /// Searches Slack messages (`search.messages`).
 pub fn search_messages(
     workspace_host: Option<&str>,
@@ -1251,27 +1322,17 @@ pub fn search_messages(
     current_user_id: &str,
     team_url: &str,
 ) -> Result<Vec<Message>, SlackApiError> {
-    let count = limit.clamp(1, 100).to_string();
-    let v = get_query(
+    Ok(search_messages_sorted(
         workspace_host,
-        "search.messages",
-        SECRET_USER_TOKEN,
-        &[("query", query), ("count", count.as_str())],
-    )?;
-    let matches = v["messages"]["matches"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
-    let mut out = Vec::with_capacity(matches.len());
-    for m in matches {
-        let ch_id = m["channel"]["id"].as_str().unwrap_or_default();
-        let mut msg = parse_one_message(ch_id, &m, users, current_user_id, team_url);
-        if let Some(p) = m["permalink"].as_str() {
-            msg.permalink = Some(p.to_owned());
-        }
-        out.push(msg);
-    }
-    Ok(out)
+        query,
+        limit,
+        users,
+        current_user_id,
+        team_url,
+    )?
+    .into_iter()
+    .map(|h| h.message)
+    .collect())
 }
 
 /// Lists Slack Files & Canvases (`files.list`; use `types = "spaces"` for Canvases or `"all"` for all files).
