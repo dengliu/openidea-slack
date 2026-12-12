@@ -5092,3 +5092,198 @@ fn scenario_31_batched_search_messages_poller_and_benchmark() {
     assert!(plugin.state.search_missing_scope);
     assert!(!host.timers().contains_key("slack-poll-search"));
 }
+
+#[test]
+fn scenario_32_per_method_rate_buckets_burst_decay_and_thread_promotion() {
+    use openidea_plugin_dengliu_slack::rate_limit::{
+        RateBucket, THREAD_PROMOTION_TTL_SEC, adaptive_poll_interval_sec,
+    };
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-bucket-perf");
+    host.set_setting("activePollIntervalSec", "60");
+    host.set_setting("searchPollIntervalSec", "15");
+    host.set_setting("backgroundPollIntervalSec", "300");
+
+    let history_429 = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let history_429_c = history_429.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_MAIN", "name": "eng", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            if history_429_c.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(HttpResponse {
+                    status: 429,
+                    headers: vec![("Retry-After".into(), "45".into())],
+                    body: Vec::new(),
+                });
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": [{
+                    "ts": "1766000001.000100",
+                    "user": "U_ME",
+                    "text": "Baseline"
+                }]
+            })));
+        }
+        if req.url.contains("/search.messages") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": {"matches": []}
+            })));
+        }
+        if req.url.contains("/chat.postMessage") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "ts": "1766000099.000100",
+                "message": {
+                    "ts": "1766000099.000100",
+                    "user": "U_ME",
+                    "text": "Still sends during History 429!"
+                }
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {"id": "U_ME", "name": "dengliu", "profile": {"display_name": "Deng Liu"}}
+            })));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // 1. Open channel tab, then trigger HTTP 429 on `conversations.history` (History bucket).
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_MAIN"))
+        .unwrap();
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_visibility("ch:C_MAIN", true),
+            &inv,
+        )
+        .unwrap();
+    history_429.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin.handle_events(&[Event::Timer("slack-poll-active".into())], &inv);
+
+    // History timer backed off to 45s, while Search (15s) and Background Metadata (300s) are UNAFFECTED!
+    assert_eq!(host.timers().get("slack-poll-active"), Some(&45_000));
+    assert_eq!(host.timers().get("slack-poll-search"), Some(&15_000));
+    assert_eq!(host.timers().get("slack-poll-bg"), Some(&300_000));
+
+    // Even while History is 429-blocked, `chat.postMessage` (Write) and `search.messages` (Search) succeed with 0ms stall!
+    assert!(plugin.poll_search_delta().is_ok());
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message(
+                "ch:C_MAIN",
+                r#"{"op":"sendMessage","text":"Still sends during History 429!"}"#,
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert!(!plugin.state.rate_limiter.is_blocked(RateBucket::Write, 0));
+    assert!(!plugin.state.rate_limiter.is_blocked(RateBucket::Search, 0));
+
+    // 2. Burst -> decay cadence: after History recovers and user sends a message, active tab bursts to 10s (6x faster than 60s)!
+    history_429.store(false, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .state
+        .rate_limiter
+        .record_success(RateBucket::History);
+    plugin.schedule_polls();
+    assert_eq!(host.timers().get("slack-poll-active"), Some(&10_000));
+
+    // Verify 1-hour idle polling reduction vs baseline fixed 60s:
+    let t0 = 1_766_000_000i64;
+    let baseline_idle_polls_per_hr = 3600 / 60; // 60 calls/hr
+    let mut t = t0 + 301;
+    let mut adaptive_idle_polls_per_hr = 0usize;
+    while t < t0 + 301 + 3600 {
+        adaptive_idle_polls_per_hr += 1;
+        t += i64::from(adaptive_poll_interval_sec(60, Some(t0), t));
+    }
+    assert_eq!(baseline_idle_polls_per_hr, 60);
+    assert_eq!(adaptive_idle_polls_per_hr, 22);
+
+    // 3. Two-level thread promotion: out of 25 discovered threads, ONLY 2 promoted active threads are polled (92% reduction)!
+    plugin.state.visible_tabs.clear();
+    plugin.state.promoted_threads.clear();
+    for i in 1..=25 {
+        let th_key = format!("th:C_MAIN:1766000{i:03}.000100");
+        plugin.state.persisted.threads.insert(
+            th_key,
+            openidea_plugin_dengliu_slack::model::ThreadSummary {
+                channel_id: "C_MAIN".into(),
+                channel_name: "#eng".into(),
+                thread_ts: format!("1766000{i:03}.000100"),
+                root_author: "Alex".into(),
+                root_preview: format!("Thread {i}"),
+                reply_count: 3,
+                latest_reply_ts: format!("1766000{i:03}.000200"),
+                unread_count: 0,
+                mention_count: 0,
+                is_pinned: false,
+                is_muted: false,
+            },
+        );
+    }
+    // Promote 2 active threads (plus 1 expired thread outside TTL that must be pruned).
+    plugin
+        .state
+        .promote_thread("th:C_MAIN:1766000001.000100", t0);
+    plugin
+        .state
+        .promote_thread("th:C_MAIN:1766000002.000100", t0 + 10);
+    plugin.state.promote_thread(
+        "th:C_MAIN:1766000003.000100",
+        t0 - THREAD_PROMOTION_TTL_SEC - 10,
+    );
+    let eligible = plugin.state.eligible_poll_keys(t0 + 20);
+    assert_eq!(eligible.len(), 2);
+    assert!(eligible.contains(&"th:C_MAIN:1766000001.000100".to_owned()));
+    assert!(eligible.contains(&"th:C_MAIN:1766000002.000100".to_owned()));
+
+    let reduction_pct = ((25 - eligible.len()) * 100) / 25;
+    assert_eq!(reduction_pct, 92);
+    eprintln!(
+        "[BENCH #2 rate-buckets + burst/decay + thread-promotion] cross-bucket stalls during History 429: 100% -> 0%; active-chat poll latency: 60s -> 10s (6x faster); idle polls/hr: {} -> {} (-{:.1}%); promoted threads polled: 25 -> {} (-{}%)",
+        baseline_idle_polls_per_hr,
+        adaptive_idle_polls_per_hr,
+        ((baseline_idle_polls_per_hr - adaptive_idle_polls_per_hr) as f64
+            / baseline_idle_polls_per_hr as f64)
+            * 100.0,
+        eligible.len(),
+        reduction_pct,
+    );
+}

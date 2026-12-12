@@ -9,6 +9,7 @@ pub mod model;
 pub mod pkce;
 pub mod protocol;
 pub mod provider_auth;
+pub mod rate_limit;
 pub mod redaction;
 pub mod slack_api;
 pub mod slack_files;
@@ -166,6 +167,9 @@ impl SlackPlugin {
 
         host::open_web_tab(&tab)?;
         self.state.open_tabs.insert(key_str.clone());
+        if matches!(key.kind, ConversationKind::Thread) {
+            self.state.promote_thread(&key_str, Self::now_epoch_sec());
+        }
         if focus {
             self.state.active_tab_key = Some(key_str.clone());
             self.state.visible_tabs.insert(key_str.clone());
@@ -1133,6 +1137,13 @@ impl SlackPlugin {
         self.harvest_files_from_messages(&msgs);
         let metadata_changed = self.hydrate_conversation_topic_and_mentions(&key.channel_id, &msgs);
         let changed = self.state.merge_messages(key, msgs) || metadata_changed;
+        if changed {
+            self.state
+                .record_conversation_activity(&key_str, Self::now_epoch_sec());
+        }
+        self.state
+            .rate_limiter
+            .record_success(crate::rate_limit::RateBucket::History);
         self.state.auth_expired = false;
         self.state.last_error = None;
         self.state.rate_limited_hint = None;
@@ -1447,22 +1458,33 @@ impl SlackPlugin {
             host::cancel_schedule(TIMER_BG_POLL);
             return;
         }
-        let cooldown_ms = self
+        let now = Self::now_epoch_sec();
+        let history_cooldown_ms = self
             .state
-            .rate_limited_until_sec
-            .saturating_sub(Self::now_epoch_sec())
-            .max(0) as u32
+            .rate_limiter
+            .cooldown_sec(crate::rate_limit::RateBucket::History, now)
             * 1000;
-        if !self.state.visible_tabs.is_empty() {
-            let ms = (self.state.settings.active_poll_interval_sec.clamp(3, 300) * 1000)
-                .max(cooldown_ms);
-            let _ = host::schedule(TIMER_ACTIVE_POLL, ms);
+        let search_cooldown_ms = self
+            .state
+            .rate_limiter
+            .cooldown_sec(crate::rate_limit::RateBucket::Search, now)
+            * 1000;
+        let metadata_cooldown_ms = self
+            .state
+            .rate_limiter
+            .cooldown_sec(crate::rate_limit::RateBucket::Metadata, now)
+            * 1000;
+
+        let eligible = self.state.eligible_poll_keys(now);
+        if !eligible.is_empty() {
+            let adaptive_ms = self.state.active_poll_interval_sec(now) * 1000;
+            let _ = host::schedule(TIMER_ACTIVE_POLL, adaptive_ms.max(history_cooldown_ms));
         } else {
             host::cancel_schedule(TIMER_ACTIVE_POLL);
         }
         if !self.state.search_missing_scope && self.state.settings.search_poll_interval_sec > 0 {
             let search_ms = (self.state.settings.search_poll_interval_sec.clamp(5, 120) * 1000)
-                .max(cooldown_ms);
+                .max(search_cooldown_ms);
             let _ = host::schedule(TIMER_SEARCH_POLL, search_ms);
         } else {
             host::cancel_schedule(TIMER_SEARCH_POLL);
@@ -1473,7 +1495,7 @@ impl SlackPlugin {
             .background_poll_interval_sec
             .clamp(15, 900)
             * 1000)
-            .max(cooldown_ms);
+            .max(metadata_cooldown_ms);
         let _ = host::schedule(TIMER_BG_POLL, bg_ms);
     }
 
@@ -1498,30 +1520,35 @@ impl SlackPlugin {
     }
 
     fn handle_api_error(&mut self, err: SlackApiError) {
+        self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::Metadata, err);
+    }
+
+    fn handle_api_error_for_bucket(
+        &mut self,
+        bucket: crate::rate_limit::RateBucket,
+        err: SlackApiError,
+    ) {
         match err {
             SlackApiError::RateLimited { retry_after_sec } => {
+                let now = Self::now_epoch_sec();
+                let backoff_sec =
+                    self.state
+                        .rate_limiter
+                        .record_rate_limit(bucket, retry_after_sec, now);
                 self.state.consecutive_rate_limits =
                     self.state.consecutive_rate_limits.saturating_add(1);
-                let exp_floor = if self.state.consecutive_rate_limits <= 1 {
-                    retry_after_sec
-                } else {
-                    30u32.saturating_mul(1u32 << (self.state.consecutive_rate_limits - 2).min(3))
-                };
-                let backoff_sec = retry_after_sec.max(exp_floor).clamp(5, 300);
-                self.state.rate_limited_until_sec =
-                    Self::now_epoch_sec().saturating_add(i64::from(backoff_sec));
-                self.state.rate_limited_hint =
-                    Some(format!("Rate limited ({backoff_sec}s backoff)"));
-                self.state.last_error = Some(format!(
-                    "Rate limited by Slack — retrying in {backoff_sec}s"
+                self.state.rate_limited_until_sec = now.saturating_add(i64::from(backoff_sec));
+                self.state.rate_limited_hint = Some(format!(
+                    "Rate limited ({}: {backoff_sec}s backoff)",
+                    bucket.label()
                 ));
-                let backoff_ms = backoff_sec * 1000;
-                if !self.state.visible_tabs.is_empty() {
-                    let _ = host::schedule(TIMER_ACTIVE_POLL, backoff_ms);
-                } else {
-                    host::cancel_schedule(TIMER_ACTIVE_POLL);
-                }
-                let _ = host::schedule(TIMER_BG_POLL, backoff_ms.max(60_000));
+                self.state.last_error = Some(format!(
+                    "Rate limited by Slack ({}) — retrying in {backoff_sec}s",
+                    bucket.label()
+                ));
+                // Reschedule all timers using each bucket's OWN isolated cooldown so a 429 on
+                // History never stalls Search, Write, or Metadata calls.
+                self.schedule_polls();
             }
             other if other.is_auth_expired() => {
                 let first = !self.state.auth_expired;
@@ -2019,11 +2046,14 @@ impl SlackPlugin {
                 } else {
                     e.message()
                 };
-                self.handle_api_error(e);
+                self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::Write, e);
                 self.push_sidebar_snapshot();
                 Error::Failed(msg)
             })?
         };
+        self.state
+            .rate_limiter
+            .record_success(crate::rate_limit::RateBucket::Write);
 
         // If the user dismissed all link previews in the composer, suppress all attachments;
         // otherwise keep/enrich only the non-dismissed URLs (up to 5).
@@ -2066,7 +2096,13 @@ impl SlackPlugin {
             }
         }
         self.state.persisted.drafts.remove(&key_str);
+        let now = Self::now_epoch_sec();
+        self.state.record_conversation_activity(&key_str, now);
+        if matches!(key.kind, ConversationKind::Thread) {
+            self.state.promote_thread(&key_str, now);
+        }
         self.state.save();
+        self.schedule_polls();
         self.push_tab_snapshot(key);
         self.push_sidebar_snapshot();
         self.refresh_chrome();
@@ -2507,6 +2543,9 @@ impl SlackPlugin {
         self.state.last_search_channels_ts = None;
         self.state.search_seen_keys.clear();
         self.state.search_missing_scope = false;
+        self.state.rate_limiter.clear();
+        self.state.last_activity_sec.clear();
+        self.state.promoted_threads.clear();
         self.state.save_file_cache();
         self.state.sync_mode = SyncMode::Disconnected;
         self.state.last_error = None;
@@ -3100,7 +3139,7 @@ impl SlackPlugin {
             TabCommand::Refresh => {
                 self.state.preview_enriched_tabs.remove(&key_str);
                 if let Err(err) = self.sync_conversation_mode(key, 60, false) {
-                    self.handle_api_error(err);
+                    self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::History, err);
                 } else {
                     self.schedule_polls();
                 }
@@ -3109,7 +3148,7 @@ impl SlackPlugin {
             }
             TabCommand::LoadOlderMessages { before_ts } => {
                 if let Err(err) = self.load_older_messages(key, before_ts.as_deref(), 50) {
-                    self.handle_api_error(err);
+                    self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::History, err);
                 }
                 self.push_tab_snapshot(key);
             }
@@ -4385,6 +4424,11 @@ impl SlackPlugin {
                 .unwrap_or_else(|| format!("#{}", msg.channel_id));
 
             self.state.record_incoming_message(&key, msg);
+            let now = Self::now_epoch_sec();
+            self.state.record_conversation_activity(&key_str, now);
+            if matches!(key.kind, ConversationKind::Thread) {
+                self.state.promote_thread(&key_str, now);
+            }
             report.new_messages += 1;
             updated_tabs.insert(key_str.clone());
 
@@ -4411,18 +4455,23 @@ impl SlackPlugin {
 
     fn handle_timer_event(&mut self, id: &str) {
         if id == TIMER_ACTIVE_POLL {
-            // Poll at most one visible tab per tick (limit=15, matching Slack's 2025+ non-Marketplace
-            // history rate limits) so multiple open split tabs never burst HTTP 429s.
-            let visible: Vec<String> = self.state.visible_tabs.iter().cloned().collect();
-            if !visible.is_empty() {
-                let idx = self.state.active_poll_cursor % visible.len();
+            // Poll at most one eligible tab (visible tabs + recently promoted active threads;
+            // dormant threads are excluded) per tick so multiple open split tabs never burst 429s.
+            let now = Self::now_epoch_sec();
+            self.state.prune_expired_thread_promotions(now);
+            let eligible = self.state.eligible_poll_keys(now);
+            if !eligible.is_empty() {
+                let idx = self.state.active_poll_cursor % eligible.len();
                 self.state.active_poll_cursor = idx.wrapping_add(1);
-                if let Some(key) = ConversationKey::parse(&visible[idx]) {
+                if let Some(key) = ConversationKey::parse(&eligible[idx]) {
                     match self.sync_conversation_mode(&key, 15, true) {
                         Ok(true) => self.push_tab_snapshot(&key),
                         Ok(false) => {}
                         Err(err) => {
-                            self.handle_api_error(err);
+                            self.handle_api_error_for_bucket(
+                                crate::rate_limit::RateBucket::History,
+                                err,
+                            );
                             self.push_sidebar_snapshot();
                             return;
                         }
@@ -4432,9 +4481,14 @@ impl SlackPlugin {
             self.schedule_polls();
         } else if id == TIMER_SEARCH_POLL {
             match self.poll_search_delta() {
-                Ok(_) => self.schedule_polls(),
+                Ok(_) => {
+                    self.state
+                        .rate_limiter
+                        .record_success(crate::rate_limit::RateBucket::Search);
+                    self.schedule_polls();
+                }
                 Err(err) => {
-                    self.handle_api_error(err);
+                    self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::Search, err);
                     self.push_sidebar_snapshot();
                 }
             }
@@ -4451,10 +4505,17 @@ impl SlackPlugin {
             }
         } else if id == TIMER_BG_POLL {
             let mut rate_limited_or_expired = false;
-            if let Err(err) = self.sync_workspace() {
-                rate_limited_or_expired =
-                    matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired();
-                self.handle_api_error(err);
+            match self.sync_workspace() {
+                Ok(()) => {
+                    self.state
+                        .rate_limiter
+                        .record_success(crate::rate_limit::RateBucket::Metadata);
+                }
+                Err(err) => {
+                    rate_limited_or_expired =
+                        matches!(err, SlackApiError::RateLimited { .. }) || err.is_auth_expired();
+                    self.handle_api_error_for_bucket(crate::rate_limit::RateBucket::Metadata, err);
+                }
             }
             self.push_sidebar_snapshot();
             self.refresh_chrome();

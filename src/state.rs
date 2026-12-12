@@ -160,6 +160,12 @@ pub struct SlackState {
     pub last_search_channels_ts: Option<String>,
     pub search_seen_keys: BTreeSet<String>,
     pub search_missing_scope: bool,
+    /// Per-method-tier token-bucket & 429 rate-limit coordinator.
+    pub rate_limiter: crate::rate_limit::RateLimiter,
+    /// Per-conversation last send/receive activity epoch sec (for burst -> decay polling).
+    pub last_activity_sec: BTreeMap<String, i64>,
+    /// Two-level thread promotion table (`th:{channel}:{ts}` -> last promoted epoch sec).
+    pub promoted_threads: BTreeMap<String, i64>,
     pub last_error: Option<String>,
     pub auth_expired: bool,
     pub rate_limited_hint: Option<String>,
@@ -949,6 +955,60 @@ impl SlackState {
             self.persisted.conversations.insert(conv.id.clone(), conv);
         }
         self.apply_repo_channel_flags();
+    }
+
+    /// Records recent send/receive activity on a conversation key to enter burst polling mode.
+    pub fn record_conversation_activity(&mut self, key_str: &str, now_sec: i64) {
+        self.last_activity_sec.insert(key_str.to_owned(), now_sec);
+    }
+
+    /// Promotes a thread key (`th:{channel}:{ts}`) into the active reply polling set.
+    pub fn promote_thread(&mut self, key_str: &str, now_sec: i64) {
+        if key_str.starts_with("th:") {
+            self.promoted_threads.insert(key_str.to_owned(), now_sec);
+        }
+    }
+
+    /// Removes expired promoted threads outside `THREAD_PROMOTION_TTL_SEC`.
+    pub fn prune_expired_thread_promotions(&mut self, now_sec: i64) {
+        self.promoted_threads.retain(|k, ts| {
+            self.visible_tabs.contains(k)
+                || now_sec.saturating_sub(*ts) <= crate::rate_limit::THREAD_PROMOTION_TTL_SEC
+        });
+    }
+
+    /// Returns the prioritized set of conversation keys eligible for active polling:
+    /// all currently visible tabs PLUS recently promoted (active) threads, excluding dormant threads.
+    pub fn eligible_poll_keys(&self, now_sec: i64) -> Vec<String> {
+        let mut out: Vec<String> = self.visible_tabs.iter().cloned().collect();
+        for (k, ts) in &self.promoted_threads {
+            if !out.iter().any(|existing| existing == k)
+                && now_sec.saturating_sub(*ts) <= crate::rate_limit::THREAD_PROMOTION_TTL_SEC
+            {
+                out.push(k.clone());
+            }
+        }
+        out
+    }
+
+    /// Computes the adaptive active-tab poll interval (seconds) across visible tabs using
+    /// burst -> idle decay, taking the fastest interval among currently visible tabs.
+    pub fn active_poll_interval_sec(&self, now_sec: i64) -> u32 {
+        let base = self.settings.active_poll_interval_sec.clamp(3, 300);
+        if self.visible_tabs.is_empty() {
+            return base;
+        }
+        self.visible_tabs
+            .iter()
+            .map(|k| {
+                crate::rate_limit::adaptive_poll_interval_sec(
+                    base,
+                    self.last_activity_sec.get(k).copied(),
+                    now_sec,
+                )
+            })
+            .min()
+            .unwrap_or(base)
     }
 
     /// Returns the oldest cached message timestamp (`ts`) for a conversation, if any.
