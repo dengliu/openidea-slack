@@ -6078,10 +6078,15 @@ fn scenario_35_desktop_rtm_dual_credential_onboarding_live_push_and_read_sync() 
         );
     }
 
-    // 4. Live RTM events: `hello`, `message`, `reaction_added`, `presence_change`, and `channel_marked`!
+    // 4. Live RTM events: `hello`, 34-frame burst proving full inbox re-arming drain, `message`
+    //    (including self-sent DM `"test 2"` updating sidebar preview!), `presence_change`, and `im_marked`!
     let ws_id = host.websockets()[0].id;
     host.push_websocket_message(ws_id, br#"{"type":"hello"}"#)
         .unwrap();
+    for _ in 0..34 {
+        host.push_websocket_message(ws_id, br#"{"type":"pong"}"#)
+            .unwrap();
+    }
     host.push_websocket_message(
         ws_id,
         serde_json::json!({
@@ -6090,6 +6095,19 @@ fn scenario_35_desktop_rtm_dual_credential_onboarding_live_push_and_read_sync() 
             "user": "U_ALEX",
             "ts": "1766000020.000100",
             "text": "Instant <1s push from Slack Desktop RTM!"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .unwrap();
+    host.push_websocket_message(
+        ws_id,
+        serde_json::json!({
+            "type": "message",
+            "channel": "D_ALEX",
+            "user": "U_ME",
+            "ts": "1766000021.000100",
+            "text": "test 2"
         })
         .to_string()
         .as_bytes(),
@@ -6112,7 +6130,7 @@ fn scenario_35_desktop_rtm_dual_credential_onboarding_live_push_and_read_sync() 
         serde_json::json!({
             "type": "im_marked",
             "channel": "D_ALEX",
-            "ts": "1766000009.000100",
+            "ts": "1766000021.000100",
             "unread_count_display": 0,
             "mention_count_display": 0
         })
@@ -6137,17 +6155,23 @@ fn scenario_35_desktop_rtm_dual_credential_onboarding_live_push_and_read_sync() 
             .iter()
             .any(|m| m.text == "Instant <1s push from Slack Desktop RTM!")
     );
+    assert_eq!(
+        plugin.state.persisted.conversations["D_ALEX"]
+            .latest_preview
+            .as_deref(),
+        Some("test 2"),
+        "self-sent RTM DM must update sidebar latest_preview immediately"
+    );
     assert!(plugin.state.persisted.conversations["D_ALEX"].online);
     assert_eq!(
         plugin.state.persisted.conversations["D_ALEX"].unread_count, 0,
         "im_marked from native Slack Desktop must clear OpenIDEA unread badge instantly"
     );
 
-    // 5. RTM keepalive ping timer sends `{"id":1,"type":"ping"}`.
+    // 5. RTM watchdog timer drains any pending frames and reschedules cleanly without sending binary JSON pings.
     plugin.handle_events(&[Event::Timer("slack-rtm-ping".into())], &inv);
-    let sent_ping: Value = serde_json::from_slice(&host.websockets()[0].sent[0]).unwrap();
-    assert_eq!(sent_ping["type"], "ping");
-    assert_eq!(sent_ping["id"], 1);
+    assert!(host.websockets()[0].sent.is_empty());
+    assert_eq!(host.timers().get("slack-rtm-ping"), Some(&30_000));
 
     // 6. Slack RTM `goodbye` schedules auto-reconnect and seamlessly opens a fresh socket + client.counts!
     host.push_websocket_message(ws_id, br#"{"type":"goodbye"}"#)

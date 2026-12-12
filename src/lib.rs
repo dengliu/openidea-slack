@@ -2495,24 +2495,42 @@ impl SlackPlugin {
         }
     }
 
-    /// Drains inbound Socket Mode envelopes OR Slack Desktop RTM frames, sending ACKs
-    /// when applicable and routing live messages, reactions, presence, and read-cursor updates.
+    /// Drains ALL currently queued inbound Socket Mode envelopes OR Slack Desktop RTM frames
+    /// until the host inbox is empty (re-arming `PluginEvent::WebsocketReady` wakeups), sending
+    /// ACKs when applicable and routing live messages, reactions, presence, and read-cursor updates.
     pub fn drain_socket_events(&mut self) {
-        let Some(ws) = self.socket.as_ref() else {
-            return;
-        };
         let transport = self.socket_transport.unwrap_or(SocketTransport::SocketMode);
-        let Ok(batch) = ws.drain(32) else { return };
         let mut acks: Vec<String> = Vec::new();
         let mut envelopes: Vec<Value> = Vec::new();
-        for frame in batch.messages {
-            if let Ok(v) = serde_json::from_slice::<Value>(&frame) {
-                if let Some(env_id) = v["envelope_id"].as_str() {
-                    acks.push(env_id.to_owned());
+        let mut closed = false;
+
+        // Loop until `messages.len() < 32` or `closed` so OpenIDEA's `network_inbox` always
+        // transitions `notified -> false` and re-arms future `websocket-ready` wakeups!
+        for _ in 0..16 {
+            let Some(ws) = self.socket.as_ref() else {
+                return;
+            };
+            let Ok(batch) = ws.drain(32) else {
+                break;
+            };
+            let batch_len = batch.messages.len();
+            for frame in batch.messages {
+                if let Ok(v) = serde_json::from_slice::<Value>(&frame) {
+                    if let Some(env_id) = v["envelope_id"].as_str() {
+                        acks.push(env_id.to_owned());
+                    }
+                    envelopes.push(v);
                 }
-                envelopes.push(v);
+            }
+            if batch.closed {
+                closed = true;
+                break;
+            }
+            if batch_len < 32 {
+                break;
             }
         }
+
         for env_id in acks {
             if let Some(ws) = self.socket.as_ref() {
                 let ack = serde_json::json!({ "envelope_id": env_id }).to_string();
@@ -2568,7 +2586,7 @@ impl SlackPlugin {
                 },
             }
         }
-        if batch.closed {
+        if closed {
             match transport {
                 SocketTransport::DesktopRtm => self.disconnect_desktop_push_inner(false),
                 SocketTransport::SocketMode => self.disconnect_socket_mode_inner(false),
@@ -5618,18 +5636,15 @@ impl SlackPlugin {
                     let _ = self.connect_desktop_push_with_project(None, false);
                     return;
                 }
-                if let Some(ws) = self.socket.as_ref() {
+                // Drain any pending frames (detects silent closes without sending a binary-opcode
+                // JSON frame that text-only WebSocket servers may reject; RFC 6455 Ping/Pong is
+                // handled natively by OpenIDEA's WebSocket host).
+                self.drain_socket_events();
+                if self.socket.is_some()
+                    && self.socket_transport == Some(SocketTransport::DesktopRtm)
+                {
                     self.state.rtm_ping_id = self.state.rtm_ping_id.wrapping_add(1);
-                    let ping = serde_json::json!({
-                        "id": self.state.rtm_ping_id,
-                        "type": "ping"
-                    })
-                    .to_string();
-                    if ws.send(ping.as_bytes()).is_err() {
-                        self.disconnect_desktop_push_inner(false);
-                    } else {
-                        let _ = host::schedule(TIMER_RTM_PING, RTM_PING_INTERVAL_MS);
-                    }
+                    let _ = host::schedule(TIMER_RTM_PING, RTM_PING_INTERVAL_MS);
                 }
             }
         } else if id == TIMER_UNFURL_REFRESH {

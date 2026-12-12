@@ -1462,22 +1462,34 @@ impl SlackState {
 
         self.merge_messages(key, vec![msg]);
 
-        if !is_self && !is_visible {
-            if matches!(key.kind, ConversationKind::Thread) {
-                if let Some(th) = self.persisted.threads.get_mut(&key_str) {
+        // Always keep sidebar preview & latest timestamp fresh even for self-sent or visible tabs;
+        // only increment unread/mention badges when the message is from someone else in a hidden tab.
+        if matches!(key.kind, ConversationKind::Thread) {
+            if let Some(th) = self.persisted.threads.get_mut(&key_str) {
+                if ts.as_str() > th.latest_reply_ts.as_str() {
+                    th.latest_reply_ts = ts;
+                }
+                if !is_self && !is_visible {
                     th.unread_count = th.unread_count.saturating_add(1);
                     if is_mention {
                         th.mention_count = th.mention_count.saturating_add(1);
                     }
-                    th.latest_reply_ts = ts;
                 }
-            } else if let Some(conv) = self.persisted.conversations.get_mut(&key.channel_id) {
+            }
+        } else if let Some(conv) = self.persisted.conversations.get_mut(&key.channel_id) {
+            if conv
+                .latest_ts
+                .as_deref()
+                .is_none_or(|cur| ts.as_str() >= cur)
+            {
+                conv.latest_ts = Some(ts);
+                conv.latest_preview = Some(preview);
+            }
+            if !is_self && !is_visible {
                 conv.unread_count = conv.unread_count.saturating_add(1);
                 if is_mention {
                     conv.mention_count = conv.mention_count.saturating_add(1);
                 }
-                conv.latest_ts = Some(ts);
-                conv.latest_preview = Some(preview);
             }
         }
         self.tab_badge_for(&key_str)
