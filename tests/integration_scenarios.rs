@@ -6932,6 +6932,12 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
     let search_files_queries_c = search_files_queries.clone();
     let module_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let module_calls_c = module_calls.clone();
+    let autocomplete_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let autocomplete_calls_c = autocomplete_calls.clone();
+    let assistant_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let assistant_calls_c = assistant_calls.clone();
+    let legacy_fail = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let legacy_fail_c = legacy_fail.clone();
 
     host.on_fetch(move |req| {
         if req.url.ends_with("/auth.test") {
@@ -6965,18 +6971,27 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
         }
         if req.url.contains("/search.files") {
             search_files_queries_c.lock().unwrap().push(req.url.clone());
+            if legacy_fail_c.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "missing_scope"
+                })));
+            }
             assert!(req.url.contains("team_id=T0A6WG3B371"), "{}", req.url);
-            if req.url.contains("type%3Aspaces") {
+            if req.url.contains("type%3Aquip") {
                 return Ok(json_ok(serde_json::json!({
                     "ok": true,
                     "files": {
+                        "pagination": { "total_count": 1240 },
                         "matches": [{
                             "id": "F_STORAGE_CANVAS",
-                            "title": "HPC Storage Canvas.",
+                            "title": "HPC \u{e000}Storage\u{e001} Canvas.",
                             "name": "hpc-storage.canvas",
                             "filetype": "quip",
                             "pretty_type": "Canvas",
                             "mimetype": "application/vnd.slack-docs",
+                            "canvas_readtime": 4.2,
+                            "last_read": 1765906500,
                             "user": "U_SRINATH",
                             "created": 1765900000,
                             "updated": 1765906000,
@@ -6989,6 +7004,7 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
             return Ok(json_ok(serde_json::json!({
                 "ok": true,
                 "files": {
+                    "pagination": { "total_count": 1240 },
                     "matches": [{
                         "id": "F_STORAGE_PDF",
                         "title": "Run 6.6 checkpoint storage estimate.pdf",
@@ -7003,11 +7019,48 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
                 }
             })));
         }
-        if req.url.contains("/search.modules.canvases") || req.url.contains("/search.modules.files")
-        {
-            module_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if req.url.contains("/search.autocomplete.files") {
+            autocomplete_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             return Ok(json_ok(serde_json::json!({
                 "ok": true,
+                "files": [{
+                    "id": "F_AUTO_CANVAS",
+                    "title": "HPC Storage — On-call Rotation",
+                    "name": "oncall.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "user": "U_SRINATH",
+                    "created": 1765900000,
+                    "updated": 1765908000
+                }]
+            })));
+        }
+        if req.url.contains("/search.modules.files") {
+            module_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let body = std::str::from_utf8(req.body.as_deref().unwrap_or(&[])).unwrap_or("");
+            assert!(body.contains("module=files"), "body={body}");
+            assert!(body.contains("search_context=desktop_files_browser"), "body={body}");
+            if body.contains("page=2") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "pagination": { "total_count": 1420, "page": 2 },
+                    "items": [{
+                        "id": "F_PAGE2_CANVAS",
+                        "title": "Storage Governance - Checkpoint DLM",
+                        "name": "dlm.canvas",
+                        "filetype": "quip",
+                        "pretty_type": "Canvas",
+                        "mimetype": "application/vnd.slack-docs",
+                        "user": "U_SRINATH",
+                        "created": 1765900000,
+                        "updated": 1765903000
+                    }]
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "pagination": { "total_count": 1420, "page": 1 },
                 "items": [{
                     "id": "F_MODULE_CANVAS",
                     "title": "RFC : Storage Governance",
@@ -7015,10 +7068,31 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
                     "filetype": "quip",
                     "pretty_type": "Canvas",
                     "mimetype": "application/vnd.slack-docs",
+                    "canvas_readtime": 6.4,
+                    "last_read": 1765907500,
                     "user": "U_SRINATH",
                     "created": 1765900000,
                     "updated": 1765907000
                 }]
+            })));
+        }
+        if req.url.contains("/assistant.search.context") {
+            assistant_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "results": {
+                    "files": [{
+                        "file_id": "F_PKCE_CANVAS",
+                        "title": "Decision Brief Wormhole Storage",
+                        "file_type": "application/vnd.slack-docs",
+                        "author_user_id": "U_SRINATH",
+                        "author_name": "Srinath Premachandran",
+                        "date_created": 1765900000,
+                        "date_updated": 1765909000,
+                        "permalink": "https://microsoft-ai.enterprise.slack.com/docs/T0A6WG3B371/F_PKCE_CANVAS",
+                        "content": "Azure Storage vs VAST"
+                    }]
+                }
             })));
         }
         if req.url.contains("/files.info") {
@@ -7099,13 +7173,22 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
         .iter()
         .filter_map(|f| f["id"].as_str())
         .collect();
-    assert_eq!(found_ids, vec!["F_STORAGE_CANVAS", "F_STORAGE_PDF"]);
-    assert_eq!(
-        search_out["files"][0]["authorName"],
-        "Srinath Premachandran"
-    );
+    assert_eq!(found_ids, vec!["F_STORAGE_PDF", "F_STORAGE_CANVAS"]);
+    // Private-use U+E000 / U+E001 highlight markers are stripped cleanly, and float `canvas_readtime` parses!
+    let canvas_hit = search_out["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "F_STORAGE_CANVAS")
+        .unwrap();
+    assert_eq!(canvas_hit["title"], "HPC Storage Canvas.");
+    assert_eq!(canvas_hit["authorName"], "Srinath Premachandran");
+    assert_eq!(canvas_hit["readTimeMin"], 5);
 
     // 2. Clicking a remotely discovered Canvas opens it immediately as a keyed OpenIDEA editor tab!
+    plugin
+        .handle("slack", ViewEvent::from_tab_message("slack", ""), &inv)
+        .ok();
     plugin
         .handle(
             "slack",
@@ -7125,8 +7208,30 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
             .contains_key(&("file".into(), "file:F_STORAGE_CANVAS".into()))
     );
 
-    // 3. When verified Desktop `xoxc-` is active, `searchFiles` uses Slack Desktop's native
-    //    `search.modules.canvases` endpoint directly!
+    // 3. PKCE OAuth fallback: when legacy `search.files` returns `missing_scope`, automatically falls back
+    //    to Slack's official Real-Time Search API (`assistant.search.context`, `content_types: ["files"]`)!
+    legacy_fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(
+                serde_json::json!({
+                    "op": "searchFiles",
+                    "query": "wormhole",
+                    "filter": "all"
+                })
+                .to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(assistant_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(plugin.state.persisted.files.contains_key("F_PKCE_CANVAS"));
+
+    // 4. When verified Desktop `xoxc-` is active, `searchFiles` calls Slack Desktop's native
+    //    `search.autocomplete.files` + `search.modules.files` (`module=files`, `type:quip`),
+    //    AND `refreshFiles` / `loadMoreFiles` track real `filesTotalCount` (1,420) + pagination!
+    legacy_fail.store(false, std::sync::atomic::Ordering::SeqCst);
     host.set_secret("slack_desktop_token", "xoxc-desktop-search");
     host.set_secret("slack_cookie_d", "xoxd-desktop-cookie");
     slack_api::set_desktop_api_preferred(true);
@@ -7144,8 +7249,32 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
             &inv,
         )
         .unwrap();
+    assert!(autocomplete_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
     assert!(module_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert!(plugin.state.persisted.files.contains_key("F_AUTO_CANVAS"));
     assert!(plugin.state.persisted.files.contains_key("F_MODULE_CANVAS"));
+
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"refreshFiles"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        plugin.state.sidebar_snapshot().files_total_count,
+        Some(1420)
+    );
+    assert!(plugin.state.sidebar_snapshot().files_has_more);
+
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"loadMoreFiles"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert!(plugin.state.persisted.files.contains_key("F_PAGE2_CANVAS"));
 
     slack_api::set_desktop_api_preferred(false);
 }

@@ -89,6 +89,7 @@ pub enum SidebarCommand {
         section_id: String,
     },
     RefreshFiles,
+    LoadMoreFiles,
     SearchFiles {
         query: String,
         #[serde(default)]

@@ -984,8 +984,13 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
             >
               <CanvasIcon size={12} />
               <span>Files</span>
-              {(snapshot.files?.length ?? 0) > 0 && (
-                <span className="pill">{snapshot.files!.length}</span>
+              {((snapshot.filesTotalCount ?? snapshot.files?.length ?? 0) > 0) && (
+                <span className="pill">
+                  {(() => {
+                    const n = snapshot.filesTotalCount ?? snapshot.files?.length ?? 0;
+                    return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : n;
+                  })()}
+                </span>
               )}
             </button>
           </div>
@@ -1258,8 +1263,26 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                         </span>
                       )}
                     </div>
+                    {remoteFileSearch?.error && trimmedQuery && !fileSearchLoading && (
+                      <div className="banner info" role="status" style={{ margin: "4px 8px" }}>
+                        <span>Slack file search: {remoteFileSearch.error}</span>
+                      </div>
+                    )}
                     {filteredFiles.length > 0 ? (
-                      filteredFiles.map((f, idx) => renderFileRow(f, "all", idx))
+                      <>
+                        {filteredFiles.map((f, idx) => renderFileRow(f, "all", idx))}
+                        {!trimmedQuery && snapshot.filesHasMore && (
+                          <div style={{ padding: "8px", textAlign: "center" }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              onClick={() => send({ op: "loadMoreFiles" })}
+                            >
+                              Load more files
+                            </button>
+                          </div>
+                        )}
+                      </>
                     ) : (
                       <div className="empty-state" style={{ padding: "18px 12px" }}>
                         {fileSearchLoading

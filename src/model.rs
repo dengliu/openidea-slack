@@ -609,6 +609,10 @@ pub struct SidebarSnapshot {
     #[serde(default)]
     pub files: Vec<SlackFile>,
     #[serde(default)]
+    pub files_total_count: Option<u64>,
+    #[serde(default)]
+    pub files_has_more: bool,
+    #[serde(default)]
     pub recent_file_ids: Vec<String>,
     #[serde(default)]
     pub files_missing_scope: Option<String>,

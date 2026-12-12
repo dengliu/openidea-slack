@@ -194,6 +194,8 @@ export interface SidebarSnapshot {
   threads: ThreadSummary[];
   dms: Conversation[];
   files?: SlackFile[];
+  filesTotalCount?: number | null;
+  filesHasMore?: boolean;
   recentFileIds?: string[];
   filesMissingScope?: string | null;
   customEmojis?: Record<string, string>;
