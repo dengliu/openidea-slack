@@ -1179,7 +1179,7 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                   <div className="file-row-actions">
                     <button
                       type="button"
-                      className="icon-btn"
+                      className="icon-btn file-row-split-btn"
                       aria-label={`Open ${f.title} in Split Right`}
                       title="Open in Split Right"
                       onClick={(e) => {
@@ -1191,7 +1191,7 @@ export function SidebarApp({ initialSnapshot = null }: { initialSnapshot?: Sideb
                     </button>
                     <button
                       type="button"
-                      className={`icon-btn ${f.isStarred ? "active" : ""}`}
+                      className={`icon-btn file-star-btn ${f.isStarred ? "active" : ""}`}
                       aria-label={f.isStarred ? `Unstar ${f.title}` : `Star ${f.title}`}
                       title={f.isStarred ? "Remove star" : "Star"}
                       onClick={(e) => {
