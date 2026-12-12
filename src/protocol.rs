@@ -7,6 +7,54 @@ use crate::model::{
 };
 use serde::{Deserialize, Serialize};
 
+/// A channel, group DM, or person target selected in the Files `Filter by → In` field.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileInTarget {
+    pub id: String,
+    /// `"channel"` | `"privateChannel"` | `"groupDm"` | `"dm"` | `"user"`
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Structured native-Slack Files filter & sort query parameters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FilesFilterParams {
+    #[serde(default)]
+    pub query: String,
+    /// `"all"` | `"createdByYou"` | `"sharedWithYou"` | `"starred"`
+    #[serde(default)]
+    pub scope: String,
+    /// Selected Slack `type:` values (e.g. `["lists", "quip", "documents", ...]`).
+    /// Empty means all types (no `type:` restriction).
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// `"last_engaged"` (Recently viewed) | `"timestamp"` (Last updated) | `"score"` (Most relevant)
+    #[serde(default)]
+    pub sort: String,
+    /// Author user IDs for `from:<@U...>`
+    #[serde(default)]
+    pub from_users: Vec<String>,
+    /// Channels, group DMs, or people for `in:<#C...|name>` / `in:<@U...>`
+    #[serde(default)]
+    pub in_targets: Vec<FileInTarget>,
+    /// Exclusive `YYYY-MM-DD` lower bound (`after:YYYY-MM-DD`)
+    #[serde(default)]
+    pub after_date: Option<String>,
+    /// Exclusive `YYYY-MM-DD` upper bound (`before:YYYY-MM-DD`)
+    #[serde(default)]
+    pub before_date: Option<String>,
+    /// 1-based page number for infinite scroll (defaults to 1).
+    #[serde(default)]
+    pub page: u32,
+    /// Monotonic client request token echoed back so stale responses are ignored.
+    #[serde(default)]
+    pub request_id: u32,
+}
+
 /// Messages sent from the Slack sidebar (`web/sidebar.html`) to the Rust Wasm plugin.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -94,6 +142,15 @@ pub enum SidebarCommand {
         query: String,
         #[serde(default)]
         filter: String,
+    },
+    QueryFiles {
+        #[serde(flatten)]
+        params: FilesFilterParams,
+    },
+    SearchFilterEntities {
+        /// `"from"` (people only) or `"in"` (channels, private channels, group DMs, and people).
+        kind: String,
+        query: String,
     },
     OpenFile {
         file_id: String,
@@ -308,7 +365,21 @@ pub enum SidebarOutbound {
         filter: String,
         files: Vec<crate::model::SlackFile>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        has_more: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_count: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
+    },
+    FilterEntityResults {
+        kind: String,
+        query: String,
+        users: Vec<crate::model::UserView>,
+        channels: Vec<crate::model::CanvasChannelOption>,
     },
     Toast {
         level: String,

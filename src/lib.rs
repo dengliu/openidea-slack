@@ -34,8 +34,8 @@ use crate::provider_auth::{
 };
 use crate::redaction::scan_and_redact;
 use crate::slack_api::{
-    SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_DESKTOP_TOKEN, SECRET_REFRESH_TOKEN,
-    SECRET_USER_TOKEN, SlackApiError,
+    SECRET_APP_TOKEN, SECRET_COOKIE_D, SECRET_DESKTOP_ORG_TOKEN, SECRET_DESKTOP_TOKEN,
+    SECRET_REFRESH_TOKEN, SECRET_USER_TOKEN, SlackApiError,
 };
 use crate::state::{CachedFileContent, SlackState};
 use openidea_plugin::host::{WebSocket, WebSocketRequest};
@@ -510,6 +510,36 @@ impl SlackPlugin {
             .and_then(|w| w.team_url.strip_prefix("https://"))
             .and_then(|rest| rest.split('/').next())
             .filter(|h| !h.is_empty() && *h != "slack.com")
+    }
+
+    /// Returns the Enterprise Grid org host (`*.enterprise.slack.com`) when known, falling back
+    /// to `workspace_host()`. Slack Desktop's org-level `search.modules.*` endpoints require the
+    /// enterprise host + `E...` org token on Enterprise Grid (`team_is_restricted` on team hosts).
+    pub fn enterprise_search_host(&self) -> Option<String> {
+        if let Some(pref) = self
+            .state
+            .persisted
+            .preferred_workspace_host
+            .as_deref()
+            .filter(|h| h.ends_with(".enterprise.slack.com"))
+        {
+            return Some(pref.to_owned());
+        }
+        self.workspace_host().map(str::to_owned)
+    }
+
+    /// Lazily ensures the Enterprise Grid `E...` org `xoxc-` token (`slack_desktop_org_token`)
+    /// is populated from local Slack Desktop LevelDB once per session when Desktop API is active.
+    fn ensure_desktop_org_token_probed(&mut self) {
+        if self.state.desktop_org_token_checked
+            || !slack_api::is_desktop_api_preferred()
+            || !host::secret_is_set(SECRET_DESKTOP_TOKEN)
+            || host::secret_is_set(SECRET_DESKTOP_ORG_TOKEN)
+        {
+            return;
+        }
+        self.state.desktop_org_token_checked = true;
+        let _ = self.try_refresh_desktop_token_from_leveldb();
     }
 
     fn mark_conversation_read(&mut self, key: &ConversationKey) {
@@ -2056,33 +2086,45 @@ impl SlackPlugin {
         let enterprise_id = ws.and_then(|w| w.enterprise_id.as_deref());
         let team_url = ws.map(|w| w.team_url.as_str());
         let search_tid = self.state.persisted.search_team_id.as_deref();
-        match desktop_session::discover_slack_desktop_token_in(
+        match desktop_session::discover_slack_desktop_tokens_in(
             roots,
             team_id,
             search_tid,
             enterprise_id,
             team_url,
         ) {
-            Ok(Some(found)) => {
-                if host::secret_set(SECRET_DESKTOP_TOKEN, &found.token).is_ok() {
-                    self.state.desktop_token_auto_detected = true;
-                    // Remember preferred Enterprise/workspace host if not set yet.
-                    if self.state.persisted.preferred_workspace_host.is_none()
-                        && let Some(url) = found.url.as_deref()
+            Ok((primary, org)) => {
+                self.state.desktop_org_token_checked = true;
+                if let Some(org_team) = org {
+                    let _ = host::secret_set(SECRET_DESKTOP_ORG_TOKEN, &org_team.token);
+                    if let Some(url) = org_team.url.as_deref()
                         && let Some(host) = slack_api::normalize_workspace_host(url)
-                        && host != "slack.com"
+                        && host.ends_with(".enterprise.slack.com")
                     {
                         self.state.persisted.preferred_workspace_host = Some(host);
                         self.state.save();
                     }
-                    Ok(true)
+                }
+                if let Some(found) = primary {
+                    if host::secret_set(SECRET_DESKTOP_TOKEN, &found.token).is_ok() {
+                        self.state.desktop_token_auto_detected = true;
+                        // Remember preferred Enterprise/workspace host if not set yet.
+                        if self.state.persisted.preferred_workspace_host.is_none()
+                            && let Some(url) = found.url.as_deref()
+                            && let Some(host) = slack_api::normalize_workspace_host(url)
+                            && host != "slack.com"
+                        {
+                            self.state.persisted.preferred_workspace_host = Some(host);
+                            self.state.save();
+                        }
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
                 } else {
+                    self.state.desktop_token_auto_detected = false;
                     Ok(false)
                 }
-            }
-            Ok(None) => {
-                self.state.desktop_token_auto_detected = false;
-                Ok(false)
             }
             Err(e) => Err(e),
         }
@@ -3656,9 +3698,11 @@ impl SlackPlugin {
         self.disconnect_desktop_push();
         let _ = host::secret_delete(SECRET_USER_TOKEN);
         let _ = host::secret_delete(SECRET_DESKTOP_TOKEN);
+        let _ = host::secret_delete(SECRET_DESKTOP_ORG_TOKEN);
         let _ = host::secret_delete(SECRET_REFRESH_TOKEN);
         let _ = host::secret_delete(SECRET_COOKIE_D);
         slack_api::set_desktop_api_preferred(false);
+        self.state.desktop_org_token_checked = false;
         self.state.desktop_push_paused_reason = None;
         self.state.desktop_push_manually_disconnected = false;
         self.state.auth_expired = false;
@@ -4242,6 +4286,12 @@ impl SlackPlugin {
             }
             SidebarCommand::SearchFiles { query, filter } => {
                 self.search_files_live(&query, &filter);
+            }
+            SidebarCommand::QueryFiles { params } => {
+                self.query_files_live(params);
+            }
+            SidebarCommand::SearchFilterEntities { kind, query } => {
+                self.search_filter_entities(&kind, &query);
             }
             SidebarCommand::OpenFile { file_id, split } => {
                 self.open_file_tab(&file_id, None, true, split, ctx)?;
@@ -6143,7 +6193,9 @@ impl SlackPlugin {
         self.state.files_exhausted = false;
         let _task = host::begin_task("Loading Slack files and canvases…", false);
         self.maybe_proactively_refresh_slack_oauth();
+        self.ensure_desktop_org_token_probed();
         let ws_host = self.workspace_host().map(str::to_owned);
+        let search_host = self.enterprise_search_host();
         let mut collected: Vec<SlackFile> = Vec::new();
         let mut missing_scope: Option<String> = None;
         let mut total_count: Option<u64> = None;
@@ -6151,10 +6203,9 @@ impl SlackPlugin {
         // 1. Native Slack Desktop fast path (`search.modules.files`, `sort=last_engaged`, `count=50`):
         //    returns the user's exact All Files + Canvases across the whole Enterprise Grid org + real `total_count`!
         let mut used_desktop_modules = false;
-        let desktop_all_q =
-            "type:lists type:quip type:documents type:spreadsheets type:presentations type:pdfs";
+        let desktop_all_q = slack_api::DEFAULT_DESKTOP_FILES_TYPES_QUERY;
         if let Ok((all_items, all_total)) = slack_api::search_modules_files(
-            ws_host.as_deref(),
+            search_host.as_deref(),
             desktop_all_q,
             1,
             50,
@@ -6170,7 +6221,7 @@ impl SlackPlugin {
                 all_items.len() >= 50 || all_total.is_some_and(|t| t > all_items.len() as u64);
             collected.extend(all_items);
             if let Ok((canvases, _)) = slack_api::search_modules_files(
-                ws_host.as_deref(),
+                search_host.as_deref(),
                 "type:quip",
                 1,
                 50,
@@ -6372,10 +6423,11 @@ impl SlackPlugin {
         }
         let _task = host::begin_task("Loading more Slack files…", false);
         self.maybe_proactively_refresh_slack_oauth();
+        self.ensure_desktop_org_token_probed();
         let ws_host = self.workspace_host().map(str::to_owned);
+        let search_host = self.enterprise_search_host();
         let next_page = self.state.files_loaded_page.max(1).saturating_add(1);
-        let desktop_all_q =
-            "type:lists type:quip type:documents type:spreadsheets type:presentations type:pdfs";
+        let desktop_all_q = slack_api::DEFAULT_DESKTOP_FILES_TYPES_QUERY;
 
         let apply_page = |this: &mut Self, items: Vec<SlackFile>, total: Option<u64>| {
             if let Some(t) = total {
@@ -6399,7 +6451,7 @@ impl SlackPlugin {
         };
 
         if let Ok((items, total)) = slack_api::search_modules_files(
-            ws_host.as_deref(),
+            search_host.as_deref(),
             desktop_all_q,
             next_page,
             50,
@@ -6439,6 +6491,10 @@ impl SlackPlugin {
                 query: q.to_owned(),
                 filter: eff_filter.to_owned(),
                 files: Vec::new(),
+                page: None,
+                has_more: None,
+                total_count: None,
+                request_id: None,
                 error: None,
             };
             if let Ok(json) = serde_json::to_string(&out) {
@@ -6522,9 +6578,287 @@ impl SlackPlugin {
             query: q.to_owned(),
             filter: eff_filter.to_owned(),
             files: found,
+            page: None,
+            has_more: None,
+            total_count: None,
+            request_id: None,
             error: err_msg,
         };
         if let Ok(json) = serde_json::to_string(&out) {
+            let _ = host::post_view_message(SIDEBAR_VIEW_ID, &json);
+        }
+    }
+
+    /// Executes a structured native-Slack Files browser query (scope pills, multi-select `Types`,
+    /// `Sort`, and `Filter by` modal `From` / `In` / `Date`, plus infinite-scroll pagination).
+    pub fn query_files_live(&mut self, params: crate::protocol::FilesFilterParams) {
+        let page = params.page.max(1);
+        let scope = if params.scope.is_empty() {
+            "all".to_owned()
+        } else {
+            params.scope.clone()
+        };
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            let out = SidebarOutbound::FileSearchResults {
+                query: params.query.trim().to_owned(),
+                filter: scope,
+                files: Vec::new(),
+                page: Some(page),
+                has_more: Some(false),
+                total_count: None,
+                request_id: Some(params.request_id),
+                error: None,
+            };
+            if let Ok(json) = serde_json::to_string(&out) {
+                let _ = host::post_view_message(SIDEBAR_VIEW_ID, &json);
+            }
+            return;
+        }
+
+        let label = if params.query.trim().is_empty() {
+            "Filtering Slack files…".to_owned()
+        } else {
+            format!("Searching Slack files for \"{}\"…", params.query.trim())
+        };
+        let _task = host::begin_task(&label, false);
+        self.maybe_proactively_refresh_slack_oauth();
+        self.ensure_desktop_org_token_probed();
+        let ws_host = self.enterprise_search_host();
+        let search_tid = self.resolve_search_team_id(false);
+        let self_uid = self
+            .state
+            .persisted
+            .workspace
+            .as_ref()
+            .map(|w| w.user_id.clone());
+        let dm_peer_map: std::collections::BTreeMap<String, String> = self
+            .state
+            .persisted
+            .conversations
+            .values()
+            .filter_map(|c| c.peer_user_id.as_ref().map(|u| (c.id.clone(), u.clone())))
+            .collect();
+        let resolve_dm = |cid: &str| dm_peer_map.get(cid).cloned();
+
+        let res = slack_api::query_files_filtered(
+            ws_host.as_deref(),
+            &params,
+            self_uid.as_deref(),
+            search_tid.as_deref(),
+            &self.state.persisted.users,
+            resolve_dm,
+        );
+        let res = match res {
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                slack_api::query_files_filtered(
+                    ws_host.as_deref(),
+                    &params,
+                    self_uid.as_deref(),
+                    search_tid.as_deref(),
+                    &self.state.persisted.users,
+                    resolve_dm,
+                )
+            }
+            other => other,
+        };
+
+        let (mut found, total_count, has_more, err_msg) = match res {
+            Ok((files, total, more)) => (files, total, more, None),
+            Err(err) => (Vec::new(), None, false, Some(err.message())),
+        };
+
+        // Resolve up to 6 missing author display names synchronously for crisp filtered rows.
+        let missing_authors: Vec<String> = found
+            .iter()
+            .map(|f| f.user_id.clone())
+            .filter(|uid| {
+                !uid.is_empty()
+                    && uid != "USLACKBOT"
+                    && !self.state.persisted.users.contains_key(uid)
+            })
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .take(6)
+            .collect();
+        for uid in missing_authors {
+            if let Ok(profile) = slack_api::fetch_user_info(ws_host.as_deref(), &uid) {
+                self.state
+                    .persisted
+                    .users
+                    .insert(profile.id.clone(), profile);
+            }
+        }
+        for f in &mut found {
+            if let Some(u) = self.state.persisted.users.get(&f.user_id)
+                && !u.display_name.is_empty()
+                && u.display_name != f.user_id
+            {
+                f.author_name = u.display_name.clone();
+            }
+            f.is_starred = self.state.persisted.starred_file_ids.contains(&f.id);
+        }
+
+        if !found.is_empty() {
+            let mut title_blob = String::new();
+            for f in &found {
+                title_blob.push_str(&f.title);
+                title_blob.push(' ');
+            }
+            let title_emojis = slack_files::extract_custom_emoji_names(&title_blob);
+            self.hydrate_custom_emojis(title_emojis, 6);
+            self.state.upsert_files(found.clone());
+            self.backfill_and_enqueue_file_authors();
+            self.state.save();
+            self.push_sidebar_snapshot();
+        }
+
+        let out = SidebarOutbound::FileSearchResults {
+            query: params.query.trim().to_owned(),
+            filter: scope,
+            files: found,
+            page: Some(page),
+            has_more: Some(has_more),
+            total_count,
+            request_id: Some(params.request_id),
+            error: err_msg,
+        };
+        if let Ok(json) = serde_json::to_string(&out) {
+            let _ = host::post_view_message(SIDEBAR_VIEW_ID, &json);
+        }
+    }
+
+    /// Searches workspace people and channels for the Files `Filter by` modal (`From` / `In`),
+    /// blending local cached users/conversations with live `search.modules.people` and
+    /// `search.modules.channels` results when Desktop `xoxc-` is active.
+    pub fn search_filter_entities(&mut self, kind: &str, query: &str) {
+        let q = query.trim();
+        let q_lower = q.to_ascii_lowercase();
+        let include_channels = kind == "in";
+        self.state.ensure_avatar_cache_loaded();
+
+        let mut seen_users = std::collections::BTreeSet::new();
+        let mut users_out: Vec<crate::model::UserView> = Vec::new();
+        let mut seen_channels = std::collections::BTreeSet::new();
+        let mut channels_out: Vec<crate::model::CanvasChannelOption> = Vec::new();
+
+        // 1. Live Slack workspace search when typing 1+ chars on Desktop `xoxc-`.
+        if !q.is_empty() && !self.state.persisted.demo_mode && self.state.is_authenticated() {
+            self.ensure_desktop_org_token_probed();
+            let ws_host = self.enterprise_search_host();
+            if let Ok(profiles) = slack_api::search_modules_people(ws_host.as_deref(), q, 10) {
+                let mut avatar_uids = Vec::new();
+                for p in profiles {
+                    let uid = p.id.clone();
+                    if uid == "USLACKBOT" {
+                        continue;
+                    }
+                    if let Some(existing) = self.state.persisted.users.get(&uid) {
+                        let mut merged = p;
+                        merged.online = existing.online;
+                        self.state.persisted.users.insert(uid.clone(), merged);
+                    } else {
+                        self.state.persisted.users.insert(uid.clone(), p);
+                    }
+                    avatar_uids.push(uid);
+                }
+                self.hydrate_avatars(&avatar_uids, 4);
+                for uid in avatar_uids {
+                    if seen_users.insert(uid.clone())
+                        && let Some(view) = self.state.user_view(&uid)
+                    {
+                        users_out.push(view);
+                    }
+                }
+            }
+            if include_channels
+                && let Ok(chans) = slack_api::search_modules_channels(ws_host.as_deref(), q, 10)
+            {
+                for ch in chans {
+                    if seen_channels.insert(ch.id.clone()) {
+                        channels_out.push(ch);
+                    }
+                }
+            }
+        }
+
+        // 2. Supplement with local cached workspace users (prioritizing DM peers first, then others).
+        let mut dm_peer_ids = Vec::new();
+        for conv in self.state.persisted.conversations.values() {
+            if let Some(uid) = conv.peer_user_id.as_ref()
+                && !uid.is_empty()
+                && uid != "USLACKBOT"
+            {
+                dm_peer_ids.push(uid.clone());
+            }
+        }
+        let mut candidate_uids: Vec<String> = dm_peer_ids;
+        for uid in self.state.persisted.users.keys() {
+            if uid != "USLACKBOT" && !candidate_uids.contains(uid) {
+                candidate_uids.push(uid.clone());
+            }
+        }
+        for uid in candidate_uids {
+            if users_out.len() >= 18 {
+                break;
+            }
+            if seen_users.contains(&uid) {
+                continue;
+            }
+            if let Some(view) = self.state.user_view(&uid) {
+                if view.display_name.is_empty() || view.display_name == view.id {
+                    continue;
+                }
+                let matches = q_lower.is_empty()
+                    || view.display_name.to_ascii_lowercase().contains(&q_lower)
+                    || view.username.to_ascii_lowercase().contains(&q_lower)
+                    || view
+                        .title
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains(&q_lower));
+                if matches && seen_users.insert(uid) {
+                    users_out.push(view);
+                }
+            }
+        }
+
+        // 3. Supplement with local channels and group DMs for `In`.
+        if include_channels {
+            for conv in self.state.persisted.conversations.values() {
+                if channels_out.len() >= 18 {
+                    break;
+                }
+                if !matches!(
+                    conv.kind,
+                    ConversationKind::Channel
+                        | ConversationKind::PrivateChannel
+                        | ConversationKind::GroupDm
+                ) {
+                    continue;
+                }
+                if seen_channels.contains(&conv.id) {
+                    continue;
+                }
+                let clean = conv.name.trim_start_matches('#').to_owned();
+                let matches = q_lower.is_empty() || clean.to_ascii_lowercase().contains(&q_lower);
+                if matches && seen_channels.insert(conv.id.clone()) {
+                    channels_out.push(crate::model::CanvasChannelOption {
+                        id: conv.id.clone(),
+                        name: clean,
+                        is_private: matches!(
+                            conv.kind,
+                            ConversationKind::PrivateChannel | ConversationKind::GroupDm
+                        ),
+                    });
+                }
+            }
+        }
+
+        if let Ok(json) = serde_json::to_string(&SidebarOutbound::FilterEntityResults {
+            kind: kind.to_owned(),
+            query: q.to_owned(),
+            users: users_out,
+            channels: channels_out,
+        }) {
             let _ = host::post_view_message(SIDEBAR_VIEW_ID, &json);
         }
     }
@@ -7614,7 +7948,8 @@ impl SlackPlugin {
                 let mut found_channels = Vec::new();
                 if !q.is_empty() && !self.state.persisted.demo_mode && self.state.is_authenticated()
                 {
-                    let ws_host = self.workspace_host().map(str::to_owned);
+                    self.ensure_desktop_org_token_probed();
+                    let ws_host = self.enterprise_search_host();
                     if kind == "user" {
                         if let Ok(profiles) =
                             slack_api::search_modules_people(ws_host.as_deref(), q, 12)

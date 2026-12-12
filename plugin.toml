@@ -67,6 +67,11 @@ label = "Slack Desktop Session Token (xoxc-, for Instant Push)"
 description = "Optional Slack Desktop xoxc- session token (auto-discovered from local Slack Desktop LevelDB) layered alongside OAuth for <1s RTM push, client.counts read sync, and high-tier API fetches."
 
 [[contributes.secrets]]
+name = "slack_desktop_org_token"
+label = "Slack Desktop Enterprise Org Token (xoxc-, auto-managed)"
+description = "Optional Enterprise Grid org-scoped xoxc- session token auto-discovered from local Slack Desktop LevelDB for org-level search.modules.* endpoints."
+
+[[contributes.secrets]]
 name = "slack_cookie_d"
 label = "Slack Session Cookie 'd' (xoxd-..., for Enterprise Grid xoxc-)"
 description = "Browser/Desktop 'd' cookie required when using an xoxc- session token on Enterprise Grid (injected as Cookie: d=... on egress; never readable by plugin code)."

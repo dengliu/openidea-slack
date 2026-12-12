@@ -280,6 +280,15 @@ pub fn parse_slack_file(v: &Value, users: &BTreeMap<String, UserProfile>) -> Opt
             }
         }
     }
+    for share_bucket in ["public", "private"] {
+        if let Some(obj) = v["shares"][share_bucket].as_object() {
+            for cid in obj.keys() {
+                if !cid.is_empty() && !channels.iter().any(|c| c == cid) {
+                    channels.push(cid.clone());
+                }
+            }
+        }
+    }
     let is_starred = v["is_starred"].as_bool().unwrap_or(false);
     let read_time_min = if is_canvas {
         v["canvas_readtime"]

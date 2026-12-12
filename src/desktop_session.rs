@@ -78,6 +78,25 @@ pub fn discover_slack_desktop_token_in(
     target_enterprise_id: Option<&str>,
     target_team_url: Option<&str>,
 ) -> Result<Option<DiscoveredDesktopTeam>, String> {
+    let (primary, _) = discover_slack_desktop_tokens_in(
+        roots,
+        target_team_id,
+        target_search_team_id,
+        target_enterprise_id,
+        target_team_url,
+    )?;
+    Ok(primary)
+}
+
+/// Discovers both the best workspace/primary Slack Desktop `xoxc-` token AND (on Enterprise Grid)
+/// the matching org-scoped `E...` `xoxc-` token required by org-level `search.modules.*` endpoints.
+pub fn discover_slack_desktop_tokens_in(
+    roots: &[&str],
+    target_team_id: Option<&str>,
+    target_search_team_id: Option<&str>,
+    target_enterprise_id: Option<&str>,
+    target_team_url: Option<&str>,
+) -> Result<(Option<DiscoveredDesktopTeam>, Option<DiscoveredDesktopTeam>), String> {
     let discovery = scan_leveldb_roots(roots);
     if discovery.teams.is_empty() {
         if discovery.permission_denied {
@@ -86,16 +105,24 @@ pub fn discover_slack_desktop_token_in(
                     .into(),
             );
         }
-        return Ok(None);
+        return Ok((None, None));
     }
-    Ok(select_best_desktop_team(
+    let primary = select_best_desktop_team(
         &discovery.teams,
         target_team_id,
         target_search_team_id,
         target_enterprise_id,
         target_team_url,
     )
-    .cloned())
+    .cloned();
+    let org = select_best_desktop_org_team(
+        &discovery.teams,
+        target_team_id,
+        target_enterprise_id,
+        target_team_url,
+    )
+    .cloned();
+    Ok((primary, org))
 }
 
 /// Lightweight check (no secret value returned) reporting whether a valid `xoxc-` entry
@@ -457,6 +484,46 @@ pub fn select_best_desktop_team<'a>(
     None
 }
 
+/// Selects the Enterprise Grid org-scoped `E...` `xoxc-` token from Slack Desktop LevelDB.
+/// Slack's org-level `search.modules.*` endpoints (`files`, `people`, `channels`) require an
+/// `E...` org token on Enterprise Grid (`T...` workspace tokens answer `team_is_restricted`).
+pub fn select_best_desktop_org_team<'a>(
+    teams: &'a [DiscoveredDesktopTeam],
+    target_team_id: Option<&str>,
+    target_enterprise_id: Option<&str>,
+    target_team_url: Option<&str>,
+) -> Option<&'a DiscoveredDesktopTeam> {
+    let org_teams: Vec<&DiscoveredDesktopTeam> =
+        teams.iter().filter(|t| t.team_id.starts_with('E')).collect();
+    if org_teams.is_empty() {
+        return None;
+    }
+    if let Some(eid) = target_enterprise_id.filter(|s| s.starts_with('E'))
+        && let Some(found) = org_teams.iter().find(|t| t.team_id == eid)
+    {
+        return Some(*found);
+    }
+    if let Some(tid) = target_team_id.filter(|s| s.starts_with('E'))
+        && let Some(found) = org_teams.iter().find(|t| t.team_id == tid)
+    {
+        return Some(*found);
+    }
+    if let Some(target_host) = target_team_url.and_then(normalize_workspace_host)
+        && let Some(found) = org_teams.iter().find(|t| {
+            t.url
+                .as_deref()
+                .and_then(normalize_workspace_host)
+                .is_some_and(|h| h == target_host)
+        })
+    {
+        return Some(*found);
+    }
+    if org_teams.len() == 1 {
+        return org_teams.first().copied();
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -578,6 +645,18 @@ mod tests {
         .unwrap();
         assert_eq!(best_org.team_id, "E06TQF57079");
         assert!(best_org.token.contains("orgtoken"));
+
+        // `select_best_desktop_org_team` ALWAYS locates the Enterprise `E...` org token for
+        // org-level `search.modules.*` calls even when a `T...` workspace token is active.
+        let dedicated_org = select_best_desktop_org_team(
+            &teams,
+            Some("T0A6WG3B371"),
+            Some("E06TQF57079"),
+            Some("https://microsoft-ai.slack.com/"),
+        )
+        .unwrap();
+        assert_eq!(dedicated_org.team_id, "E06TQF57079");
+        assert!(dedicated_org.token.contains("orgtoken"));
 
         // Matches by URL host for unrelated workspaces.
         let hobby =
