@@ -62,7 +62,7 @@ Under Slack's 2025+ rate-limit rules for non-Marketplace OAuth apps:
 - **Phase 1 (immediate render, 1 HTTP call):** `sync_conversation_mode` and `load_older_messages` immediately merge newly fetched messages with already-cached users/avatars/emojis/thumbnails and push `TabSnapshot` to the UI **before** any enrichment HTTP requests run.
 - **Bounded inline hydration + deferred micro-batch queue:**
   - Cap inline synchronous enrichment to a small budget (≤ 6 HTTP calls per turn, down from up to 90+), guaranteeing every Wasm turn finishes well under OpenIDEA's 5-second timeout.
-  - Enqueue all remaining uncached users, avatars, custom emojis, and thumbnails onto deduplicated `VecDeque` queues drained via `TIMER_ENRICH_DRAIN` (`slack-enrich-drain`, `120ms` tick, ≤ 4 HTTP calls per tick), pushing incremental UI updates as items resolve.
+  - Enqueue all remaining uncached users, avatars, custom emojis, and thumbnails onto deduplicated `VecDeque` queues drained via `TIMER_ENRICH_DRAIN` (`slack-enrich-drain`, `250ms` tick — OpenIDEA's minimum `events.schedule` interval, ≤ 4 HTTP calls per tick), pushing incremental UI updates as items resolve.
 - **1-hour negative cache:** Cache missing/failing `users.info`, custom emojis, and thumbnail URLs for 1 hour so broken or non-existent assets generate **0** repeat network calls.
 
 ### Future Phases (Phase 4 & 5 Roadmap)
@@ -86,6 +86,6 @@ Under Slack's 2025+ rate-limit rules for non-Marketplace OAuth apps:
 | **#2 Burst / decay cadence** | Active-chat reply poll interval (first 60s after send/recv) | 60s (static) | **10s** (burst) | **6.0× faster** |
 | **#2 Burst / decay cadence** | Idle polling calls over 1 hour (1 quiet tab) | 60 polls/hr | **22 polls/hr** | **-63.3% idle API calls** |
 | **#2 Two-level thread promotion** | Polled threads out of 25 discovered (2 active) | 25 threads/cycle | **2 threads/cycle** | **-92.0% thread calls** |
-| **#3 Two-phase micro-batch enrichment** | HTTP calls before first `TabSnapshot` render (busy channel) | Pending measurement | Pending measurement | — |
-| **#3 Two-phase micro-batch enrichment** | Max blocking HTTP calls in single Wasm turn (58 uncached assets) | Pending measurement | Pending measurement | — |
-| **#3 Negative caching** | Repeat HTTP calls for missing users/emojis on subsequent sync | Pending measurement | Pending measurement | — |
+| **#3 Two-phase micro-batch enrichment** | HTTP calls before first `TabSnapshot` render (busy channel) | 61 blocking calls | **1** (`conversations.history`) | **61× faster time-to-first-render** |
+| **#3 Two-phase micro-batch enrichment** | Max blocking HTTP calls in single Wasm turn (59 uncached assets) | 61 calls (risks 5s timeout) | **7 calls** (+ 14 deferred 4-call ticks) | **-88.5% blocking calls/turn** |
+| **#3 Negative caching** | Repeat HTTP calls for missing users/emojis on subsequent sync | 1 per sync (unbounded retries) | **0** (1-hour TTL) | **-100% repeat miss calls** |

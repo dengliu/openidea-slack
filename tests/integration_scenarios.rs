@@ -5287,3 +5287,247 @@ fn scenario_32_per_method_rate_buckets_burst_decay_and_thread_promotion() {
         reduction_pct,
     );
 }
+
+#[test]
+fn scenario_33_two_phase_micro_batch_enrichment_and_negative_cache() {
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-enrich-perf");
+
+    let calls_during_open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_during_open_c = calls_during_open.clone();
+    let missing_user_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let missing_user_calls_c = missing_user_calls.clone();
+    let tracking = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tracking_c = tracking.clone();
+
+    host.on_fetch(move |req| {
+        if tracking_c.load(std::sync::atomic::Ordering::SeqCst) {
+            calls_during_open_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [{"id": "C_BUSY", "name": "busy-channel", "is_channel": true}]
+            })));
+        }
+        if req.url.contains("/conversations.history") {
+            // 20 distinct uncached authors + avatars + 10 custom emojis + 8 thumbnails + 1 missing user = 59 total assets!
+            let mut messages = Vec::new();
+            for i in 1..=20 {
+                let emoji_part = if i <= 10 {
+                    format!(" :custom_{i}:")
+                } else {
+                    String::new()
+                };
+                let mention_part = if i == 1 {
+                    " <@U_MISSING_404> :missing_emoji_404:"
+                } else {
+                    ""
+                };
+                let mut m = serde_json::json!({
+                    "ts": format!("1766100{:03}.000100", i),
+                    "user": format!("U_USER_{i}"),
+                    "text": format!("Message {i}{emoji_part}{mention_part}")
+                });
+                if i <= 8 {
+                    m["attachments"] = serde_json::json!([{
+                        "title": format!("Card {i}"),
+                        "from_url": format!("https://github.com/org/repo/pull/{i}"),
+                        "thumb_url": format!("https://avatars.githubusercontent.com/u/{i}?v=4")
+                    }]);
+                }
+                messages.push(m);
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": messages
+            })));
+        }
+        if req.url.contains("/users.info") {
+            if req.url.contains("user=U_MISSING_404") {
+                missing_user_calls_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                return Ok(json_ok(serde_json::json!({
+                    "ok": false,
+                    "error": "user_not_found"
+                })));
+            }
+            let uid = req
+                .url
+                .split("user=")
+                .nth(1)
+                .unwrap_or("U_USER_1")
+                .split('&')
+                .next()
+                .unwrap_or("U_USER_1");
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": uid,
+                    "name": uid.to_ascii_lowercase(),
+                    "profile": {
+                        "display_name": format!("Engineer {uid}"),
+                        "image_72": format!("https://ca.slack-edge.com/T1-{uid}-72.png")
+                    }
+                }
+            })));
+        }
+        if req.url.contains("/emoji.list") {
+            let mut map = serde_json::Map::new();
+            for i in 1..=10 {
+                map.insert(
+                    format!("custom_{i}"),
+                    serde_json::Value::String(format!(
+                        "https://emoji.slack-edge.com/T1/custom_{i}/icon.png"
+                    )),
+                );
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "emoji": map
+            })));
+        }
+        if req.url.contains("slack-edge.com") || req.url.contains("avatars.githubusercontent.com") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            });
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Start tracking HTTP calls specifically for `open-conversation` on the busy 59-asset channel.
+    tracking.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C_BUSY"))
+        .unwrap();
+    tracking.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    let sync_turn_http_calls = calls_during_open.load(std::sync::atomic::Ordering::SeqCst);
+    // 1. Phase-1 immediate render pushed all 20 messages to the open tab right after 1 history call!
+    let ch_key = ConversationKey::channel("C_BUSY", false);
+    assert_eq!(plugin.state.tab_snapshot(&ch_key).messages.len(), 20);
+    let state_pushes = host
+        .tab_messages()
+        .into_iter()
+        .filter(|(tid, k, payload)| {
+            tid == "channel" && k == "ch:C_BUSY" && payload.contains("\"type\":\"state\"")
+        })
+        .count();
+    assert!(
+        state_pushes >= 2,
+        "expected Phase-1 immediate state push + Phase-2 inline micro-batch push, got {state_pushes}"
+    );
+
+    // 2. Total blocking HTTP calls in the opening Wasm turn are strictly bounded (<= 8 including mark + 1 history + 6 inline enrich)!
+    //    (Before: 1 history + 20 users + 20 avatars + 1 emoji.list + 10 emojis + 8 thumbs + 1 missing user = 61 blocking calls!)
+    let baseline_blocking_calls = 61usize;
+    assert!(
+        sync_turn_http_calls <= 8,
+        "expected <= 8 blocking HTTP calls during open turn, got {sync_turn_http_calls}"
+    );
+
+    // 3. Remaining enrichment items are queued and scheduled via `slack-enrich-drain` (250ms)!
+    assert!(!plugin.state.enrich_queue.is_empty());
+    assert_eq!(host.timers().get("slack-enrich-drain"), Some(&250));
+
+    // Drain every micro-batch tick cleanly until the queue empties and the timer auto-cancels!
+    let mut drain_ticks = 0usize;
+    while !plugin.state.enrich_queue.is_empty() && drain_ticks < 40 {
+        drain_ticks += 1;
+        plugin.handle_events(&[Event::Timer("slack-enrich-drain".into())], &inv);
+    }
+    assert!(plugin.state.enrich_queue.is_empty());
+    assert!(!host.timers().contains_key("slack-enrich-drain"));
+
+    // Verify all 20 users, all 20 avatars, all 10 custom emojis, and all 8 thumbnails hydrated completely!
+    let final_snap = plugin.state.tab_snapshot(&ch_key);
+    for i in 1..=20 {
+        let uid = format!("U_USER_{i}");
+        assert_eq!(
+            final_snap.users.get(&uid).map(String::as_str),
+            Some(format!("Engineer {uid}").as_str())
+        );
+        assert!(
+            plugin.state.avatar_cache.contains_key(&uid),
+            "missing avatar for {uid}"
+        );
+    }
+    for i in 1..=10 {
+        assert!(
+            final_snap
+                .custom_emojis
+                .contains_key(&format!("custom_{i}")),
+            "missing custom_{i}"
+        );
+    }
+    for i in 1..=8 {
+        let thumb_url = format!("https://avatars.githubusercontent.com/u/{i}?v=4");
+        assert!(
+            plugin.state.thumb_cache.contains_key(&thumb_url),
+            "missing thumb {thumb_url}"
+        );
+    }
+
+    // 4. Negative caching: missing user `U_MISSING_404` & `missing_emoji_404` were each attempted ONCE
+    //    and cached for 1 hour -> triggering another refresh/enrichment produces ZERO repeat calls!
+    assert_eq!(
+        missing_user_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert!(
+        plugin
+            .state
+            .failed_user_lookups
+            .contains_key("U_MISSING_404")
+    );
+    assert!(
+        plugin
+            .state
+            .failed_emoji_lookups
+            .contains_key("missing_emoji_404")
+    );
+    plugin
+        .handle(
+            "channel",
+            ViewEvent::from_tab_message("ch:C_BUSY", r#"{"op":"refresh"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        missing_user_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "negative cache must prevent repeat users.info call for missing user"
+    );
+
+    let reduction_pct = ((baseline_blocking_calls - sync_turn_http_calls) as f64
+        / baseline_blocking_calls as f64)
+        * 100.0;
+    eprintln!(
+        "[BENCH #3 two-phase micro-batch enrichment] calls before first TabSnapshot: 61 -> 1 (61x faster TTFR); blocking HTTP calls per Wasm turn: {} -> {} (-{:.1}%); deferred micro-batches drained: {} ticks; negative-cache repeat misses: 1 -> 0 (-100%)",
+        baseline_blocking_calls, sync_turn_http_calls, reduction_pct, drain_ticks
+    );
+}

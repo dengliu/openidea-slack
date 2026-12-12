@@ -15,7 +15,7 @@ use crate::slack_sections::SyncedSectionConfig;
 use openidea_plugin::host;
 use openidea_plugin::views::TabBadge;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const STORAGE_STATE_KEY: &str = "slack.state.v1";
 const AVATAR_CACHE_FILENAME: &str = "avatars.json";
@@ -28,6 +28,19 @@ const MAX_CACHED_AVATARS: usize = 300;
 const MAX_CACHED_THUMBS: usize = 50;
 const MAX_CACHED_MESSAGES_PER_KEY: usize = 120;
 const MAX_IN_MEMORY_MESSAGES_PER_KEY: usize = 1000;
+/// 1-hour negative cache TTL for missing users, custom emojis, and failed thumbnails.
+pub const NEGATIVE_CACHE_TTL_SEC: i64 = 3600;
+const MAX_ENRICH_QUEUE_ITEMS: usize = 400;
+
+/// One deferred enrichment work item drained in small micro-batches so a single Wasm turn
+/// never executes an unbounded synchronous HTTP waterfall.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EnrichItem {
+    UserInfo(String),
+    Avatar(String),
+    CustomEmoji(String),
+    Thumb(String),
+}
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -166,6 +179,14 @@ pub struct SlackState {
     pub last_activity_sec: BTreeMap<String, i64>,
     /// Two-level thread promotion table (`th:{channel}:{ts}` -> last promoted epoch sec).
     pub promoted_threads: BTreeMap<String, i64>,
+    /// Deferred micro-batch enrichment queue & O(1) deduplication set.
+    pub enrich_queue: VecDeque<EnrichItem>,
+    pub enrich_queued: BTreeSet<EnrichItem>,
+    pub enrich_dirty_tabs: BTreeSet<String>,
+    /// 1-hour negative caches preventing repeated lookups for missing/failing users, emojis, or thumbs.
+    pub failed_user_lookups: BTreeMap<String, i64>,
+    pub failed_emoji_lookups: BTreeMap<String, i64>,
+    pub failed_thumb_lookups: BTreeMap<String, i64>,
     pub last_error: Option<String>,
     pub auth_expired: bool,
     pub rate_limited_hint: Option<String>,
@@ -1009,6 +1030,96 @@ impl SlackState {
             })
             .min()
             .unwrap_or(base)
+    }
+
+    pub fn is_negatively_cached_user(&self, uid: &str, now_sec: i64) -> bool {
+        self.failed_user_lookups
+            .get(uid)
+            .is_some_and(|&ts| now_sec.saturating_sub(ts) < NEGATIVE_CACHE_TTL_SEC)
+    }
+
+    pub fn is_negatively_cached_emoji(&self, name: &str, now_sec: i64) -> bool {
+        self.failed_emoji_lookups
+            .get(name)
+            .is_some_and(|&ts| now_sec.saturating_sub(ts) < NEGATIVE_CACHE_TTL_SEC)
+    }
+
+    pub fn is_negatively_cached_thumb(&self, url: &str, now_sec: i64) -> bool {
+        self.failed_thumb_lookups
+            .get(url)
+            .is_some_and(|&ts| now_sec.saturating_sub(ts) < NEGATIVE_CACHE_TTL_SEC)
+    }
+
+    /// Enqueues a single enrichment work item if not already cached, negatively cached, or queued.
+    pub fn enqueue_enrich(&mut self, item: EnrichItem, tab_key: &str, now_sec: i64) -> bool {
+        if self.enrich_queue.len() >= MAX_ENRICH_QUEUE_ITEMS {
+            return false;
+        }
+        match &item {
+            EnrichItem::UserInfo(uid) => {
+                if uid.is_empty()
+                    || uid == "unknown"
+                    || self.is_negatively_cached_user(uid, now_sec)
+                    || self
+                        .persisted
+                        .users
+                        .get(uid)
+                        .is_some_and(|u| u.profile_enriched)
+                {
+                    return false;
+                }
+            }
+            EnrichItem::Avatar(uid) => {
+                if uid.is_empty()
+                    || uid == "unknown"
+                    || self.avatar_cache.contains_key(uid)
+                    || self
+                        .persisted
+                        .users
+                        .get(uid)
+                        .and_then(|u| u.avatar_url.as_deref())
+                        .is_none_or(|url| self.is_negatively_cached_thumb(url, now_sec))
+                {
+                    return false;
+                }
+            }
+            EnrichItem::CustomEmoji(name) => {
+                let norm = Self::normalize_emoji_name(name);
+                if norm.is_empty()
+                    || crate::slack_files::resolve_slack_emoji_unicode(&norm).is_some()
+                    || self.custom_emoji_data_urls.contains_key(&norm)
+                    || self.is_negatively_cached_emoji(&norm, now_sec)
+                {
+                    return false;
+                }
+            }
+            EnrichItem::Thumb(url) => {
+                if url.is_empty()
+                    || !url.starts_with("https://")
+                    || self.thumb_cache.contains_key(url)
+                    || self.is_negatively_cached_thumb(url, now_sec)
+                {
+                    return false;
+                }
+            }
+        }
+        if !self.enrich_queued.insert(item.clone()) {
+            return false;
+        }
+        self.enrich_queue.push_back(item);
+        if !tab_key.is_empty() {
+            self.enrich_dirty_tabs.insert(tab_key.to_owned());
+        }
+        true
+    }
+
+    pub fn clear_enrichment_state(&mut self) {
+        self.enrich_queue.clear();
+        self.enrich_queued.clear();
+        self.enrich_dirty_tabs.clear();
+        self.failed_user_lookups.clear();
+        self.failed_emoji_lookups.clear();
+        self.failed_thumb_lookups.clear();
     }
 
     /// Returns the oldest cached message timestamp (`ts`) for a conversation, if any.
