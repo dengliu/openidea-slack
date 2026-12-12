@@ -2798,13 +2798,13 @@ textarea:focus-visible {
   color: var(--fg);
 }
 
-.file-star-btn.active {
+.icon-btn.file-star-btn.active {
   opacity: 1;
   background: color-mix(in srgb, #f2c744 26%, var(--bg-elevated));
   color: #b88400;
 }
 
-.file-star-btn.active:hover {
+.icon-btn.file-star-btn.active:hover {
   background: color-mix(in srgb, #f2c744 38%, var(--bg-elevated));
   color: #9e7000;
 }

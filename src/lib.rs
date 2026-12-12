@@ -2695,9 +2695,7 @@ impl SlackPlugin {
                             && self.state.set_file_starred(fid, fav)
                         {
                             any_change = true;
-                            if self.state.open_file_tabs.contains(fid) {
-                                self.push_file_tab_snapshot(fid);
-                            }
+                            self.push_file_tab_snapshot(fid);
                         }
                         let _ = host::schedule(TIMER_FAVORITES_SYNC, 250);
                     }
@@ -2711,9 +2709,7 @@ impl SlackPlugin {
                             && self.state.set_file_starred(fid, added)
                         {
                             any_change = true;
-                            if self.state.open_file_tabs.contains(fid) {
-                                self.push_file_tab_snapshot(fid);
-                            }
+                            self.push_file_tab_snapshot(fid);
                         }
                         let _ = host::schedule(TIMER_FAVORITES_SYNC, 250);
                     }
@@ -6896,9 +6892,9 @@ impl SlackPlugin {
         let next_starred = self.state.toggle_file_star(file_id);
         self.state.save();
         self.push_sidebar_snapshot();
-        if self.state.open_file_tabs.contains(file_id) {
-            self.push_file_tab_snapshot(file_id);
-        }
+        // Always push to the file tab key even if `open_file_tabs` was cleared by a plugin reload
+        // (the host safely ignores tab messages when no matching tab is currently open).
+        self.push_file_tab_snapshot(file_id);
         if self.state.persisted.demo_mode || !self.state.is_authenticated() {
             return;
         }
@@ -6916,18 +6912,16 @@ impl SlackPlugin {
             self.state.set_file_starred(file_id, !next_starred);
             self.state.save();
             self.push_sidebar_snapshot();
-            if self.state.open_file_tabs.contains(file_id) {
-                self.push_file_tab_snapshot(file_id);
-                let tab_key = format!("file:{file_id}");
-                let _ = host::post_tab_message(
-                    FILE_TAB_ID,
-                    &tab_key,
-                    &serde_json::to_string(&FileTabOutbound::Error {
-                        message: format!("Could not sync star with Slack: {}", err.message()),
-                    })
-                    .unwrap_or_default(),
-                );
-            }
+            self.push_file_tab_snapshot(file_id);
+            let tab_key = format!("file:{file_id}");
+            let _ = host::post_tab_message(
+                FILE_TAB_ID,
+                &tab_key,
+                &serde_json::to_string(&FileTabOutbound::Error {
+                    message: format!("Could not sync star with Slack: {}", err.message()),
+                })
+                .unwrap_or_default(),
+            );
         }
     }
 
@@ -7355,6 +7349,9 @@ impl SlackPlugin {
         ctx: &Invocation,
     ) -> Result<(), Error> {
         self.state.ensure_file_cache_loaded();
+        // Receiving any message from a file tab proves it is open (handles tabs that remained open
+        // across a plugin reload without re-emitting `Ready`).
+        self.state.open_file_tabs.insert(file_id.to_owned());
         let tab_key = format!("file:{file_id}");
         match cmd {
             FileTabCommand::Ready => {
