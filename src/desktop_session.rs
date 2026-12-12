@@ -26,12 +26,13 @@ pub const MACOS_COOKIE_SYNC_COMMAND: &str = concat!(
     "python3 -c 'import hashlib,os,re,shutil,sqlite3,subprocess,tempfile;",
     "pw=subprocess.check_output([\"security\",\"find-generic-password\",\"-w\",\"-s\",\"Slack Safe Storage\"]).strip();",
     "key=hashlib.pbkdf2_hmac(\"sha1\",pw,b\"saltysalt\",1003,16).hex();",
-    "tmp=tempfile.mktemp(suffix=\".db\");",
+    "td=tempfile.mkdtemp();",
+    "tmp=os.path.join(td,\"c.db\");",
     "shutil.copy2(os.path.expanduser(\"~/Library/Application Support/Slack/Cookies\"),tmp);",
-    "try:\n",
-    " enc=sqlite3.connect(tmp).execute(\"SELECT encrypted_value FROM cookies WHERE name=\\\"d\\\" ORDER BY last_access_utc DESC LIMIT 1\").fetchone()[0]\n",
-    "finally:\n",
-    " os.remove(tmp)\n",
+    "con=sqlite3.connect(tmp);",
+    "enc=con.execute(\"SELECT encrypted_value FROM cookies WHERE name=? ORDER BY last_access_utc DESC LIMIT 1\",(\"d\",)).fetchone()[0];",
+    "con.close();",
+    "shutil.rmtree(td,ignore_errors=True);",
     "pt=subprocess.check_output([\"/usr/bin/openssl\",\"enc\",\"-aes-128-cbc\",\"-d\",\"-K\",key,\"-iv\",\"20\"*16],input=enc[3:]);",
     "tok=re.search(rb\"xoxd-[A-Za-z0-9%_+/=-]+\",pt).group(0);",
     "subprocess.run([\"pbcopy\"],input=tok,check=True);",
@@ -583,5 +584,22 @@ mod tests {
             select_best_desktop_team(&teams, None, None, None, Some("https://hobby.slack.com/"))
                 .unwrap();
         assert_eq!(hobby.team_id, "T_OTHER");
+    }
+
+    #[test]
+    fn macos_cookie_sync_command_is_single_line_valid_shell_quoted_python() {
+        assert!(!MACOS_COOKIE_SYNC_COMMAND.contains('\n'));
+        let body = MACOS_COOKIE_SYNC_COMMAND
+            .strip_prefix("python3 -c '")
+            .and_then(|s| s.strip_suffix('\''))
+            .expect("must be wrapped in python3 -c '...'");
+        assert!(
+            !body.contains('\''),
+            "single quotes inside body break shell quoting: {body}"
+        );
+        assert!(
+            !body.contains("try:"),
+            "compound statements after ';' cause Python SyntaxError: {body}"
+        );
     }
 }
