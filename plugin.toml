@@ -46,6 +46,7 @@ optional = [
     "net:wss-primary.slack.com",
     "net:wss-backup.slack.com",
     "net:*.slack-msgs.com",
+    "net:*.enterprise.slack.com",
     "clipboard.read",
     "project.read",
     "editor.read",

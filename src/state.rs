@@ -180,8 +180,10 @@ pub struct SlackState {
     pub search_seen_keys: BTreeSet<String>,
     pub search_missing_scope: bool,
     pub search_poll_tick: u64,
-    /// Lazy-load guards so heavy caches (`files_cache.json`) don't block `activate()`.
+    /// Lazy-load guards so heavy caches (`files_cache.json`, `avatars.json`, `thumbs.json`) don't block `activate()`.
     pub file_cache_loaded: bool,
+    pub avatar_cache_loaded: bool,
+    pub thumb_cache_loaded: bool,
     pub emoji_cache_dirty: bool,
     /// Per-method-tier token-bucket & 429 rate-limit coordinator.
     pub rate_limiter: crate::rate_limit::RateLimiter,
@@ -234,8 +236,6 @@ impl SlackState {
         {
             self.persisted = parsed;
         }
-        self.load_avatar_cache();
-        self.load_thumb_cache();
         self.load_emoji_cache();
         if self.persisted.demo_mode {
             self.sync_mode = SyncMode::Demo;
@@ -243,6 +243,27 @@ impl SlackState {
             self.sync_mode = SyncMode::Polling;
         }
         self.apply_repo_channel_flags();
+    }
+
+    pub fn ensure_avatar_cache_loaded(&mut self) {
+        if self.avatar_cache_loaded {
+            return;
+        }
+        self.avatar_cache_loaded = true;
+        self.load_avatar_cache();
+    }
+
+    pub fn ensure_thumb_cache_loaded(&mut self) {
+        if self.thumb_cache_loaded {
+            return;
+        }
+        self.thumb_cache_loaded = true;
+        self.load_thumb_cache();
+    }
+
+    pub fn ensure_media_caches_loaded(&mut self) {
+        self.ensure_avatar_cache_loaded();
+        self.ensure_thumb_cache_loaded();
     }
 
     pub fn load_emoji_cache(&mut self) {

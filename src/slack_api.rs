@@ -187,11 +187,12 @@ fn encode_form(params: &[(&str, &str)]) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn post_form_with_secret(
+fn post_form_with_secret_timeout(
     workspace_host: Option<&str>,
     method: &str,
     secret_name: &str,
     params: &[(&str, &str)],
+    timeout_ms: u32,
 ) -> Result<Value, SlackApiError> {
     let body = encode_form(params);
     execute_with_fallback(workspace_host, secret_name, |base| HttpRequest {
@@ -199,8 +200,17 @@ fn post_form_with_secret(
         url: format!("{base}/{method}"),
         headers: build_headers(secret_name, Some("application/x-www-form-urlencoded")),
         body: Some(body.clone()),
-        timeout_ms: Some(15_000),
+        timeout_ms: Some(timeout_ms),
     })
+}
+
+fn post_form_with_secret(
+    workspace_host: Option<&str>,
+    method: &str,
+    secret_name: &str,
+    params: &[(&str, &str)],
+) -> Result<Value, SlackApiError> {
+    post_form_with_secret_timeout(workspace_host, method, secret_name, params, 15_000)
 }
 
 fn post_form(
@@ -283,11 +293,12 @@ fn post_json(
     post_json_with_secret(workspace_host, method, secret_name, body)
 }
 
-fn get_query_with_secret(
+fn get_query_with_secret_timeout(
     workspace_host: Option<&str>,
     method: &str,
     secret_name: &str,
     params: &[(&str, &str)],
+    timeout_ms: u32,
 ) -> Result<Value, SlackApiError> {
     let query = String::from_utf8(encode_form(params)).unwrap_or_default();
     execute_with_fallback(workspace_host, secret_name, |base| {
@@ -301,9 +312,47 @@ fn get_query_with_secret(
             url,
             headers: build_headers(secret_name, None),
             body: None,
-            timeout_ms: Some(15_000),
+            timeout_ms: Some(timeout_ms),
         }
     })
+}
+
+fn get_query_with_secret(
+    workspace_host: Option<&str>,
+    method: &str,
+    secret_name: &str,
+    params: &[(&str, &str)],
+) -> Result<Value, SlackApiError> {
+    get_query_with_secret_timeout(workspace_host, method, secret_name, params, 15_000)
+}
+
+fn get_query_timeout(
+    workspace_host: Option<&str>,
+    method: &str,
+    secret_name: &str,
+    params: &[(&str, &str)],
+    timeout_ms: u32,
+) -> Result<Value, SlackApiError> {
+    if should_prefer_desktop_for(secret_name) {
+        match get_query_with_secret_timeout(
+            workspace_host,
+            method,
+            SECRET_DESKTOP_TOKEN,
+            params,
+            timeout_ms,
+        ) {
+            Ok(v) => return Ok(v),
+            Err(err)
+                if err.should_fallback_from_desktop() && host::secret_is_set(SECRET_USER_TOKEN) =>
+            {
+                if err.is_auth_expired() {
+                    set_desktop_api_preferred(false);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    get_query_with_secret_timeout(workspace_host, method, secret_name, params, timeout_ms)
 }
 
 fn get_query(
@@ -1415,11 +1464,13 @@ pub fn search_messages_sorted(
     if let Some(tid) = team_id.filter(|t| t.starts_with('T')) {
         params.push(("team_id", tid));
     }
-    let v = get_query(
+    // Keep search delta polls strictly bounded (< 5s OpenIDEA event handler timeout across 2 calls).
+    let v = get_query_timeout(
         workspace_host,
         "search.messages",
         SECRET_USER_TOKEN,
         &params,
+        2_000,
     )?;
     let matches = v["messages"]["matches"]
         .as_array()
@@ -1805,11 +1856,12 @@ pub fn open_rtm_connection(
     workspace_host: Option<&str>,
     secret_name: &str,
 ) -> Result<RtmConnectInfo, SlackApiError> {
-    let v = post_form_with_secret(
+    let v = post_form_with_secret_timeout(
         workspace_host,
         "rtm.connect",
         secret_name,
         &[("batch_presence_aware", "1"), ("presence_sub", "true")],
+        2_500,
     )?;
     let wss_url = v["url"]
         .as_str()
@@ -1852,7 +1904,7 @@ pub fn fetch_client_counts(
     workspace_host: Option<&str>,
     secret_name: &str,
 ) -> Result<ClientCounts, SlackApiError> {
-    let v = post_form_with_secret(
+    let v = post_form_with_secret_timeout(
         workspace_host,
         "client.counts",
         secret_name,
@@ -1861,6 +1913,7 @@ pub fn fetch_client_counts(
             ("org_wide_aware", "true"),
             ("include_file_channels", "true"),
         ],
+        3_000,
     )?;
     let mut out = ClientCounts {
         channels: Vec::new(),

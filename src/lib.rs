@@ -57,7 +57,9 @@ const TIMER_UNFURL_REFRESH: &str = "slack-unfurl-refresh";
 const TIMER_GITHUB_DEVICE_POLL: &str = "slack-github-device-poll";
 const TIMER_SOCKET_RECONNECT: &str = "slack-socket-reconnect";
 const TIMER_RTM_PING: &str = "slack-rtm-ping";
+const TIMER_RTM_RECONCILE: &str = "slack-rtm-reconcile";
 const RTM_PING_INTERVAL_MS: u32 = 30_000;
+const RTM_RECONCILE_DELAY_MS: u32 = 250;
 /// Max enrichment HTTP calls executed synchronously inside a single conversation sync turn.
 const INLINE_ENRICH_HTTP_BUDGET: usize = 6;
 /// Max enrichment HTTP calls drained per deferred `slack-enrich-drain` micro-batch timer tick.
@@ -191,6 +193,7 @@ impl SlackPlugin {
         _ctx: &Invocation,
     ) -> Result<(), Error> {
         self.state.ensure_loaded();
+        self.state.ensure_media_caches_loaded();
         let key_str = key.as_key_string();
         let has_cache = self
             .state
@@ -942,6 +945,7 @@ impl SlackPlugin {
     /// Downloads missing user profile images (`data:image/...;base64,...`) into the private
     /// plugin avatar cache (requires optional `net:*.slack-edge.com` / `net:secure.gravatar.com`).
     pub fn hydrate_avatars(&mut self, user_ids: &[String], max_fetches: usize) {
+        self.state.ensure_avatar_cache_loaded();
         let mut fetched = 0usize;
         for uid in user_ids {
             if fetched >= max_fetches {
@@ -1422,6 +1426,7 @@ impl SlackPlugin {
     /// thumbnails), pushes incremental updates to dirty open tabs, records 1-hour negative cache
     /// entries on misses/errors, and schedules `slack-enrich-drain` if more work remains.
     pub fn drain_enrichment_batch(&mut self, max_http_calls: usize) -> EnrichDrainReport {
+        self.state.ensure_media_caches_loaded();
         if self.state.persisted.demo_mode
             || !self.state.is_authenticated()
             || self.state.auth_expired
@@ -1763,6 +1768,7 @@ impl SlackPlugin {
         max_fetches: usize,
         allow_prompt: bool,
     ) {
+        self.state.ensure_thumb_cache_loaded();
         let mut urls: Vec<String> = Vec::new();
         for msg in msgs.iter().rev() {
             for att in &msg.attachments {
@@ -2059,6 +2065,7 @@ impl SlackPlugin {
         self.socket_transport = None;
         slack_api::set_desktop_api_preferred(false);
         host::cancel_schedule(TIMER_RTM_PING);
+        host::cancel_schedule(TIMER_RTM_RECONCILE);
         host::cancel_schedule(TIMER_SOCKET_RECONNECT);
         self.state.socket_reconnect_attempts = 0;
         self.state.desktop_push_paused_reason = Some(reason.into());
@@ -2299,8 +2306,9 @@ impl SlackPlugin {
         // 3rd-party OAuth Tier-1 rate limits) with automatic failover to `xoxp-`.
         slack_api::set_desktop_api_preferred(using_desktop_secret);
 
-        // 1-call `client.counts` catch-up aligns all unread/mention badges with Slack Desktop!
-        let _ = self.reconcile_client_counts();
+        // Defer 1-call `client.counts` reconciliation onto its own 250ms timer turn so `activate()`
+        // and reconnect handlers never chain multiple network roundtrips inside OpenIDEA's 5s budget!
+        let _ = host::schedule(TIMER_RTM_RECONCILE, RTM_RECONCILE_DELAY_MS);
         self.schedule_polls();
         self.push_sidebar_snapshot();
         self.refresh_chrome();
@@ -2318,6 +2326,7 @@ impl SlackPlugin {
         self.socket_transport = None;
         slack_api::set_desktop_api_preferred(false);
         host::cancel_schedule(TIMER_RTM_PING);
+        host::cancel_schedule(TIMER_RTM_RECONCILE);
         if manual {
             self.state.desktop_push_manually_disconnected = true;
             self.state.socket_reconnect_attempts = 0;
@@ -2755,11 +2764,10 @@ impl SlackPlugin {
                 } else {
                     ConversationKey::channel(channel_id, channel_id.starts_with('G'))
                 };
-                self.hydrate_message_thumbnails(std::slice::from_ref(&msg), 4, false);
-                let emoji_names = self
-                    .state
-                    .collect_emoji_names_for_messages(std::slice::from_ref(&msg));
-                self.hydrate_custom_emojis(emoji_names, 8);
+                // Never execute blocking HTTP calls inside `handle_events` (`WebSocketReady` has a
+                // strict 5s host timeout): render the incoming message immediately (<5ms) and drain
+                // any missing avatars, custom emojis, or thumbnails asynchronously via `TIMER_ENRICH_DRAIN`.
+                let msg_for_enrich = msg.clone();
                 if is_update {
                     self.state.merge_messages(&key, vec![msg]);
                 } else {
@@ -2769,6 +2777,10 @@ impl SlackPlugin {
                 if self.state.open_tabs.contains(&key.as_key_string()) {
                     self.push_tab_snapshot(&key);
                 }
+                self.enqueue_conversation_enrichment(&key, std::slice::from_ref(&msg_for_enrich));
+                if !self.state.enrich_queue.is_empty() {
+                    let _ = host::schedule(TIMER_ENRICH_DRAIN, ENRICH_DRAIN_INTERVAL_MS);
+                }
                 true
             }
             "reaction_added" | "reaction_removed" => {
@@ -2776,9 +2788,6 @@ impl SlackPlugin {
                 let Some(name) = ev["reaction"].as_str() else {
                     return false;
                 };
-                if add {
-                    self.hydrate_custom_emojis([name.to_owned()], 4);
-                }
                 let Some(channel_id) = ev["item"]["channel"].as_str() else {
                     return false;
                 };
@@ -2807,6 +2816,16 @@ impl SlackPlugin {
                     if self.state.open_tabs.contains(&k.as_key_string()) {
                         self.push_tab_snapshot(k);
                     }
+                    if add {
+                        self.state.enqueue_enrich(
+                            crate::state::EnrichItem::CustomEmoji(name.to_owned()),
+                            &k.as_key_string(),
+                            Self::now_epoch_sec(),
+                        );
+                    }
+                }
+                if add && !self.state.enrich_queue.is_empty() {
+                    let _ = host::schedule(TIMER_ENRICH_DRAIN, ENRICH_DRAIN_INTERVAL_MS);
                 }
                 !touched_keys.is_empty()
             }
@@ -3790,6 +3809,7 @@ impl SlackPlugin {
     ) -> Result<(), Error> {
         match cmd {
             SidebarCommand::Ready => {
+                self.state.ensure_media_caches_loaded();
                 if self.state.is_authenticated() && !self.state.persisted.demo_mode {
                     let roots = self.effective_leveldb_roots();
                     let refs: Vec<&str> = roots.iter().map(String::as_str).collect();
@@ -4094,6 +4114,7 @@ impl SlackPlugin {
         let key_str = key.as_key_string();
         match cmd {
             TabCommand::Ready => {
+                self.state.ensure_media_caches_loaded();
                 self.state.open_tabs.insert(key_str.clone());
                 // Cache-first: ALWAYS push the cached snapshot IMMEDIATELY so the tab renders
                 // locally cached messages in <10ms instead of blocking on "Loading conversation…".
@@ -5624,6 +5645,13 @@ impl SlackPlugin {
             self.poll_pending_github_auth();
         } else if id == TIMER_SOCKET_RECONNECT {
             self.maybe_auto_connect_realtime(None);
+        } else if id == TIMER_RTM_RECONCILE {
+            if self.socket_transport == Some(SocketTransport::DesktopRtm)
+                && let Err(err) = self.reconcile_client_counts()
+                && err.is_auth_expired()
+            {
+                self.disconnect_desktop_push_inner(false);
+            }
         } else if id == TIMER_RTM_PING {
             if self.socket_transport == Some(SocketTransport::DesktopRtm) {
                 // If an API fetch detected a rotated desktop session and cleared `desktop_api_preferred`,

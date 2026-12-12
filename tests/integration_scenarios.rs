@@ -1391,6 +1391,7 @@ fn scenario_14_avatar_fetching_presence_custom_status_and_disk_cache() {
         .count();
     let mut restored = SlackPlugin::default();
     restored.state.ensure_loaded();
+    restored.state.ensure_avatar_cache_loaded();
     assert!(restored.state.avatar_cache.contains_key("U_PRIYA"));
     let avatar_fetches_after = host
         .requests()
@@ -5712,14 +5713,20 @@ fn scenario_34_enterprise_grid_search_team_id_and_compact_cache_split() {
     )
     .unwrap();
 
-    // 2. Activate: `files_cache.json` is NOT eagerly loaded during activate(), and oversized
-    //    `thumbs.json` blobs are stripped & compacted immediately on startup!
+    // 2. Activate: heavy disk caches (`files_cache.json`, `avatars.json`, `thumbs.json`) are NOT
+    //    parsed synchronously in `activate()` so startup never hits the 5s Wasm timeout!
     let mut plugin = SlackPlugin::default();
     plugin.activate(&Context::default()).unwrap();
     assert!(
         !plugin.state.file_cache_loaded,
         "files_cache.json must be lazy-loaded, not parsed synchronously in activate()"
     );
+    assert!(
+        !plugin.state.thumb_cache_loaded,
+        "thumbs.json must be lazy-loaded, not parsed synchronously in activate()"
+    );
+    // Lazy-loading thumbs strips oversized >160 KiB blobs and compacts `thumbs.json` on disk!
+    plugin.state.ensure_thumb_cache_loaded();
     assert!(
         plugin
             .state
@@ -6028,6 +6035,13 @@ fn scenario_35_desktop_rtm_dual_credential_onboarding_live_push_and_read_sync() 
         rtm_connect_calls.load(std::sync::atomic::Ordering::SeqCst),
         1
     );
+    // `client.counts` is deferred onto a 250ms turn so connect/activate never exceed OpenIDEA's 5s timeout.
+    assert_eq!(
+        client_counts_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0
+    );
+    assert_eq!(host.timers().get("slack-rtm-reconcile"), Some(&250));
+    plugin.handle_events(&[Event::Timer("slack-rtm-reconcile".into())], &inv);
     assert_eq!(
         client_counts_calls.load(std::sync::atomic::Ordering::SeqCst),
         1
@@ -6189,6 +6203,8 @@ fn scenario_35_desktop_rtm_dual_credential_onboarding_live_push_and_read_sync() 
     plugin.handle_events(&[Event::Timer("slack-socket-reconnect".into())], &inv);
     assert_eq!(plugin.state.sync_mode, SyncMode::DesktopRtm);
     assert_eq!(host.websockets().len(), 2);
+    assert_eq!(host.timers().get("slack-rtm-reconcile"), Some(&250));
+    plugin.handle_events(&[Event::Timer("slack-rtm-reconcile".into())], &inv);
     assert_eq!(
         client_counts_calls.load(std::sync::atomic::Ordering::SeqCst),
         2
