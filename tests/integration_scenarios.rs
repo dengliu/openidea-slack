@@ -6667,3 +6667,247 @@ fn scenario_37_one_click_native_keychain_cookie_decryption_and_permission_handli
 
     slack_api::set_desktop_api_preferred(false);
 }
+
+#[test]
+fn scenario_38_slack_permalink_quoted_thread_preview_self_heal_and_in_ide_jump() {
+    use openidea_plugin_dengliu_slack::link_preview::fetch_link_preview_metadata;
+    use openidea_plugin_dengliu_slack::model::{LinkPreview, Message};
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-permalink-token");
+    host.set_setting("workspaceHost", r#""microsoft-ai.enterprise.slack.com""#);
+
+    let permalink =
+        "https://microsoft-ai.enterprise.slack.com/archives/C0ALG8PC91B/p1796248596630519";
+    let uncached_permalink =
+        "https://microsoft-ai.enterprise.slack.com/archives/C0ALG8PC91B/p1796249000123456";
+
+    // 1. Generic OpenGraph fetcher MUST NEVER hit Slack's public SSO sign-in HTML for archive permalinks!
+    assert_eq!(fetch_link_preview_metadata(permalink), (None, None));
+
+    host.on_fetch(move |req| {
+        assert!(
+            !req.url.contains("/archives/"),
+            "must never fetch unauthenticated Slack archive HTML: {}",
+            req.url
+        );
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "channels": [
+                    {"id": "C0ALG8PC91B", "name": "sq-pi-sc-hpc-storage", "is_channel": true},
+                    {"id": "D0CBS5CB2HX", "user": "U_ME", "is_im": true}
+                ]
+            })));
+        }
+        if req.url.contains("/conversations.history") && req.url.contains("channel=C0ALG8PC91B") {
+            if req.url.contains("latest=1796249000.123456") {
+                return Ok(json_ok(serde_json::json!({
+                    "ok": true,
+                    "has_more": false,
+                    "messages": [{
+                        "ts": "1796249000.123456",
+                        "user": "U_SRINATH",
+                        "text": "Uncached thread root resolved via API :thread:",
+                        "reply_count": 3
+                    }]
+                })));
+            }
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": [{
+                    "ts": "1796248596.630519",
+                    "user": "U_SRINATH",
+                    "text": "MIV Storage Capacity Updates 12/2/26 :thread:",
+                    "reply_count": 5
+                }]
+            })));
+        }
+        if req.url.contains("/conversations.history") && req.url.contains("channel=D0CBS5CB2HX") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "has_more": false,
+                "messages": [{
+                    "ts": "1797047134.546829",
+                    "user": "U_ME",
+                    "text": format!("<{permalink}>")
+                }]
+            })));
+        }
+        if req.url.contains("/conversations.replies") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "messages": [
+                    {
+                        "ts": "1796248596.630519",
+                        "user": "U_SRINATH",
+                        "text": "MIV Storage Capacity Updates 12/2/26 :thread:",
+                        "reply_count": 5
+                    },
+                    {
+                        "ts": "1796248600.000100",
+                        "thread_ts": "1796248596.630519",
+                        "user": "U_ME",
+                        "text": "Looks great!"
+                    }
+                ]
+            })));
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": "U_SRINATH",
+                    "name": "srinathp",
+                    "profile": {
+                        "display_name": "Srinath Premachandran",
+                        "image_72": "https://avatars.slack-edge.com/srinath.png"
+                    }
+                }
+            })));
+        }
+        if req.url.contains("avatars.slack-edge.com/srinath.png") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("content-type".into(), "image/png".into())],
+                body: vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a],
+            });
+        }
+        if req.url.contains("/users.getPresence") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "online": true})));
+        }
+        if req.url.contains("/conversations.mark") {
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        panic!("unexpected URL: {}", req.url);
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Seed poisoned "Sign in to Microsoft AI | Slack" preview BOTH in linkPreviewCache and on the DM message!
+    let poisoned = LinkPreview {
+        url: permalink.into(),
+        title: Some("Sign in to Microsoft AI | Slack".into()),
+        text: Some("Find and sign in to your Slack workspace.".into()),
+        site_name: Some("microsoft-ai.enterprise.slack.com".into()),
+        ..LinkPreview::default()
+    };
+    plugin
+        .state
+        .persisted
+        .link_preview_cache
+        .insert(permalink.into(), poisoned.clone());
+    plugin.state.persisted.messages.insert(
+        "dm:D0CBS5CB2HX".into(),
+        vec![Message {
+            ts: "1797047134.546829".into(),
+            channel_id: "D0CBS5CB2HX".into(),
+            thread_ts: None,
+            user_id: "U_ME".into(),
+            author_name: "Deng Liu".into(),
+            text: format!("<{permalink}>"),
+            reply_count: 0,
+            latest_reply_ts: None,
+            reply_users: Vec::new(),
+            reactions: Vec::new(),
+            mentions_me: false,
+            code_anchors: Vec::new(),
+            diff_blocks: Vec::new(),
+            attachments: vec![poisoned],
+            permalink: None,
+        }],
+    );
+
+    // Cache target thread message in #sq-pi-sc-hpc-storage so it resolves with zero HTML scraping.
+    plugin
+        .run_command("open-conversation", &inv, Some("ch:C0ALG8PC91B"))
+        .unwrap();
+
+    // 2. Opening/rendering the DM tab auto-heals the poisoned "Sign in to Microsoft AI | Slack" preview!
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message("dm:D0CBS5CB2HX", r#"{"op":"ready"}"#),
+            &inv,
+        )
+        .unwrap();
+    let dm_snap = plugin
+        .state
+        .tab_snapshot(&ConversationKey::dm("D0CBS5CB2HX", false));
+    let dm_msg = dm_snap
+        .messages
+        .iter()
+        .find(|m| m.ts == "1797047134.546829")
+        .unwrap();
+    assert_eq!(dm_msg.attachments.len(), 1);
+    let quote = &dm_msg.attachments[0];
+    assert!(quote.is_slack_quote);
+    assert_eq!(quote.author_name.as_deref(), Some("Srinath Premachandran"));
+    assert_eq!(
+        quote.title.as_deref(),
+        Some("Thread in #sq-pi-sc-hpc-storage")
+    );
+    assert_eq!(
+        quote.text.as_deref(),
+        Some("MIV Storage Capacity Updates 12/2/26 :thread:")
+    );
+    assert_eq!(quote.quote_reply_count, Some(5));
+    assert!(quote.service_icon_data_url.is_some());
+
+    // 3. Uncached Slack permalink resolves via authenticated `conversations.history` in composer preview!
+    let resolved = plugin
+        .resolve_slack_permalink_preview(uncached_permalink)
+        .expect("uncached permalink must resolve via authenticated Slack API");
+    assert!(resolved.is_slack_quote);
+    assert_eq!(
+        resolved.author_name.as_deref(),
+        Some("Srinath Premachandran")
+    );
+    assert_eq!(
+        resolved.text.as_deref(),
+        Some("Uncached thread root resolved via API :thread:")
+    );
+    assert_eq!(resolved.quote_reply_count, Some(3));
+
+    // 4. Clicking the quoted thread card (`openInSlack` with permalink) opens the Thread tab
+    //    directly inside OpenIDEA instead of launching an external browser!
+    let opened_urls_before = host.opened_urls().len();
+    plugin
+        .handle(
+            "dm",
+            ViewEvent::from_tab_message(
+                "dm:D0CBS5CB2HX",
+                serde_json::json!({ "op": "openInSlack", "url": permalink }).to_string(),
+            ),
+            &inv,
+        )
+        .unwrap();
+    assert_eq!(
+        host.opened_urls().len(),
+        opened_urls_before,
+        "clicking Slack permalink must navigate inside OpenIDEA, not open external browser"
+    );
+    assert!(
+        host.web_tabs()
+            .contains_key(&("thread".into(), "th:C0ALG8PC91B:1796248596.630519".into())),
+        "thread tab must open inside OpenIDEA"
+    );
+}

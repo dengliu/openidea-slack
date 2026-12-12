@@ -1207,4 +1207,69 @@ describe("ChatApp", () => {
     expect(screen.queryByRole("button", { name: /older messages/i })).toBeNull();
     expect(screen.getByText("Beginning of #sq-pi-sc-hpc-storage")).toBeInTheDocument();
   });
+
+  it("renders native Slack quoted thread permalink card with avatar, emojis, and in-IDE open action", async () => {
+    const user = userEvent.setup();
+    const { posted } = installBridge();
+    const permalink = "https://microsoft-ai.enterprise.slack.com/archives/C0ALG8PC91B/p1796248596630519";
+    const snap = channelSnapshot({
+      userProfiles: {
+        U_SRINATH: {
+          id: "U_SRINATH",
+          displayName: "Srinath Premachandran",
+          online: false,
+          dndSnoozed: false,
+          isBot: false,
+          avatarDataUrl: "data:image/png;base64,SRINATH_AVATAR",
+        },
+      },
+      customEmojis: {
+        storage: "data:image/png;base64,STORAGE_PNG",
+      },
+      messages: [
+        {
+          ts: "1797047134.546829",
+          channelId: "D0CBS5CB2HX",
+          threadTs: null,
+          userId: "U_ME",
+          authorName: "Deng Liu",
+          text: `<${permalink}>`,
+          replyCount: 0,
+          reactions: [],
+          mentionsMe: false,
+          codeAnchors: [],
+          diffBlocks: [],
+          attachments: [
+            {
+              url: permalink,
+              title: "Thread in #sq-pi-sc-hpc-storage",
+              text: "MIV Storage Capacity Updates 12/2/26 :thread: :storage:",
+              siteName: "#sq-pi-sc-hpc-storage",
+              authorName: "Srinath Premachandran",
+              isSlackQuote: true,
+              quoteChannelId: "C0ALG8PC91B",
+              quoteChannelName: "#sq-pi-sc-hpc-storage",
+              quoteMessageTs: "1796248596.630519",
+              quoteThreadTs: "1796248596.630519",
+              quoteUserId: "U_SRINATH",
+              quoteReplyCount: 4,
+            },
+          ],
+        },
+      ],
+    });
+    render(<ChatApp initialSnapshot={snap} />);
+
+    const card = screen.getByRole("region", { name: "Quoted thread from Srinath Premachandran" });
+    expect(card).toHaveTextContent("Srinath Premachandran");
+    expect(card).toHaveTextContent("Thread in #sq-pi-sc-hpc-storage");
+    expect(card).toHaveTextContent("MIV Storage Capacity Updates 12/2/26 🧵");
+    expect(card.querySelector('img[alt=":storage:"]')).toHaveAttribute(
+      "src",
+      "data:image/png;base64,STORAGE_PNG",
+    );
+
+    await user.click(screen.getByRole("button", { name: "View thread (4 replies)" }));
+    expect(posted).toContainEqual({ op: "openInSlack", url: permalink });
+  });
 });

@@ -192,6 +192,47 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                     }
                 }
             }
+            let is_msg_unfurl = att["is_msg_unfurl"].as_bool().unwrap_or(false)
+                || att["is_share"].as_bool().unwrap_or(false)
+                || crate::code_links::parse_permalink(url).is_some();
+            let parsed_quote = is_msg_unfurl
+                .then(|| crate::code_links::parse_permalink(url))
+                .flatten();
+            let quote_channel_id = clean_opt(att["channel_id"].as_str())
+                .or_else(|| parsed_quote.as_ref().map(|p| p.channel_id.clone()));
+            let quote_message_ts = clean_opt(att["ts"].as_str())
+                .or_else(|| parsed_quote.as_ref().map(|p| p.message_ts.clone()));
+            let quote_thread_ts = clean_opt(att["thread_ts"].as_str())
+                .or_else(|| parsed_quote.as_ref().and_then(|p| p.thread_ts.clone()));
+            let quote_channel_name = clean_opt(att["channel_name"].as_str()).map(|n| {
+                if n.starts_with('#') || n.starts_with('@') {
+                    n
+                } else {
+                    format!("#{n}")
+                }
+            });
+            let quote_user_id = clean_opt(att["author_id"].as_str());
+            let is_slack_quote = is_msg_unfurl
+                && (author_name.is_some()
+                    || quote_channel_id.is_some()
+                    || quote_message_ts.is_some())
+                && !title
+                    .as_deref()
+                    .is_some_and(|t| t.starts_with("Sign in to "));
+            if is_slack_quote
+                && title.is_none()
+                && let Some(ref ch_name) = quote_channel_name
+            {
+                let is_th = quote_thread_ts.is_some()
+                    || footer
+                        .as_deref()
+                        .is_some_and(|f| f.to_ascii_lowercase().contains("thread"));
+                title = Some(if is_th {
+                    format!("Thread in {ch_name}")
+                } else {
+                    format!("Posted in {ch_name}")
+                });
+            }
             out.push(LinkPreview {
                 url: url.to_owned(),
                 title,
@@ -210,6 +251,13 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 image_data_url: None,
                 is_file: false,
                 file_id: None,
+                is_slack_quote,
+                quote_channel_id,
+                quote_channel_name,
+                quote_message_ts,
+                quote_thread_ts,
+                quote_user_id,
+                quote_reply_count: None,
                 needs_permission: false,
                 auth_provider: None,
                 auth_prompt: None,
@@ -295,9 +343,7 @@ pub fn parse_slack_attachments(m: &Value) -> Vec<LinkPreview> {
                 image_data_url: None,
                 is_file: true,
                 file_id: file_id.map(str::to_owned),
-                needs_permission: false,
-                auth_provider: None,
-                auth_prompt: None,
+                ..LinkPreview::default()
             });
         }
     }
@@ -440,6 +486,11 @@ pub fn synthesize_link_preview(url: &str) -> Option<LinkPreview> {
 /// tags from the URL when its host is granted, falling back cleanly to synthesized metadata.
 /// Returns `(Option<LinkPreview>, host_allowed)` so the caller can remember approved/denied hosts.
 pub fn fetch_link_preview_metadata(url: &str) -> (Option<LinkPreview>, Option<bool>) {
+    // Slack message/thread archive permalinks require authenticated Slack Web API resolution —
+    // never scrape their public SSO sign-in HTML page ("Sign in to ... | Slack").
+    if crate::code_links::parse_permalink(url).is_some() {
+        return (None, None);
+    }
     let mut preview = synthesize_link_preview(url);
 
     // Fast path for YouTube video links: lightweight ~400-byte oEmbed JSON instead of 1.2 MiB HTML.

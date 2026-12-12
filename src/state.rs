@@ -533,6 +533,12 @@ impl SlackState {
     }
 
     pub fn hydrate_preview_from_cache(&self, att: &mut crate::model::LinkPreview) {
+        if att.service_icon_data_url.is_none()
+            && let Some(uid) = att.quote_user_id.as_deref()
+            && let Some(avatar) = self.avatar_cache.get(uid)
+        {
+            att.service_icon_data_url = Some(avatar.clone());
+        }
         if let Some(u) = &att.service_icon_url
             && let Some(d) = self.thumb_cache.get(u)
         {
@@ -1988,12 +1994,17 @@ impl SlackState {
             .map(|(id, u)| (id.clone(), u.display_name.clone()))
             .collect();
 
-        // Include full UserView (with cached data: avatar URLs + statuses) for authors, repliers & DM peer.
+        // Include full UserView (with cached data: avatar URLs + statuses) for authors, repliers, quoted authors & DM peer.
         let mut needed_uids: BTreeSet<&str> = BTreeSet::new();
         for m in &messages {
             needed_uids.insert(m.user_id.as_str());
             for ru in &m.reply_users {
                 needed_uids.insert(ru.as_str());
+            }
+            for att in &m.attachments {
+                if let Some(quid) = att.quote_user_id.as_deref() {
+                    needed_uids.insert(quid);
+                }
             }
         }
         if let Some(p) = &peer_profile {
@@ -2164,6 +2175,15 @@ impl SlackState {
             for sc in crate::slack_files::extract_custom_emoji_names(&m.text) {
                 push(&sc);
             }
+            for att in &m.attachments {
+                if att.is_slack_quote
+                    && let Some(ref qt) = att.text
+                {
+                    for sc in crate::slack_files::extract_custom_emoji_names(qt) {
+                        push(&sc);
+                    }
+                }
+            }
             if let Some(u) = self.persisted.users.get(&m.user_id)
                 && let Some(se) = u.status_emoji.as_deref()
             {
@@ -2197,6 +2217,15 @@ impl SlackState {
             }
             for sc in crate::slack_files::extract_custom_emoji_names(&m.text) {
                 push(&sc);
+            }
+            for att in &m.attachments {
+                if att.is_slack_quote
+                    && let Some(ref qt) = att.text
+                {
+                    for sc in crate::slack_files::extract_custom_emoji_names(qt) {
+                        push(&sc);
+                    }
+                }
             }
         }
         for u in user_profiles.values() {
@@ -2761,7 +2790,18 @@ pub fn is_stale_provider_placeholder(att: &crate::model::LinkPreview) -> bool {
                     .fields
                     .iter()
                     .any(|f| f.starts_with("Latest ") || f.ends_with(" rows"))));
-    stale_github || stale_datadog || stale_datadog_no_chart
+    let stale_slack_signin = crate::code_links::parse_permalink(&att.url).is_some()
+        && !att.is_slack_quote
+        && (att
+            .title
+            .as_deref()
+            .is_some_and(|t| t.starts_with("Sign in to ") || t.contains("| Slack"))
+            || att
+                .text
+                .as_deref()
+                .is_some_and(|t| t.contains("Find and sign in to your Slack workspace"))
+            || att.author_name.is_none());
+    stale_github || stale_datadog || stale_datadog_no_chart || stale_slack_signin
 }
 
 fn normalize_preview_url(url: &str) -> String {
@@ -2801,6 +2841,9 @@ fn attachments_richness(list: &[crate::model::LinkPreview]) -> usize {
             }
             if a.badge.is_some() {
                 score += 4;
+            }
+            if a.is_slack_quote {
+                score += 6;
             }
             if !a.fields.is_empty() {
                 score += 2;

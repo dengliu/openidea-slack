@@ -296,6 +296,21 @@ pub struct LinkPreview {
     /// Slack File or Canvas ID (`F...`) when this attachment represents a Slack File/Canvas openable in an editor tab.
     #[serde(default)]
     pub file_id: Option<String>,
+    /// True when this attachment represents a quoted Slack message / thread permalink.
+    #[serde(default)]
+    pub is_slack_quote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_channel_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_channel_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_message_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_thread_ts: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_reply_count: Option<u32>,
     #[serde(default)]
     pub needs_permission: bool,
     /// Provider ID (`"github"` | `"datadog"`) when inline sign-in is available to preview a private link.

@@ -1788,6 +1788,9 @@ export function ChatApp({ initialSnapshot = null }: { initialSnapshot?: TabSnaps
                       preview={preview}
                       compact
                       authState={preview.authProvider ? providerAuths[preview.authProvider] ?? null : null}
+                      users={snapshot.users}
+                      userProfiles={snapshot.userProfiles}
+                      customEmojis={customEmojis}
                       onOpenUrl={openUrlOrSlackFile}
                       onOpenFile={(fileId, u) =>
                         send({ op: "openFile", fileId, url: u ?? null, split: true })
@@ -2287,6 +2290,9 @@ function MessageRow({
                 key={`${att.url || att.title || "att"}:${idx}`}
                 preview={att}
                 authState={att.authProvider ? providerAuths[att.authProvider] ?? null : null}
+                users={users}
+                userProfiles={userProfiles}
+                customEmojis={customEmojis}
                 onOpenUrl={onOpenUrl}
                 onOpenFile={(fileId, u) =>
                   send({ op: "openFile", fileId, url: u ?? null, split: true })
