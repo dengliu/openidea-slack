@@ -61,6 +61,7 @@ const TIMER_RTM_PING: &str = "slack-rtm-ping";
 const TIMER_RTM_RECONCILE: &str = "slack-rtm-reconcile";
 const TIMER_CANVAS_LIVE_SYNC: &str = "slack-canvas-live-sync";
 const TIMER_CANVAS_POLL: &str = "slack-canvas-poll";
+const TIMER_FAVORITES_SYNC: &str = "slack-favorites-sync";
 const CANVAS_LIVE_POLL_INTERVAL_MS: u32 = 4_000;
 const RTM_PING_INTERVAL_MS: u32 = 30_000;
 const RTM_RECONCILE_DELAY_MS: u32 = 250;
@@ -2683,6 +2684,39 @@ impl SlackPlugin {
                             any_change = true;
                         }
                     }
+                    "file_favorite_updated" => {
+                        if let Some(fid) = env["file_id"]
+                            .as_str()
+                            .or_else(|| env["file"]["id"].as_str())
+                            .filter(|s| !s.is_empty())
+                            && let Some(fav) = env["is_favorite"]
+                                .as_bool()
+                                .or_else(|| env["is_starred"].as_bool())
+                            && self.state.set_file_starred(fid, fav)
+                        {
+                            any_change = true;
+                            if self.state.open_file_tabs.contains(fid) {
+                                self.push_file_tab_snapshot(fid);
+                            }
+                        }
+                        let _ = host::schedule(TIMER_FAVORITES_SYNC, 250);
+                    }
+                    ev_type @ ("star_added" | "star_removed") => {
+                        let added = ev_type == "star_added";
+                        if env["item"]["type"].as_str() == Some("file")
+                            && let Some(fid) = env["item"]["file"]["id"]
+                                .as_str()
+                                .or_else(|| env["item"]["file"].as_str())
+                                .filter(|s| !s.is_empty())
+                            && self.state.set_file_starred(fid, added)
+                        {
+                            any_change = true;
+                            if self.state.open_file_tabs.contains(fid) {
+                                self.push_file_tab_snapshot(fid);
+                            }
+                        }
+                        let _ = host::schedule(TIMER_FAVORITES_SYNC, 250);
+                    }
                     "document_update"
                     | "file_change"
                     | "file_shared"
@@ -3662,12 +3696,14 @@ impl SlackPlugin {
         self.state.files_loaded_page = 0;
         self.state.files_has_more = false;
         self.state.files_exhausted = false;
+        self.state.last_favorites_sync_sec = 0;
         self.state.visible_file_tabs.clear();
         self.state.subscribed_canvas_files.clear();
         self.state.pending_canvas_sync_ids.clear();
         host::cancel_schedule(TIMER_ENRICH_DRAIN);
         host::cancel_schedule(TIMER_CANVAS_LIVE_SYNC);
         host::cancel_schedule(TIMER_CANVAS_POLL);
+        host::cancel_schedule(TIMER_FAVORITES_SYNC);
         self.state.save_emoji_cache();
         self.state.save_file_cache();
         self.state.sync_mode = SyncMode::Disconnected;
@@ -4215,12 +4251,7 @@ impl SlackPlugin {
                 self.open_file_tab(&file_id, None, true, split, ctx)?;
             }
             SidebarCommand::ToggleStarFile { file_id } => {
-                self.state.toggle_file_star(&file_id);
-                self.state.save();
-                self.push_sidebar_snapshot();
-                if self.state.open_file_tabs.contains(&file_id) {
-                    self.push_file_tab_snapshot(&file_id);
-                }
+                self.toggle_and_sync_file_star(&file_id);
             }
             SidebarCommand::CreateCanvas { title } => {
                 let clean = title.trim();
@@ -6059,6 +6090,8 @@ impl SlackPlugin {
                     self.refresh_open_canvas_live(&fid);
                 }
             }
+        } else if id == TIMER_FAVORITES_SYNC {
+            self.sync_file_favorites(true);
         } else if id == TIMER_CANVAS_POLL {
             let ids: Vec<String> = self.state.visible_file_tabs.iter().cloned().collect();
             for fid in ids {
@@ -6072,6 +6105,7 @@ impl SlackPlugin {
                     self.refresh_open_canvas_live(&fid);
                 }
             }
+            self.sync_file_favorites(false);
             if !self.state.visible_file_tabs.is_empty() && !self.state.auth_expired {
                 let _ = host::schedule(TIMER_CANVAS_POLL, CANVAS_LIVE_POLL_INTERVAL_MS);
             }
@@ -6247,6 +6281,9 @@ impl SlackPlugin {
         if !collected.is_empty() {
             self.state.upsert_files(collected);
         }
+        // Pull authoritative starred files from Slack (`files.favorites.list`) so stars & unstars
+        // performed in native Slack stay mutually synced.
+        self.sync_file_favorites(true);
 
         // Lazily resolve up to 8 unknown file author user IDs synchronously for immediate display,
         // and enqueue all remaining unresolved file authors onto `TIMER_ENRICH_DRAIN` so no raw
@@ -6728,6 +6765,7 @@ impl SlackPlugin {
             }
             self.push_file_tab_snapshot(fid);
         }
+        self.sync_file_favorites(false);
         self.push_sidebar_snapshot();
         Ok(())
     }
@@ -6824,6 +6862,73 @@ impl SlackPlugin {
         self.state.save_file_cache();
         self.state.save();
         self.push_file_tab_snapshot(file_id);
+    }
+
+    /// Synchronizes the user's authoritative starred File & Canvas IDs from Slack
+    /// (`files.favorites.list`) and pushes updated snapshots to the sidebar and open file tabs.
+    pub fn sync_file_favorites(&mut self, force: bool) {
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        let now = Self::now_epoch_sec();
+        if !force && now.saturating_sub(self.state.last_favorites_sync_sec) < 8 {
+            return;
+        }
+        self.state.last_favorites_sync_sec = now;
+        let ws_host = self.workspace_host().map(str::to_owned);
+        let Ok(ids) = slack_api::list_file_favorites(ws_host.as_deref()) else {
+            return;
+        };
+        if self.state.apply_remote_file_favorites(ids) {
+            self.state.save();
+            self.push_sidebar_snapshot();
+            let open_ids: Vec<String> = self.state.open_file_tabs.iter().cloned().collect();
+            for fid in open_ids {
+                self.push_file_tab_snapshot(&fid);
+            }
+        }
+    }
+
+    /// Optimistically toggles a file/Canvas star locally and persists the change to Slack
+    /// (`files.favorites.add` / `files.favorites.remove`, with `stars.add` / `stars.remove`
+    /// fallback), rolling back cleanly if Slack rejects the write.
+    pub fn toggle_and_sync_file_star(&mut self, file_id: &str) {
+        let next_starred = self.state.toggle_file_star(file_id);
+        self.state.save();
+        self.push_sidebar_snapshot();
+        if self.state.open_file_tabs.contains(file_id) {
+            self.push_file_tab_snapshot(file_id);
+        }
+        if self.state.persisted.demo_mode || !self.state.is_authenticated() {
+            return;
+        }
+        self.maybe_proactively_refresh_slack_oauth();
+        let ws_host = self.workspace_host().map(str::to_owned);
+        let res = slack_api::set_file_favorite(ws_host.as_deref(), file_id, next_starred);
+        let res = match res {
+            Err(err) if err.is_auth_expired() && self.try_refresh_slack_oauth() => {
+                slack_api::set_file_favorite(ws_host.as_deref(), file_id, next_starred)
+            }
+            other => other,
+        };
+        if let Err(err) = res {
+            // Roll back optimistic star if Slack rejected the update.
+            self.state.set_file_starred(file_id, !next_starred);
+            self.state.save();
+            self.push_sidebar_snapshot();
+            if self.state.open_file_tabs.contains(file_id) {
+                self.push_file_tab_snapshot(file_id);
+                let tab_key = format!("file:{file_id}");
+                let _ = host::post_tab_message(
+                    FILE_TAB_ID,
+                    &tab_key,
+                    &serde_json::to_string(&FileTabOutbound::Error {
+                        message: format!("Could not sync star with Slack: {}", err.message()),
+                    })
+                    .unwrap_or_default(),
+                );
+            }
+        }
     }
 
     pub fn load_file_content(&mut self, file_id: &str, force: bool) {
@@ -7291,10 +7396,7 @@ impl SlackPlugin {
                 self.push_sidebar_snapshot();
             }
             FileTabCommand::ToggleStar => {
-                self.state.toggle_file_star(file_id);
-                self.state.save();
-                self.push_file_tab_snapshot(file_id);
-                self.push_sidebar_snapshot();
+                self.toggle_and_sync_file_star(file_id);
             }
             FileTabCommand::SaveCanvas {
                 markdown,

@@ -7134,6 +7134,9 @@ fn scenario_39_live_backend_file_and_canvas_search_and_open_tab() {
                 serde_json::json!({"ok": false, "error": "missing_scope"}),
             ));
         }
+        if req.url.contains("/files.favorites.list") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "file_ids": []})));
+        }
         panic!("unexpected URL: {}", req.url);
     });
 
@@ -8146,6 +8149,197 @@ fn scenario_43_canvas_mention_autocomplete_people_and_channels() {
             && payload.contains("\"type\":\"mentionSearchResults\"")
             && payload.contains("support-storage")
     }));
+
+    slack_api::set_desktop_api_preferred(false);
+}
+
+#[test]
+fn scenario_44_bidirectional_file_star_sync_and_rollback() {
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-star");
+    host.set_secret("slack_desktop_token", "xoxc-star");
+    host.set_secret("slack_cookie_d", "xoxd-star");
+    slack_api::set_desktop_api_preferred(true);
+
+    let remote_stars =
+        std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<String>::from(["F_REMOTE_STAR".to_owned()]),
+        ));
+    let fail_add = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let rs_clone = remote_stars.clone();
+    let fa_clone = fail_add.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "channels": []})));
+        }
+        if req.url.contains("/search.modules.files") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "pagination": {"total_count": 2},
+                "items": [
+                    {
+                        "id": "F_SAW",
+                        "title": "SAW Onboarding",
+                        "name": "saw.canvas",
+                        "filetype": "quip",
+                        "pretty_type": "Canvas",
+                        "mimetype": "application/vnd.slack-docs",
+                        "user": "U_ME",
+                        "created": 1765900000,
+                        "updated": 1765900000
+                    },
+                    {
+                        "id": "F_REMOTE_STAR",
+                        "title": "Remote Starred Canvas",
+                        "name": "remote.canvas",
+                        "filetype": "quip",
+                        "pretty_type": "Canvas",
+                        "mimetype": "application/vnd.slack-docs",
+                        "user": "U_ME",
+                        "created": 1765800000,
+                        "updated": 1765800000
+                    }
+                ]
+            })));
+        }
+        if req.url.contains("/files.favorites.list") {
+            let ids: Vec<String> = rs_clone.lock().unwrap().iter().cloned().collect();
+            return Ok(json_ok(serde_json::json!({"ok": true, "file_ids": ids})));
+        }
+        if req.url.contains("/files.favorites.add") {
+            if fa_clone.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(json_ok(
+                    serde_json::json!({"ok": false, "error": "internal_error"}),
+                ));
+            }
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
+            if let Some(fid) = body.split("file_id=").nth(1) {
+                let fid = fid.split('&').next().unwrap_or("").to_owned();
+                rs_clone.lock().unwrap().insert(fid);
+            }
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/files.favorites.remove") {
+            let body = String::from_utf8_lossy(req.body.as_deref().unwrap_or_default());
+            if let Some(fid) = body.split("file_id=").nth(1) {
+                let fid = fid.split('&').next().unwrap_or("");
+                rs_clone.lock().unwrap().remove(fid);
+            }
+            return Ok(json_ok(serde_json::json!({"ok": true})));
+        }
+        if req.url.contains("/files.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_SAW",
+                    "title": "SAW Onboarding",
+                    "name": "saw.canvas",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "user": "U_ME",
+                    "url_private_download": "https://files.slack.com/files-pri/T1-F_SAW/download/canvas",
+                    "editable": true,
+                    "access": "write"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T1-F_SAW/") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: b"<div class=\"quip-canvas-content\"><h1 id=\"temp:C:h1\">SAW Onboarding</h1></div>".to_vec(),
+            });
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // Seed a stale local-only star to verify `files.favorites.list` replaces it authoritatively.
+    plugin.state.set_file_starred("F_SAW", true);
+
+    // 1. Refreshing Files pulls authoritative stars from `files.favorites.list` (`F_REMOTE_STAR` starred, `F_SAW` unstarred).
+    plugin
+        .handle(
+            "slack",
+            ViewEvent::Message(r#"{"op":"refreshFiles"}"#.into()),
+            &inv,
+        )
+        .unwrap();
+    assert!(!plugin.state.persisted.starred_file_ids.contains("F_SAW"));
+    assert!(
+        plugin
+            .state
+            .persisted
+            .starred_file_ids
+            .contains("F_REMOTE_STAR")
+    );
+    assert!(
+        !plugin
+            .state
+            .persisted
+            .files
+            .get("F_SAW")
+            .unwrap()
+            .is_starred
+    );
+    assert!(
+        plugin
+            .state
+            .persisted
+            .files
+            .get("F_REMOTE_STAR")
+            .unwrap()
+            .is_starred
+    );
+
+    // 2. Starring `F_SAW` inside OpenIDEA calls `files.favorites.add` and syncs to Slack!
+    plugin
+        .open_file_tab("F_SAW", None, true, false, &inv)
+        .unwrap();
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message("file:F_SAW", r#"{"op":"toggleStar"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert!(remote_stars.lock().unwrap().contains("F_SAW"));
+    assert!(plugin.state.file_tab_snapshot("F_SAW").file.is_starred);
+
+    // 3. Unstarring `F_SAW` in native Slack syncs back into OpenIDEA when `slack-favorites-sync` fires!
+    remote_stars.lock().unwrap().remove("F_SAW");
+    plugin.handle_events(&[Event::Timer("slack-favorites-sync".into())], &inv);
+    assert!(!plugin.state.file_tab_snapshot("F_SAW").file.is_starred);
+    assert!(!plugin.state.persisted.starred_file_ids.contains("F_SAW"));
+
+    // 4. If `files.favorites.add` returns an error, the optimistic local star rolls back cleanly!
+    fail_add.store(true, std::sync::atomic::Ordering::SeqCst);
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message("file:F_SAW", r#"{"op":"toggleStar"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert!(!plugin.state.file_tab_snapshot("F_SAW").file.is_starred);
+    assert!(!plugin.state.persisted.starred_file_ids.contains("F_SAW"));
 
     slack_api::set_desktop_api_preferred(false);
 }
