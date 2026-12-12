@@ -96,9 +96,14 @@ describe("FileApp (Slack Canvas & File Tab)", () => {
     expect(screen.getByRole("button", { name: "Proposal" })).toBeInTheDocument();
     expect(screen.getByText(/3 min read/)).toBeInTheDocument();
 
-    // Star file.
-    await user.click(screen.getByRole("button", { name: "Star file" }));
+    // Star file updates immediately (optimistically) without waiting for Refresh and reconciles with host state.
+    const starBtn = screen.getByRole("button", { name: "Star file" });
+    expect(starBtn).not.toHaveClass("active");
+    await user.click(starBtn);
     expect(posted).toContainEqual({ op: "toggleStar" });
+    const unstarBtn = screen.getByRole("button", { name: "Unstar file" });
+    expect(unstarBtn).toHaveClass("file-star-btn", "active");
+    expect(unstarBtn).toHaveAttribute("aria-pressed", "true");
 
     // Copy link.
     await user.click(screen.getByRole("button", { name: "Copy link" }));

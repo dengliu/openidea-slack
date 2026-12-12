@@ -474,8 +474,19 @@ export function FileApp({ initialSnapshot = null }: FileAppProps) {
             type="button"
             className={`icon-btn file-star-btn ${file.isStarred ? "active" : ""}`}
             aria-label={file.isStarred ? "Unstar file" : "Star file"}
+            aria-pressed={file.isStarred}
             title={file.isStarred ? "Remove star" : "Star file"}
-            onClick={() => send({ op: "toggleStar" })}
+            onClick={() => {
+              setSnapshot((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      file: { ...prev.file, isStarred: !prev.file.isStarred },
+                    }
+                  : prev,
+              );
+              send({ op: "toggleStar" });
+            }}
           >
             {file.isStarred ? <StarFilledIcon size={14} /> : <StarIcon size={14} />}
           </button>

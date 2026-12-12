@@ -8341,5 +8341,29 @@ fn scenario_44_bidirectional_file_star_sync_and_rollback() {
     assert!(!plugin.state.file_tab_snapshot("F_SAW").file.is_starred);
     assert!(!plugin.state.persisted.starred_file_ids.contains("F_SAW"));
 
+    // 5. Clicking Star on an already-open tab after plugin reload (empty `open_file_tabs`) MUST
+    //    re-register the tab and push an immediate `FileTabOutbound::State` snapshot (`isStarred: true`)!
+    fail_add.store(false, std::sync::atomic::Ordering::SeqCst);
+    plugin.state.open_file_tabs.clear();
+    let msg_count_before = host.tab_messages().len();
+    plugin
+        .handle(
+            "file",
+            ViewEvent::from_tab_message("file:F_SAW", r#"{"op":"toggleStar"}"#),
+            &inv,
+        )
+        .unwrap();
+    assert!(plugin.state.open_file_tabs.contains("F_SAW"));
+    assert!(
+        host.tab_messages()[msg_count_before..]
+            .iter()
+            .any(|(tid, key, payload)| {
+                tid == "file"
+                    && key == "file:F_SAW"
+                    && payload.contains("\"isStarred\":true")
+            }),
+        "expected immediate FileTabOutbound::State with isStarred:true after reload"
+    );
+
     slack_api::set_desktop_api_preferred(false);
 }
