@@ -337,6 +337,13 @@ pub enum FileTabOutbound {
     State {
         snapshot: Box<FileTabSnapshot>,
     },
+    MediaChunk {
+        transfer_id: String,
+        mime: String,
+        chunk_index: u32,
+        total_chunks: u32,
+        data: String,
+    },
     MentionSearchResults {
         kind: String,
         query: String,

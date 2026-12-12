@@ -248,6 +248,9 @@ export interface FileTabSnapshot {
   contentMarkdown?: string | null;
   contentCode?: string | null;
   mediaDataUrl?: string | null;
+  mediaChunked?: boolean;
+  mediaMime?: string | null;
+  mediaTransferId?: string | null;
   coverImageDataUrl?: string | null;
   inlineImages?: Record<string, string>;
   linkedFiles?: Record<string, LinkedFileRef>;

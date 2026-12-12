@@ -8651,3 +8651,111 @@ fn scenario_45_native_files_filters_query_and_entity_search() {
 
     slack_api::set_desktop_api_preferred(false);
 }
+
+#[test]
+fn scenario_pdf_viewer_chunked_streaming_and_magic_validation() {
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    let host = slack_host();
+    host.set_secret("slack_user_token", "xoxp-pdf");
+    host.set_secret("slack_desktop_token", "xoxc-pdf");
+    host.set_secret("slack_cookie_d", "xoxd-pdf");
+    slack_api::set_desktop_api_preferred(true);
+
+    // 3.8 MiB valid PDF (> 3 MiB base64 threshold -> streams via 2 MiB `mediaChunk` envelopes!).
+    let mut big_pdf = b"%PDF-1.7\n".to_vec();
+    big_pdf.resize(3_800_000, b' ');
+    big_pdf.extend_from_slice(b"\n%%EOF\n");
+    let big_pdf_arc = std::sync::Arc::new(big_pdf);
+    let pdf_clone = big_pdf_arc.clone();
+
+    host.on_fetch(move |req| {
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T1",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/files.info") {
+            let is_bad = req.url.contains("F_PDF_BAD");
+            let id = if is_bad { "F_PDF_BAD" } else { "F_PDF_38MB" };
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": id,
+                    "title": "many-clusters-one-gpu-pool-kubecon-cloudnativecon.pdf",
+                    "name": "many-clusters-one-gpu-pool-kubecon-cloudnativecon.pdf",
+                    "filetype": "pdf",
+                    "pretty_type": "PDF",
+                    "mimetype": "application/pdf",
+                    "size": 3800000,
+                    "user": "U_ME",
+                    "created": 1765900000,
+                    "updated": 1765900000,
+                    "url_private_download": format!("https://files.slack.com/files-pri/T1-{id}/deck.pdf"),
+                    "permalink": format!("https://microsoft-ai.enterprise.slack.com/files/U_ME/{id}/deck.pdf")
+                }
+            })));
+        }
+        if req.url.contains("/files.favorites.list") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "file_ids": []})));
+        }
+        if req.url.contains("T1-F_PDF_38MB") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/pdf".into())],
+                body: (*pdf_clone).clone(),
+            });
+        }
+        if req.url.contains("T1-F_PDF_BAD") {
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/octet-stream".into())],
+                body: b"not actually a pdf payload".to_vec(),
+            });
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // 1. Opening a 3.8 MiB PDF streams cleanly in 2 MiB chunks (keeping `state` tiny and well under 8 MiB!).
+    let before = host.tab_messages().len();
+    plugin
+        .open_file_tab("F_PDF_38MB", None, true, false, &inv)
+        .unwrap();
+    let msgs = &host.tab_messages()[before..];
+    assert!(
+        msgs.iter()
+            .any(|(tid, k, p)| tid == "file" && k == "file:F_PDF_38MB" && p.contains("\"mediaChunked\":true")),
+        "expected State snapshot with mediaChunked:true"
+    );
+    let chunks: Vec<&String> = msgs
+        .iter()
+        .filter(|(tid, k, p)| tid == "file" && k == "file:F_PDF_38MB" && p.contains("\"type\":\"mediaChunk\""))
+        .map(|(_, _, p)| p)
+        .collect();
+    assert_eq!(chunks.len(), 3, "3.8 MiB raw -> ~5.07 MiB base64 -> 3 x 2 MiB chunks");
+    assert!(msgs.iter().all(|(_, _, p)| p.len() < 3 * 1024 * 1024));
+
+    // 2. Non-PDF bytes fail gracefully with a clear error message instead of corrupting PDF.js.
+    plugin
+        .open_file_tab("F_PDF_BAD", None, true, false, &inv)
+        .unwrap();
+    let bad_snap = plugin.state.file_tab_snapshot("F_PDF_BAD");
+    assert!(bad_snap.media_data_url.is_none());
+    assert!(
+        bad_snap
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("valid PDF bytes"))
+    );
+
+    slack_api::set_desktop_api_preferred(false);
+}

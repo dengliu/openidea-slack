@@ -2338,7 +2338,7 @@ fn download_private_file_with_secret(
         url: url.to_owned(),
         headers,
         body: None,
-        timeout_ms: Some(15_000),
+        timeout_ms: Some(25_000),
     };
     let resp = host::fetch(&req).map_err(|e| SlackApiError::Transport(format_error(&e)))?;
     if resp.status == 429 {
@@ -2362,9 +2362,9 @@ fn download_private_file_with_secret(
             resp.status
         )));
     }
-    if resp.body.len() > 4 * 1024 * 1024 {
+    if resp.body.len() > 16 * 1024 * 1024 {
         return Err(SlackApiError::Transport(
-            "File exceeds 4 MiB inline preview limit — open in Slack instead.".into(),
+            "File exceeds 16 MiB inline preview limit — open in Slack instead.".into(),
         ));
     }
     let mime = resp

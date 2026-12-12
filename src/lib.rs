@@ -7101,12 +7101,58 @@ impl SlackPlugin {
     }
 
     pub fn push_file_tab_snapshot(&self, file_id: &str) {
-        let snap = self.state.file_tab_snapshot(file_id);
+        self.push_file_tab_snapshot_inner(file_id, true);
+    }
+
+    pub fn push_file_tab_snapshot_metadata_only(&self, file_id: &str) {
+        self.push_file_tab_snapshot_inner(file_id, false);
+    }
+
+    fn push_file_tab_snapshot_inner(&self, file_id: &str, send_media_chunks: bool) {
+        const INLINE_MEDIA_DATA_URL_LIMIT: usize = 3 * 1024 * 1024;
+        const MEDIA_CHUNK_BYTES: usize = 2 * 1024 * 1024;
+
+        let mut snap = self.state.file_tab_snapshot(file_id);
         let tab_key = format!("file:{file_id}");
+        let mut chunked_transfer: Option<(String, String, String)> = None;
+
+        if let Some(ref data_url) = snap.media_data_url
+            && data_url.len() > INLINE_MEDIA_DATA_URL_LIMIT
+            && let Some((prefix, b64)) = data_url.split_once(";base64,")
+        {
+            let mime = prefix.strip_prefix("data:").unwrap_or("application/pdf").to_owned();
+            let transfer_id = format!("{file_id}:{}", b64.len());
+            snap.media_chunked = true;
+            snap.media_mime = Some(mime.clone());
+            snap.media_transfer_id = Some(transfer_id.clone());
+            if send_media_chunks {
+                chunked_transfer = Some((transfer_id, mime, b64.to_owned()));
+            }
+            snap.media_data_url = None;
+        }
+
         if let Ok(json) = serde_json::to_string(&FileTabOutbound::State {
             snapshot: Box::new(snap),
         }) {
             let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
+        }
+
+        if let Some((transfer_id, mime, b64)) = chunked_transfer {
+            let bytes = b64.as_bytes();
+            let total_chunks = bytes.len().div_ceil(MEDIA_CHUNK_BYTES).max(1) as u32;
+            for (idx, slice) in bytes.chunks(MEDIA_CHUNK_BYTES).enumerate() {
+                if let Ok(chunk_str) = std::str::from_utf8(slice)
+                    && let Ok(json) = serde_json::to_string(&FileTabOutbound::MediaChunk {
+                        transfer_id: transfer_id.clone(),
+                        mime: mime.clone(),
+                        chunk_index: idx as u32,
+                        total_chunks,
+                        data: chunk_str.to_owned(),
+                    })
+                {
+                    let _ = host::post_tab_message(FILE_TAB_ID, &tab_key, &json);
+                }
+            }
         }
     }
 
@@ -7214,7 +7260,7 @@ impl SlackPlugin {
             self.push_sidebar_snapshot();
             let open_ids: Vec<String> = self.state.open_file_tabs.iter().cloned().collect();
             for fid in open_ids {
-                self.push_file_tab_snapshot(&fid);
+                self.push_file_tab_snapshot_metadata_only(&fid);
             }
         }
     }
@@ -7228,7 +7274,7 @@ impl SlackPlugin {
         self.push_sidebar_snapshot();
         // Always push to the file tab key even if `open_file_tabs` was cleared by a plugin reload
         // (the host safely ignores tab messages when no matching tab is currently open).
-        self.push_file_tab_snapshot(file_id);
+        self.push_file_tab_snapshot_metadata_only(file_id);
         if self.state.persisted.demo_mode || !self.state.is_authenticated() {
             return;
         }
@@ -7246,7 +7292,7 @@ impl SlackPlugin {
             self.state.set_file_starred(file_id, !next_starred);
             self.state.save();
             self.push_sidebar_snapshot();
-            self.push_file_tab_snapshot(file_id);
+            self.push_file_tab_snapshot_metadata_only(file_id);
             let tab_key = format!("file:{file_id}");
             let _ = host::post_tab_message(
                 FILE_TAB_ID,
@@ -7507,11 +7553,20 @@ impl SlackPlugin {
                         ));
                         content.last_error = None;
                     } else if file.kind == SlackFileKind::Pdf {
-                        content.media_data_url = Some(format!(
-                            "data:application/pdf;base64,{}",
-                            slack_api::base64_standard_encode(&bytes)
-                        ));
-                        content.last_error = None;
+                        let head = &bytes[..bytes.len().min(1024)];
+                        let has_pdf_magic = head.windows(5).any(|w| w == b"%PDF-");
+                        if has_pdf_magic {
+                            content.media_data_url = Some(format!(
+                                "data:application/pdf;base64,{}",
+                                slack_api::base64_standard_encode(&bytes)
+                            ));
+                            content.last_error = None;
+                        } else {
+                            content.last_error = Some(
+                                "Slack did not return valid PDF bytes — click Refresh or Open in Slack."
+                                    .into(),
+                            );
+                        }
                     } else if slack_files::is_text_like_file(&file) {
                         let text = String::from_utf8_lossy(&bytes).into_owned();
                         if matches!(
