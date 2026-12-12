@@ -2016,29 +2016,60 @@ pub fn fetch_file_info(
         .ok_or_else(|| SlackApiError::Api("file_not_found".into()))
 }
 
-/// Downloads a private Slack file or Canvas HTML document (`url_private_download` / `url_private`)
-/// strictly from Slack-owned HTTPS hosts using the Keychain Bearer token (max 4 MiB).
-pub fn download_private_file(url: &str) -> Result<(Vec<u8>, String), SlackApiError> {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return Err(SlackApiError::Transport("unsupported file URL".into()));
-    };
-    let host = rest
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !(host == "files.slack.com" || host == "slack.com" || host.ends_with(".slack.com")) {
-        return Err(SlackApiError::Transport(
-            "refused non-Slack private file host".into(),
-        ));
+/// Detects Slack's unauthenticated HTML sign-in / redirect shell returned with HTTP `200 OK`
+/// by `files.slack.com` when a request lacks valid file-read authorization (e.g. an OAuth token
+/// without `files:read` or a rotated `d` session cookie).
+fn looks_like_slack_login_html(url: &str, body: &[u8], mime: &str) -> bool {
+    if !mime.starts_with("text/html") {
+        return false;
     }
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    let last_seg = path.rsplit('/').next().unwrap_or("");
+    // Non-HTML file extensions (`.png`, `.pdf`, `.jpg`, `.rs`, etc.) should never return `text/html`.
+    if let Some((_, ext)) = last_seg.rsplit_once('.')
+        && !ext.is_empty()
+        && !matches!(ext, "html" | "htm" | "xhtml" | "canvas" | "quip")
+    {
+        return true;
+    }
+    let head = String::from_utf8_lossy(&body[..body.len().min(32 * 1024)]);
+    let lower = head.to_ascii_lowercase();
+    if lower.contains("quip-canvas")
+        || lower.contains("id=\"temp:c:")
+        || lower.contains("data-section-style")
+        || lower.contains("<control ")
+    {
+        return false;
+    }
+    if lower.contains("id=\"signin_form\"")
+        || lower.contains("action=\"/signin\"")
+        || lower.contains("/sso/saml/start")
+        || lower.contains("workspaces/signin")
+        || lower.contains("<title>sign in to ")
+        || lower.contains("slack_signin")
+        || lower.contains("/ssb/redirect")
+    {
+        return true;
+    }
+    // If stripping `<head>` / `<script>` / `<style>` leaves an empty document, it is a redirect
+    // shell rather than a Canvas or readable HTML document.
+    crate::slack_files::sanitize_canvas_html(&head)
+        .trim()
+        .is_empty()
+}
+
+fn download_private_file_with_secret(
+    url: &str,
+    secret_name: &str,
+) -> Result<(Vec<u8>, String), SlackApiError> {
     let req = HttpRequest {
         method: "GET".into(),
         url: url.to_owned(),
-        headers: build_headers(SECRET_USER_TOKEN, None),
+        headers: build_headers(secret_name, None),
         body: None,
         timeout_ms: Some(15_000),
     };
@@ -2081,7 +2112,55 @@ pub fn download_private_file(url: &str) -> Result<(Vec<u8>, String), SlackApiErr
                 .to_ascii_lowercase()
         })
         .unwrap_or_default();
+    if looks_like_slack_login_html(url, &resp.body, &mime) {
+        return Err(SlackApiError::Api("token_expired".into()));
+    }
     Ok((resp.body, mime))
+}
+
+/// Downloads a private Slack file or Canvas HTML document (`url_private_download` / `url_private`)
+/// strictly from Slack-owned HTTPS hosts using verified Desktop `xoxc-` + `d` cookie when active
+/// (matching `files.info` and bypassing missing OAuth `files:read` scopes), with automatic
+/// transparent failover between Desktop session and Keychain OAuth token (max 4 MiB).
+pub fn download_private_file(url: &str) -> Result<(Vec<u8>, String), SlackApiError> {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return Err(SlackApiError::Transport("unsupported file URL".into()));
+    };
+    let host = rest
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !(host == "files.slack.com" || host == "slack.com" || host.ends_with(".slack.com")) {
+        return Err(SlackApiError::Transport(
+            "refused non-Slack private file host".into(),
+        ));
+    }
+    let has_desktop =
+        host::secret_is_set(SECRET_DESKTOP_TOKEN) && host::secret_is_set(SECRET_COOKIE_D);
+    if should_prefer_desktop_for(SECRET_USER_TOKEN) {
+        match download_private_file_with_secret(url, SECRET_DESKTOP_TOKEN) {
+            Ok(res) => return Ok(res),
+            Err(err)
+                if (err.is_auth_expired() || matches!(err, SlackApiError::Api(_)))
+                    && host::secret_is_set(SECRET_USER_TOKEN) => {}
+            Err(err) => return Err(err),
+        }
+    }
+    match download_private_file_with_secret(url, SECRET_USER_TOKEN) {
+        Ok(res) => Ok(res),
+        Err(err)
+            if has_desktop
+                && !should_prefer_desktop_for(SECRET_USER_TOKEN)
+                && (err.is_auth_expired() || matches!(err, SlackApiError::Api(_))) =>
+        {
+            download_private_file_with_secret(url, SECRET_DESKTOP_TOKEN).or(Err(err))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Lists workspace custom emojis (`emoji.list`), resolving `alias:...` references to HTTPS URLs.

@@ -138,6 +138,15 @@ pub struct CachedFileContent {
     pub loaded: bool,
 }
 
+impl CachedFileContent {
+    pub fn has_preview_content(&self) -> bool {
+        self.content_html.is_some()
+            || self.content_markdown.is_some()
+            || self.content_code.is_some()
+            || self.media_data_url.is_some()
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct PersistedFileCache {
     #[serde(default)]

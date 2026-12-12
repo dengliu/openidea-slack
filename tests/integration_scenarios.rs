@@ -7489,3 +7489,192 @@ fn scenario_40_file_author_background_enrichment_and_pagination_cap() {
 
     slack_api::set_desktop_api_preferred(false);
 }
+
+#[test]
+fn scenario_41_private_canvas_download_uses_desktop_session_and_rejects_login_html() {
+    use openidea_plugin_dengliu_slack::slack_api;
+
+    let host = slack_host();
+    // Dual-credential setup: PKCE OAuth (`xoxp-`, no `files:read`) + Desktop (`xoxc-` + `d` cookie).
+    host.set_secret("slack_user_token", "xoxp-no-files-read");
+    host.set_secret("slack_desktop_token", "xoxc-desktop-canvas");
+    host.set_secret("slack_cookie_d", "xoxd-desktop-canvas");
+    slack_api::set_desktop_api_preferred(true);
+
+    let desktop_download_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let desktop_hits_clone = desktop_download_hits.clone();
+
+    host.on_fetch(move |req| {
+        let auth = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        let cookie = req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("");
+        let has_desktop_auth =
+            auth.contains("xoxc-desktop-canvas") && cookie.contains("d=xoxd-desktop-canvas");
+
+        if req.url.ends_with("/auth.test") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "team_id": "T06TWQEU8R4",
+                "team": "Microsoft AI",
+                "url": "https://microsoft-ai.enterprise.slack.com/",
+                "user_id": "U_ME",
+                "user": "dengliu"
+            })));
+        }
+        if req.url.contains("/users.conversations") {
+            return Ok(json_ok(serde_json::json!({"ok": true, "channels": []})));
+        }
+        if req.url.contains("/files.info") && req.url.contains("file=F0BNN6JBPFT") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F0BNN6JBPFT",
+                    "title": "HPC Storage Canvas.",
+                    "name": "HPC_Storage_Canvas_",
+                    "filetype": "quip",
+                    "pretty_type": "Canvas",
+                    "mimetype": "application/vnd.slack-docs",
+                    "size": 14990,
+                    "user": "U_SRINATH",
+                    "url_private": "https://files.slack.com/files-pri/T06TQF57079-F0BNN6JBPFT/canvas",
+                    "url_private_download": "https://files.slack.com/files-pri/T06TQF57079-F0BNN6JBPFT/download/canvas",
+                    "permalink": "https://microsoft-ai.enterprise.slack.com/docs/T06TWQEU8R4/F0BNN6JBPFT",
+                    "editable": true,
+                    "access": "write"
+                }
+            })));
+        }
+        if req.url.contains("/files.info") && req.url.contains("file=F_PRIV_PNG") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "file": {
+                    "id": "F_PRIV_PNG",
+                    "title": "GPU Utilization.png",
+                    "name": "gpu.png",
+                    "filetype": "png",
+                    "pretty_type": "PNG",
+                    "mimetype": "image/png",
+                    "size": 128,
+                    "user": "U_ME",
+                    "url_private": "https://files.slack.com/files-pri/T06TQF57079-F_PRIV_PNG/gpu.png",
+                    "url_private_download": "https://files.slack.com/files-pri/T06TQF57079-F_PRIV_PNG/download/gpu.png"
+                }
+            })));
+        }
+        if req.url.contains("files.slack.com/files-pri/T06TQF57079-F0BNN6JBPFT/") {
+            if !has_desktop_auth {
+                // Simulate Slack returning an HTTP 200 HTML login redirect shell for OAuth without `files:read`.
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                    body: b"<!DOCTYPE html><html><head><title>Sign in to Microsoft AI | Slack</title><script>location='/signin'</script></head><body><form id=\"signin_form\"></form></body></html>".to_vec(),
+                });
+            }
+            desktop_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                body: b"<div class=\"quip-canvas-content\"><h1 id=\"temp:C:abc\">HPC Storage Canvas.</h1><p>Cluster capacity overview.</p></div>".to_vec(),
+            });
+        }
+        if req.url.contains("files.slack.com/files-pri/T06TQF57079-F_PRIV_PNG/") {
+            if !has_desktop_auth {
+                return Ok(HttpResponse {
+                    status: 200,
+                    headers: vec![("Content-Type".into(), "text/html; charset=utf-8".into())],
+                    body: b"<!DOCTYPE html><html><head><title>Slack</title></head><body>Sign in</body></html>".to_vec(),
+                });
+            }
+            return Ok(HttpResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "image/png".into())],
+                body: vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A],
+            });
+        }
+        if req.url.contains("/users.info") {
+            return Ok(json_ok(serde_json::json!({
+                "ok": true,
+                "user": {
+                    "id": "U_SRINATH",
+                    "name": "srinath",
+                    "profile": {"display_name": "Srinath Premachandran"}
+                }
+            })));
+        }
+        if req.url.contains("/users.channelSections.list") {
+            return Ok(json_ok(
+                serde_json::json!({"ok": false, "error": "missing_scope"}),
+            ));
+        }
+        Ok(json_ok(serde_json::json!({"ok": true})))
+    });
+
+    let mut plugin = SlackPlugin::default();
+    plugin.activate(&Context::default()).unwrap();
+    let inv = host.invocation();
+
+    // 1. Opening Canvas with Desktop Instant Push active downloads via `xoxc-` + `d` cookie.
+    plugin
+        .open_file_tab("F0BNN6JBPFT", None, true, false, &inv)
+        .unwrap();
+    let snap = plugin.state.file_tab_snapshot("F0BNN6JBPFT");
+    assert_eq!(snap.last_error, None);
+    assert!(
+        snap.content_html
+            .as_deref()
+            .is_some_and(|h| h.contains("Cluster capacity overview.")),
+        "expected inline Canvas HTML, got {:?}",
+        snap.content_html
+    );
+    assert!(
+        snap.content_markdown
+            .as_deref()
+            .is_some_and(|m| m.contains("HPC Storage Canvas.")),
+        "expected Canvas Markdown, got {:?}",
+        snap.content_markdown
+    );
+    assert_eq!(
+        desktop_download_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+
+    // 2. Even before Desktop API preference is flipped on (e.g. cold startup before RTM connects),
+    //    `download_private_file` rejects Slack's HTTP 200 HTML login shell on OAuth and fails over
+    //    to Desktop `xoxc-` + `d` cookie for both Canvases and private PNG images!
+    slack_api::set_desktop_api_preferred(false);
+    plugin.state.file_contents.clear();
+    plugin
+        .open_file_tab("F0BNN6JBPFT", None, true, false, &inv)
+        .unwrap();
+    assert!(
+        plugin
+            .state
+            .file_tab_snapshot("F0BNN6JBPFT")
+            .content_html
+            .as_deref()
+            .is_some_and(|h| h.contains("Cluster capacity overview."))
+    );
+
+    plugin
+        .open_file_tab("F_PRIV_PNG", None, true, false, &inv)
+        .unwrap();
+    let png_snap = plugin.state.file_tab_snapshot("F_PRIV_PNG");
+    assert_eq!(png_snap.last_error, None);
+    assert!(
+        png_snap
+            .media_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,")),
+        "expected real PNG data URL after rejecting HTML login redirect, got {:?}",
+        png_snap.media_data_url
+    );
+}
